@@ -17,6 +17,7 @@ import { pendingTurnPath, sessionLogPath } from './paths.js';
 import { ROTATE_THRESHOLD, allLogFiles, loadTailAndCount, readRange, rotateActiveLog } from './logStore.js';
 import { accountsStore, ensureSdkTranscript, sdkTranscriptExists, transcriptFiles } from './accounts.js';
 import { originalCall } from './agentCalls.js';
+import type { Running } from './taskWork.js';
 import {
   AGENT_ACTIVE_MS,
   type AgentActivity,
@@ -485,6 +486,8 @@ export class DaemonSession {
   private setStatus(status: SessionStatus, detail?: string): void {
     if (this.status === status) return;
     this.status = status;
+    this.turnAt = Date.now();
+    this.mainTool = undefined;
     this.appendEvent({ type: 'status', status, detail });
   }
 
@@ -584,6 +587,16 @@ export class DaemonSession {
    * what Claude reports starting and ending, so it does not lapse when agents
    * are quiet.
    */
+  /** Everything at work here, for comparing with the board. */
+  get running(): Running {
+    return { agents: this.liveAgents.list(), commands: this.liveAgents.listCommands(), inTurn: this.status === 'running' };
+  }
+
+  /** What the main agent itself is doing: the tool it used last this turn, and since when. */
+  get mainWork(): { startedAt: number; lastTool?: string } {
+    return { startedAt: this.turnAt, ...(this.mainTool ? { lastTool: this.mainTool } : {}) };
+  }
+
   /** One agent's events since `sinceSeq`, by its task id. */
   agentLog(agentId: string, sinceSeq: number): AgentLog {
     const call = this.liveAgents.callOf(agentId);
@@ -603,13 +616,11 @@ export class DaemonSession {
 
   get activity(): ChatActivity {
     const agents = this.liveAgents.list();
-    const byTask: Record<string, number> = {};
-    for (const a of agents) if (a.task) byTask[a.task] = (byTask[a.task] ?? 0) + 1;
     const ids = new Set(agents.map((a) => a.id));
     const background = this.hasLevelSignal
       ? [...this.agents.values()].filter((a) => a.kind !== 'local_agent' && !ids.has(a.id)).length
       : 0;
-    return { running: this.status === 'running', agents: agents.length, background, ...(Object.keys(byTask).length ? { byTask } : {}) };
+    return { running: this.status === 'running', agents: agents.length, background };
   }
 
   /** Epoch ms a parked turn will be retried, or null. Surfaced in SessionInfo. */
@@ -1576,6 +1587,8 @@ export class DaemonSession {
   private agentNames = new Map<string, string>();
   /** Each agent's newest events, by the call that started it: what a phone shows when the agent is opened. */
   private readonly agentEvents = new Map<string, PersistedEvent[]>();
+  private mainTool: string | undefined;
+  private turnAt = Date.now();
   /** The agent whose message is being read now, if any. */
   private sdkParent: string | undefined;
 
@@ -1627,7 +1640,9 @@ export class DaemonSession {
   private handleSdkMessage(msg: Record<string, unknown>): void {
     // Subagent output is stamped with the Agent call that launched it, which is
     // the only live signal available — the dispatch itself resolves instantly.
+    const orders = this.liveAgents.ordersGiven;
     this.liveAgents.note(msg);
+    if (this.liveAgents.ordersGiven !== orders) this.callbacks.onActivity?.(this.meta.id);
     if (msg.type === 'system' && msg.subtype === 'task_started' && typeof msg.task_id === 'string' && typeof msg.description === 'string') {
       // A helper's helper is not called from this thread, so its call was never
       // seen: without this it is "subagent x7Qz" in the chat, not its name.
@@ -1716,6 +1731,7 @@ export class DaemonSession {
               this.noteAgentActivity(toolUseId, description);
               this.rememberAgentName(toolUseId, description);
             }
+            if (!agent) this.mainTool = toolName;
             // The board is where this shows; in the chat it would be noise.
             if (toolName.startsWith('mcp__taskboard__')) {
               if (toolUseId) this.boardCalls.add(toolUseId);

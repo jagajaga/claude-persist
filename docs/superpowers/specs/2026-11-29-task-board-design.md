@@ -67,3 +67,21 @@ over. A failed write is an error to the main agent, and the board is unchanged.
 ## Left out
 
 The editor panel, one board across chats, reordering, and editing by hand.
+
+## What is really running
+
+A board says what its main agent last wrote. In two busy chats nearly every
+task disagreed with what was running: "waiting" with agents on it, "working"
+with nothing on it, one stage marked while agents worked on three. So:
+
+- What is running comes only from Claude's own reports: agents, the main
+  agent's background commands, and the main agent while it is in a turn. The
+  phone's groups and blue dots follow that, not the status.
+- Agents can be on several stages of a task at once, and each such stage is
+  marked. A stage is the one named in `[task:<id>/<stage>]`, else the only one
+  whose name is in what the agent says it is doing.
+- "now" is the task the main agent itself is on. "outside" is a job Claude
+  cannot see; it is shown with the time it was last checked, since nothing
+  else can vouch for it.
+- Each update answers with every difference. The main agent can put agents in
+  their place through the tool, without sending them a message.

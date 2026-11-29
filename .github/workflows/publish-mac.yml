@@ -1,0 +1,66 @@
+name: Publish Mac builds
+
+# Sends a release's macOS packages to the marketplaces. They are built on
+# hq-mac and added to the release by scripts/release-mac.sh, which then starts
+# this. It is here only because the marketplaces' tokens are GitHub secrets: it
+# builds nothing, and needs no Mac.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'A released version, such as 1.2.3'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      OVSX_TOKEN: ${{ secrets.OVSX_TOKEN }}
+      VSCE_PAT: ${{ secrets.VSCE_PAT }}
+      # Through the environment, never into a script: an input is only text.
+      V: ${{ inputs.version }}
+    steps:
+      - name: Take both packages from the release
+        run: |
+          set -euo pipefail
+          [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a version"; exit 1; }
+          for arch in arm64 x64; do
+            gh release download "v$V" -R "$GITHUB_REPOSITORY" -p "claude-persist-$V-darwin-$arch.vsix"
+          done
+          ls -l
+
+      - name: Publish to Open VSX
+        if: env.OVSX_TOKEN != ''
+        run: |
+          set -uo pipefail
+          failed=0
+          for f in claude-persist-"$V"-darwin-*.vsix; do
+            for attempt in 1 2 3; do
+              npx --yes ovsx publish "$f" --skip-duplicate -p "$OVSX_TOKEN" && continue 2
+              echo "::warning::Open VSX, $f, attempt $attempt failed"
+              sleep $((attempt * 30))
+            done
+            failed=1
+          done
+          exit "$failed"
+
+      # Whether or not the other one worked: they are separate shops.
+      - name: Publish to the VS Code Marketplace
+        if: always() && env.VSCE_PAT != ''
+        run: |
+          set -uo pipefail
+          failed=0
+          for f in claude-persist-"$V"-darwin-*.vsix; do
+            for attempt in 1 2 3; do
+              npx --yes @vscode/vsce publish --skip-duplicate --packagePath "$f" -p "$VSCE_PAT" && continue 2
+              echo "::warning::Marketplace, $f, attempt $attempt failed"
+              sleep $((attempt * 30))
+            done
+            failed=1
+          done
+          exit "$failed"

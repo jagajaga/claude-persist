@@ -14,7 +14,13 @@ const ENDED = new Set(['completed', 'failed', 'killed', 'stopped']);
 /** How a message says its work is for later. */
 const LATER = /^(after|afterwards|later|then|next|when|once)\b/i;
 const WRAPPER = /^(<agent-message\b[^>]*>|.{0,80} sent a message( while you were working)?:)$/;
-const TAG = /\[task:\s*([a-z0-9][a-z0-9-]{0,39})\s*\]/gi;
+const TAG = /\[task:\s*([a-z0-9][a-z0-9-]{0,39})\s*(?:\/\s*([^\]\n]{1,40}?)\s*)?\]/gi;
+
+/** A board task, and the stage of it when one is named: `[task:search/Build]`. */
+export interface TaskRef {
+  task: string;
+  stage?: string;
+}
 
 /**
  * The board task a prompt is for: the one its first line names. Tags further
@@ -22,11 +28,17 @@ const TAG = /\[task:\s*([a-z0-9][a-z0-9-]{0,39})\s*\]/gi;
  * and a first line with several is for none of them.
  */
 export function taskTag(text: unknown): string | undefined {
+  return taskRef(text)?.task;
+}
+
+export function taskRef(text: unknown): TaskRef | undefined {
   if (typeof text !== 'string') return undefined;
   // Claude puts lines of its own above a message one agent sends another.
   const first = text.split('\n').find((line) => line.trim() && !WRAPPER.test(line.trim())) ?? '';
-  const named = new Set([...first.matchAll(TAG)].map((m) => m[1].toLowerCase()));
-  return named.size === 1 ? [...named][0] : undefined;
+  const tags = [...first.matchAll(TAG)].map((m) => ({ task: m[1].toLowerCase(), stage: m[2] as string | undefined }));
+  if (new Set(tags.map((t) => t.task)).size !== 1) return undefined;
+  const stages = new Set(tags.flatMap((t) => (t.stage ? [t.stage] : [])));
+  return { task: tags[0].task, ...(stages.size === 1 ? { stage: [...stages][0] } : {}) };
 }
 
 interface Live extends BoardAgent {
@@ -38,7 +50,9 @@ interface Live extends BoardAgent {
 export class LiveAgents {
   private readonly live = new Map<string, Live>();
   /** Outlives the agent: one resumed later, often without the tag, keeps its task. */
-  private readonly links = new Map<string, string>();
+  private readonly links = new Map<string, TaskRef>();
+  /** The main agent's background commands. An agent's own are part of its work. */
+  private readonly commands = new Map<string, { description: string; ref?: TaskRef; startedAt: number }>();
   private listed = new Set<string>();
   /** What each agent was last asked to do, in a few words. Kept as long as its task is. */
   private readonly doing = new Map<string, string>();
@@ -82,14 +96,20 @@ export class LiveAgents {
     switch (msg.subtype) {
       case 'task_started': {
         if (msg.ambient || msg.skip_transcript) return;
-        if (msg.task_type !== 'local_agent' && !msg.subagent_type) return; // a shell, not an agent
+        if (msg.task_type !== 'local_agent' && !msg.subagent_type) {
+          // A command or a watcher, not an agent.
+          if (msg.parent_task_id === undefined && msg.is_backgrounded !== false) {
+            this.commands.set(id, { description: describe(msg.description, 'Background command'), ref: taskRef(msg.description), startedAt: now });
+          }
+          return;
+        }
         const named = typeof msg.tool_use_id === 'string' ? msg.tool_use_id : undefined;
         const call = this.calls.get(id) ?? this.original(id) ?? named;
         // Newly created, it belongs to what its parent works on now. Resumed, it
         // may be on anything: a manager's task today says nothing about it.
         const created = call !== undefined && call === named;
         const parent = created && typeof msg.parent_task_id === 'string' ? this.links.get(msg.parent_task_id) : undefined;
-        const task = taskTag(msg.prompt) ?? taskTag(msg.description) ?? this.links.get(id) ?? parent;
+        const task = taskRef(msg.prompt) ?? taskRef(msg.description) ?? this.links.get(id) ?? parent;
         if (task) this.link(id, task);
         if (call) {
           this.calls.delete(id);
@@ -119,12 +139,12 @@ export class LiveAgents {
       }
       case 'task_updated': {
         const patch = (msg.patch ?? {}) as Record<string, unknown>;
-        if (typeof patch.status === 'string' && ENDED.has(patch.status)) this.live.delete(id);
+        if (typeof patch.status === 'string' && ENDED.has(patch.status)) this.ended(id);
         else if (current && typeof patch.is_backgrounded === 'boolean') current.background = patch.is_backgrounded;
         return;
       }
       case 'task_notification':
-        this.live.delete(id);
+        this.ended(id);
         return;
     }
   }
@@ -134,12 +154,21 @@ export class LiveAgents {
    * it without being started again, so the message is the only word of it.
    */
   private orders(msg: Record<string, unknown>): void {
+    const call = msg.parent_tool_use_id;
+    const sender = typeof call === 'string' ? [...this.live.values()].find((a) => this.calls.get(a.id) === call) : undefined;
     const content = (msg.message as { content?: unknown } | undefined)?.content;
     if (!Array.isArray(content)) return;
     for (const block of content as Array<{ type?: string; name?: string; input?: { to?: unknown; message?: unknown } }>) {
       if (block?.type !== 'tool_use' || block.name !== 'SendMessage') continue;
+      // A helper telling the agent it works for how it went is a report, not an order.
+      if (sender?.parent !== undefined && sender.parent === block.input?.to) continue;
       this.order(block.input);
     }
+  }
+
+  private ended(id: string): void {
+    this.live.delete(id);
+    this.commands.delete(id);
   }
 
   /**
@@ -149,11 +178,12 @@ export class LiveAgents {
    */
   order(input: unknown): void {
     const { to, message, summary } = (input ?? {}) as { to?: unknown; message?: unknown; summary?: unknown };
-    const task = taskTag(message);
+    const task = taskRef(message);
     if (typeof to !== 'string' || !task) return;
     const what = typeof summary === 'string' ? summary.replace(/\s+/g, ' ').trim() : '';
     if (LATER.test(what)) return; // to do once what it is on now is finished
     this.link(to, task);
+    this.ordersGiven++;
     if (what) this.doing.set(to, what.slice(0, 100));
     else this.doing.delete(to);
   }
@@ -161,6 +191,7 @@ export class LiveAgents {
   /** Claude's process is gone, and its agents with it. Their tasks are remembered for a resume. */
   clear(): void {
     this.live.clear();
+    this.commands.clear();
     this.listed.clear();
   }
 
@@ -168,14 +199,14 @@ export class LiveAgents {
     const helpers = new Map<string, Set<string>>();
     for (const { id, parent } of this.live.values()) {
       const task = this.links.get(id);
-      if (parent && task) helpers.set(parent, (helpers.get(parent) ?? new Set()).add(task));
+      if (parent && task) helpers.set(parent, (helpers.get(parent) ?? new Set()).add(task.task));
     }
     return [...this.live.values()].map(({ runId: _run, background: _bg, parent: _parent, ...agent }) => {
       const task = this.links.get(agent.id);
       const described = { ...agent, description: this.doing.get(agent.id) ?? agent.description };
       // With helpers on several tasks it manages them all, whichever it last heard about.
       const manages = (helpers.get(agent.id)?.size ?? 0) > 1;
-      return task && !manages ? { ...described, task } : described;
+      return task && !manages ? { ...described, ...task } : described;
     });
   }
 
@@ -187,11 +218,34 @@ export class LiveAgents {
   private level(tasks: unknown): void {
     if (!Array.isArray(tasks)) return;
     const ids = new Set(tasks.map((t) => (t as { task_id?: unknown } | null)?.task_id).filter((v): v is string => typeof v === 'string'));
-    for (const id of this.listed) if (!ids.has(id)) this.live.delete(id);
+    for (const id of this.listed) if (!ids.has(id)) this.ended(id);
     this.listed = ids;
   }
 
-  private link(id: string, task: string): void {
+  /** The main agent's own background commands, and the task each one says it is for. */
+  listCommands(): BoardAgent[] {
+    return [...this.commands].map(([id, c]) => ({ id, kind: 'command' as const, description: c.description, ...c.ref, startedAt: c.startedAt, steps: 0 }));
+  }
+
+  /** Is there an agent or command by this id at work? */
+  has(id: string): boolean {
+    return this.live.has(id) || this.commands.has(id);
+  }
+
+  /** Put an agent or a command where the main agent says it is. False when there is none by that id at work. */
+  assign(id: string, ref: TaskRef): boolean {
+    const command = this.commands.get(id);
+    if (command) command.ref = ref;
+    else if (this.live.has(id)) this.link(id, ref);
+    else return false;
+    this.ordersGiven++;
+    return true;
+  }
+
+  /** Goes up whenever an agent is given other work, which no task report says. */
+  ordersGiven = 0;
+
+  private link(id: string, task: TaskRef): void {
     this.links.delete(id); // re-inserted, so the oldest go first
     this.links.set(id, task);
     for (const oldest of this.links.keys()) {
@@ -203,7 +257,7 @@ export class LiveAgents {
   }
 }
 
-function describe(raw: unknown): string {
+function describe(raw: unknown, otherwise = 'Agent'): string {
   const text = typeof raw === 'string' ? raw.replace(/\[task:[^\]]*\]/gi, '').replace(/\s+/g, ' ').trim() : '';
-  return text ? text.slice(0, 100) : 'Agent';
+  return text ? text.slice(0, 100) : otherwise;
 }

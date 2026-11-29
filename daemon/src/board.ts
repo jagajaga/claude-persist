@@ -17,7 +17,7 @@ export const MAX_OPEN_TASKS = 200;
 export const MAX_DONE_TASKS = 100;
 export const MAX_CHANGES = 200;
 export const MAX_DECISIONS = 5;
-const LIMIT = { note: 400, title: 80, line: 120, about: 400, stageNote: 60, stage: 14, question: 120, detail: 300, option: 40 };
+const LIMIT = { note: 400, title: 80, line: 120, about: 400, stageNote: 60, stage: 14, outside: 100, question: 120, detail: 300, option: 40 };
 
 export interface TaskPatch {
   id: string;
@@ -28,10 +28,12 @@ export interface TaskPatch {
   line?: string;
   about?: string;
   stage_notes?: Record<string, string>;
+  outside?: string;
 }
 
 export interface BoardUpdate {
   note?: string;
+  now?: string;
   tasks?: TaskPatch[];
   remove_tasks?: string[];
   ask?: Array<{ id: string; title: string; detail?: string; options: string[] }>;
@@ -107,6 +109,9 @@ function applyTask(before: BoardTask | undefined, patch: TaskPatch, now: number,
 
   const line = text(patch.line, before?.line, LIMIT.line);
   const about = text(patch.about, before?.about, LIMIT.about);
+  // Said to be running, and when: nothing here can check it, so it is only as good as its time.
+  const outside = status === 'done' ? undefined : text(patch.outside, before?.outside, LIMIT.outside);
+  const outsideAt = patch.outside === undefined ? before?.outsideAt : now;
   return {
     id,
     title,
@@ -115,6 +120,7 @@ function applyTask(before: BoardTask | undefined, patch: TaskPatch, now: number,
     stage,
     ...(line ? { line } : {}),
     ...(about ? { about } : {}),
+    ...(outside ? { outside, outsideAt: outsideAt ?? now } : {}),
     ...(Object.keys(notes).length ? { stageNotes: notes } : {}),
     updatedAt: now,
     ...(status === 'done' ? { doneAt: before?.status === 'done' ? (before.doneAt ?? now) : now } : {}),
@@ -141,7 +147,7 @@ function changeOf(before: BoardTask | undefined, after: BoardTask): { kind: Boar
  */
 export function applyUpdate(board: Board, update: BoardUpdate, at: { now: number; chatSeq: number }): Board {
   const touched = [update.tasks, update.remove_tasks, update.ask, update.clear_decisions].some((l) => l && l.length > 0);
-  if (update.note === undefined && !touched) throw new Error('nothing to update');
+  if (update.note === undefined && update.now === undefined && !touched) throw new Error('nothing to update');
 
   const tasks = new Map(board.tasks.map((t) => [t.id, t]));
   // The first filling of a board is not news: it would be one line per task.
@@ -163,8 +169,8 @@ export function applyUpdate(board: Board, update: BoardUpdate, at: { now: number
   }
 
   const all = [...tasks.values()];
-  const open = all.filter((t) => t.status !== 'done');
-  if (open.length > MAX_OPEN_TASKS) throw new Error(`a board holds at most ${MAX_OPEN_TASKS} open tasks; remove or combine some`);
+  const unfinished = all.filter((t) => t.status !== 'done');
+  if (unfinished.length > MAX_OPEN_TASKS) throw new Error(`a board holds at most ${MAX_OPEN_TASKS} open tasks; remove or combine some`);
   const keptDone = new Set(
     all
       .filter((t) => t.status === 'done')
@@ -199,11 +205,18 @@ export function applyUpdate(board: Board, update: BoardUpdate, at: { now: number
   }
   if (decisions.size > MAX_DECISIONS) throw new Error(`at most ${MAX_DECISIONS} decisions can wait at once; clear the answered ones`);
 
+  const open = (id: string) => all.some((t) => t.id === id && t.status !== 'done');
+  if (update.now && !open(update.now)) throw new Error(`"now" must be an open task; there is none called "${update.now}"`);
+  // Finished or removed, it is no longer what the main agent is on.
+  const wanted = update.now ?? board.now;
+  const current = wanted && open(wanted) ? wanted : undefined;
+
   let n = board.lastChange;
   const changes = firstFill ? [] : news.map((c) => ({ ...c, n: ++n, at: at.now }));
   const note = text(update.note, board.note, LIMIT.note);
   return {
     ...(note ? { note } : {}),
+    ...(current ? { now: current } : {}),
     updatedAt: at.now,
     tasks: all.filter((t) => t.status !== 'done' || keptDone.has(t.id)),
     decisions: [...decisions.values()],
@@ -291,7 +304,7 @@ export class Boards {
   /** A fork starts from the same tasks; the original's open questions stay the original's. */
   copy(from: string, to: string): void {
     const board = this.get(from);
-    if (board) this.put(to, { ...board, decisions: [] });
+    if (board) this.put(to, { ...board, now: undefined, decisions: [] });
   }
 
   remove(sessionId: string): void {

@@ -2,16 +2,22 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Board } from '@claude-persist/shared';
 import { applyUpdate, emptyBoard, type BoardUpdate } from './board.js';
-import { Approvals, boardOptions, handleUpdate, readout, writeGuard } from './boardTool.js';
+import { Approvals, type AgentPlace, boardOptions, handleUpdate, readout, writeGuard } from './boardTool.js';
 
 const UPDATE = 'mcp__taskboard__update';
 const NOTE: BoardUpdate = { note: 'Hello' };
 
-function access() {
+function access(wrong: string[] = []) {
   const held: { board: Board | null } = { board: null };
   return {
     held,
     read: () => held.board,
+    differences: (): string[] => wrong,
+    placed: [] as AgentPlace[],
+    assign(places: AgentPlace[]): void {
+      if (places.some((p) => p.id === 'gone')) throw new Error('nothing called "gone" is running');
+      this.placed.push(...places);
+    },
     update: (u: BoardUpdate) => (held.board = applyUpdate(held.board ?? emptyBoard(), u, { now: 1, chatSeq: 1 })),
   };
 }
@@ -83,4 +89,34 @@ test('each query gets a server of its own, with the write guarded', () => {
   const b = boardOptions(access());
   assert.notEqual((a.mcpServers?.taskboard as { instance: unknown }).instance, (b.mcpServers?.taskboard as { instance: unknown }).instance);
   assert.deepEqual(a.hooks?.PreToolUse?.map((h) => h.matcher), [UPDATE, 'mcp__taskboard__read']);
+});
+
+test('each update says where the board and what is running disagree, or that they match', async () => {
+  const run = async (wrong: string[]) => {
+    const approvals = new Approvals();
+    await guard(approvals, { tool_use_id: 't1' });
+    return handleUpdate(access(wrong), approvals, NOTE, call('t1')).content[0].text;
+  };
+  assert.match(await run(['"maps" is waiting, but 2 agents running on it']), /disagree; put this right now:\n- "maps" is waiting/);
+  assert.match(await run([]), /It matches what is running\.$/);
+  const board = applyUpdate(emptyBoard(), { note: 'x' }, { now: 1, chatSeq: 1 });
+  assert.deepEqual(JSON.parse(readout(board, ['one'])).disagrees_with_what_is_running, ['one']);
+});
+
+test('agents can be put in their place alone, without touching the board', async () => {
+  const a = access();
+  a.update(NOTE);
+  const before = a.held.board;
+  const send = async (id: string, args: object) => {
+    const approvals = new Approvals();
+    await guard(approvals, { tool_use_id: id });
+    return handleUpdate(a, approvals, args, call(id));
+  };
+  assert.match((await send('t1', { agents: [{ id: 'a', task: 'x' }] })).content[0].text, /^Saved\./);
+  assert.deepEqual(a.placed, [{ id: 'a', task: 'x' }]);
+  assert.equal(a.held.board, before);
+  const refused = await send('t2', { note: 'New', agents: [{ id: 'gone', task: 'x' }] });
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0].text, /board is saved, but not where the agents are: nothing called "gone"/);
+  assert.equal(a.held.board?.note, 'New');
 });

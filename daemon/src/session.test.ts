@@ -1480,7 +1480,7 @@ test("an agent's own events can be read by themselves, and only its own", () => 
   assert.deepEqual(texts, ['a one', 'a two']);
   assert.equal(log.done, false);
   assert.deepEqual(session.agentLog('a', log.events[0].seq).events.length, 1, 'only what is new');
-  assert.deepEqual(session.activity.byTask, { search: 1 });
+  assert.deepEqual(session.running.agents.map((a) => a.task), ['search', undefined]);
   sdkMessage(session, { type: 'system', subtype: 'task_notification', task_id: 'a', status: 'completed' });
   assert.equal(session.agentLog('a', -1).done, true);
   assert.equal(session.agentLog('a', -1).events.length, 2, 'still readable once finished');
@@ -1524,4 +1524,30 @@ test('after a server restart a resumed agent is still on its task, with its earl
   sdkMessage(after, { type: 'assistant', parent_tool_use_id: 'toolu_made_QZ42', message: { content: [{ type: 'text', text: 'since' }] } });
   assert.deepEqual(after.liveAgents.list().map((a) => [a.task, a.description]), [['search', 'Check the index']]);
   assert.deepEqual(after.agentLog('h2', -1).events.map((e) => (e.event as { text?: string }).text), ['from before', 'since']);
+});
+
+test('giving an agent other work while it works says that what is running changed', () => {
+  let told = 0;
+  const meta = { id: `reorder-${Date.now()}`, title: 't', cwd: '/tmp', createdAt: 0, lastActivityAt: 0 };
+  const session = new DaemonSession(meta, { ...noopCallbacks, onActivity: () => told++ });
+  const send = (message: string) =>
+    sdkMessage(session, { type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'tool_use', id: 'x', name: 'SendMessage', input: { to: 'a', message } }] } });
+  send('[task:search]\nGo');
+  assert.equal(told > 0, true);
+  const before = told;
+  send('Thanks');
+  assert.equal(told, before);
+});
+
+test('what the main agent itself is doing: its newest tool, never a helper\'s, and nothing once its turn is over', () => {
+  const session = makeSession(`main-work-${Date.now()}`);
+  const use = (name: string, parent: string | null) =>
+    sdkMessage(session, { type: 'assistant', parent_tool_use_id: parent, message: { content: [{ type: 'tool_use', id: name, name, input: {} }] } });
+  use('Bash', null);
+  use('Read', 'helper-call');
+  assert.equal(session.mainWork.lastTool, 'Bash');
+  assert.equal(session.running.inTurn, true);
+  sdkMessage(session, { type: 'result', subtype: 'success', result: 'ok' });
+  assert.equal(session.running.inTurn, false);
+  assert.equal(session.mainWork.lastTool, undefined);
 });

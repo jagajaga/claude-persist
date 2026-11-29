@@ -292,7 +292,7 @@ test('e2e: a phone on the board is sent what was asked, without attaching to the
   try {
     await ask('watchBoard', { sessionId: s.id });
     assert.deepEqual((await ask('talk', { sessionId: s.id, sinceSeq: -1 })).result, {
-      replies: [], asked: [], activity: { running: false, agents: 0, background: 0 },
+      replies: [], asked: [], activity: { running: false, agents: 0, background: 0, byTask: {}, work: {} },
     });
     await ask('sendMessage', { sessionId: s.id, text: 'How is it going?', clientMessageId: 'talk-1' });
     const talk = got.filter((m) => m.kind === 'talk' && m.sessionId === s.id);

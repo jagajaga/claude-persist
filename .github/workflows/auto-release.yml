@@ -85,7 +85,10 @@ jobs:
           echo "version=$NEW" >> "$GITHUB_OUTPUT"
 
   # -------------------------------------------------------------- package
-  # One vsix per platform, each built on that platform.
+  # One vsix per platform, each built on that platform -- except macOS, which is
+  # built on hq-mac and added to the release by scripts/release-mac.sh. Mac
+  # builds never run on GitHub's machines, and hq-mac must never be a runner
+  # for this public repository; daemon/src/workflows.test.ts holds both.
   #
   # The native `claude` the SDK spawns ships as one npm package per platform,
   # and npm installs only the one matching the host — so the only honest way to
@@ -112,22 +115,14 @@ jobs:
           - runner: ubuntu-24.04-arm
             target: linux-arm64
             label: linux-arm64
-          # Intel macOS. GitHub retired the macos-13 label, and a matrix leg
-          # naming a runner that no longer exists does not fail — it queues
-          # forever, holding the release (and, through the concurrency group,
-          # every release behind it). Hence the timeout below.
-          - runner: macos-15-intel
-            target: darwin-x64
-            label: darwin-x64
-          - runner: macos-latest
-            target: darwin-arm64
-            label: darwin-arm64
           - runner: windows-latest
             target: win32-x64
             label: win32-x64
     runs-on: ${{ matrix.runner }}
-    # A leg that cannot start must fail rather than wait: publish tolerates a
-    # missing platform, but nothing tolerates a job that never ends.
+    # A leg naming a runner GitHub has retired does not fail — it queues
+    # forever, holding this release and every one behind it. It must fail
+    # rather than wait: publish tolerates a missing platform, but nothing
+    # tolerates a job that never ends.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -189,7 +184,7 @@ jobs:
             echo "::error::universal vsix missing — refusing to publish a release nobody can install"
             exit 1
           }
-          for t in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64; do
+          for t in linux-x64 linux-arm64 win32-x64; do
             test -f "claude-persist-${V}-${t}.vsix" \
               || echo "::warning::no build for ${t}; those users get the universal vsix"
           done
@@ -223,6 +218,8 @@ jobs:
           | macOS, Intel | `claude-persist-__V__-darwin-x64.vsix` |
           | Windows x64 | `claude-persist-__V__-win32-x64.vsix` |
           | Anything else (Alpine, ARM Windows, …) | `claude-persist-__V__.vsix` |
+
+          The macOS files are added a little after the others.
 
           The platform builds bundle the Claude Code runtime and need nothing
           installed. The last one carries no runtime (1 MB) and drives the Claude

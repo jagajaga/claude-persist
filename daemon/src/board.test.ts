@@ -202,3 +202,23 @@ test('a fork takes the tasks but not the questions; deleting takes it all', () =
   assert.equal(s.open().get('c1'), null);
   assert.equal(s.open().get('c2')?.tasks.length, 2);
 });
+
+test('the task the main agent is on must be open, and is let go when it ends', () => {
+  const b = build(FIRST, { now: 'search' });
+  assert.equal(b.now, 'search');
+  assert.equal(applyUpdate(b, { note: 'x' }, at(3)).now, 'search');
+  assert.equal(applyUpdate(b, { now: '' }, at(3)).now, undefined);
+  assert.equal(applyUpdate(b, { tasks: [{ id: 'search', status: 'done' }] }, at(3)).now, undefined);
+  assert.equal(applyUpdate(b, { remove_tasks: ['search'] }, at(3)).now, undefined);
+  assert.throws(() => applyUpdate(b, { now: 'ghost' }, at(3)), /must be an open task/);
+});
+
+test('a job Claude cannot see is kept with when it was last checked, until it ends', () => {
+  const b = build(FIRST, { tasks: [{ id: 'search', outside: 'Tests on another machine' }] });
+  const of = (x: Board) => [x.tasks[0].outside, x.tasks[0].outsideAt];
+  assert.deepEqual(of(b), ['Tests on another machine', 2]);
+  assert.deepEqual(of(applyUpdate(b, { tasks: [{ id: 'search', line: 'x' }] }, at(9))), ['Tests on another machine', 2], 'another change is not a check');
+  assert.deepEqual(of(applyUpdate(b, { tasks: [{ id: 'search', outside: 'Tests on another machine' }] }, at(9))), ['Tests on another machine', 9]);
+  assert.deepEqual(of(applyUpdate(b, { tasks: [{ id: 'search', outside: '' }] }, at(9))), [undefined, undefined]);
+  assert.equal(applyUpdate(b, { tasks: [{ id: 'search', status: 'done' }] }, at(9)).tasks[0].outside, undefined);
+});

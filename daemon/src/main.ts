@@ -6,6 +6,7 @@ import { appRelease } from './appRelease.js';
 import { FcmSender, PushTokens, createPush } from './push.js';
 import { coalescingSender } from './coalesce.js';
 import { Boards } from './board.js';
+import { assignWork, differences, mainTask, placed, taskWork, type Running } from './taskWork.js';
 import { Talks } from './talk.js';
 import { shouldActivateAfterSignIn } from './signInPolicy.js';
 import { accessTokenOf, fetchAccountLimits } from './accountLimits.js';
@@ -18,6 +19,7 @@ import path from 'node:path';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type {
   AccountInfo,
+  BoardAgent,
   ChatActivity,
   ModelDescriptor,
   PersistedEvent,
@@ -139,6 +141,8 @@ interface Client {
 const boards = new Boards(boardPath, {
   changed(sessionId, board) {
     for (const client of clients) if (client.boards.has(sessionId)) client.send({ kind: 'board', sessionId, board });
+    // What is running is shown by the board's own tasks and stages.
+    activityChanged(sessionId);
   },
   asked(sessionId, decision) {
     void push.notify({ kind: 'attention', sessionId, title: registry.get(sessionId)?.title || 'Claude', text: decision.title, requestId: `board:${decision.id}` });
@@ -156,7 +160,26 @@ const talks = new Talks(
   logLine,
 );
 const NOTHING_RUNNING: ChatActivity = { running: false, agents: 0, background: 0 };
-const activityOf = (sessionId: string): ChatActivity => sessions.get(sessionId)?.activity ?? NOTHING_RUNNING;
+const NO_WORK: Running = { agents: [], commands: [], inTurn: false };
+const runningIn = (sessionId: string): Running => sessions.get(sessionId)?.running ?? NO_WORK;
+
+function activityOf(sessionId: string): ChatActivity {
+  const work = taskWork(boards.get(sessionId), runningIn(sessionId));
+  // For apps that only count agents.
+  const byTask = Object.fromEntries(Object.entries(work).filter(([, w]) => w.agents > 0).map(([id, w]) => [id, w.agents]));
+  return { ...(sessions.get(sessionId)?.activity ?? NOTHING_RUNNING), byTask, work };
+}
+
+/** Everything at work, for an open task: the main agent first, then agents, then its commands. */
+function workIn(sessionId: string): BoardAgent[] {
+  const session = sessions.get(sessionId);
+  if (!session) return [];
+  const board = boards.get(sessionId);
+  const running = session.running;
+  const task = board ? mainTask(board, running) : undefined;
+  const main: BoardAgent[] = task ? [{ id: 'main', kind: 'main', description: 'Main agent', task, steps: 0, ...session.mainWork }] : [];
+  return [...main, ...placed(board, running)];
+}
 
 function sendTalk(sessionId: string, reply?: TalkReply): void {
   const watching = [...clients].filter((c) => c.boards.has(sessionId));
@@ -475,6 +498,11 @@ const callbacks = {
     return boardTool?.boardOptions({
       read: () => boards.get(sessionId),
       update: (update) => boards.update(sessionId, update, getSession(sessionId).eventCount),
+      differences: (board) => differences(board, runningIn(sessionId)),
+      assign: (places) => {
+        assignWork(boards.get(sessionId), getSession(sessionId).liveAgents, places);
+        activityChanged(sessionId);
+      },
     });
   },
   onMetaChanged(): void {
@@ -900,7 +928,7 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
       return sessions.get(req.sessionId)?.agentLog(req.agentId, req.sinceSeq) ?? { events: [], done: true, hasEarlier: false };
     case 'boardAgents':
       // Never loads a chat to answer: one not loaded has no agents.
-      return sessions.get(req.sessionId)?.liveAgents.list() ?? [];
+      return workIn(req.sessionId);
     case 'setOptions': {
       if (typeof req.switchAccountOnLimit === 'boolean') {
         options.switchAccountOnLimit = req.switchAccountOnLimit;

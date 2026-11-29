@@ -127,7 +127,7 @@ with `pkill -f 'claude-persist.*daemon/dist/main.js'`, and delete
 ```bash
 npm install
 npm run build          # tsc for shared, daemon and extension
-npm test               # 608 daemon + 313 extension tests
+npm test               # 651 daemon + 313 extension tests
 ./scripts/package.sh   # -> claude-persist-<version>.vsix, no bundled runtime
 ```
 
@@ -145,6 +145,7 @@ rather than the bundled daemon, point `claudePersist.daemonEntry` at
 | `scripts/package.sh` | Builds a `.vsix`, optionally with a platform runtime |
 | `scripts/changelog.sh` | Regenerates `extension/CHANGELOG.md` from tags |
 | `scripts/publish-ovsx.sh` | Manual Open VSX publish, for when CI could not |
+| `scripts/release-mac.sh` | Builds a release's macOS packages on our own Mac, over ssh, and adds them to the release |
 | `scripts/fix-mobile-keyboard.sh` | Patches code-server for Android keyboards |
 
 ### Packaging a .vsix

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LiveAgents, taskTag } from './liveAgents.js';
+import { LiveAgents, taskRef, taskTag } from './liveAgents.js';
 
 const sys = (subtype: string, task_id: string, more: object = {}) => ({ type: 'system', subtype, task_id, ...more });
 const start = (id: string, more: object = {}) =>
@@ -144,4 +144,42 @@ test('an agent whose helpers are on several tasks manages them, and is on none',
   w.note(sys('task_notification', 'h2', { status: 'completed' }));
   assert.equal(taskOfM(), 'search');
   assert.equal('parent' in w.live.list()[0], false);
+});
+
+test('a tag can name the stage too', () => {
+  assert.deepEqual(taskRef('[task:services/Maps] Check it'), { task: 'services', stage: 'Maps' });
+  assert.deepEqual(taskRef('[task: services / Other services ]'), { task: 'services', stage: 'Other services' });
+  assert.deepEqual(taskRef('[task:services]'), { task: 'services' });
+  assert.deepEqual(taskRef('[task:services/Maps] then [task:services/Gmail]'), { task: 'services' }, 'two stages of one task: only the task is sure');
+  const w = watching(start('a', { prompt: '[task:services/Maps]' }));
+  assert.equal(w.live.list()[0].stage, 'Maps');
+  w.live.order({ to: 'a', message: '[task:services]', summary: 'Something else' });
+  assert.equal(w.live.list()[0].stage, undefined, 'the stage of its last work does not stay');
+});
+
+test("the main agent's background commands are listed with their task until they end; a helper's are its own", () => {
+  const command = (id: string, more: object = {}) =>
+    sys('task_started', id, { task_type: 'local_bash', is_backgrounded: true, description: '[task:proofs/Checks] Watch the queue', run_id: 'r1', ...more });
+  const w = watching(command('c1'), command('c2', { description: 'Build' }), command('h', { parent_task_id: 'helper' }), command('fg', { is_backgrounded: false }));
+  assert.deepEqual(w.live.listCommands().map((c) => [c.id, c.kind, c.description, c.task, c.stage]), [
+    ['c1', 'command', 'Watch the queue', 'proofs', 'Checks'],
+    ['c2', 'command', 'Build', undefined, undefined],
+  ]);
+  assert.deepEqual(w.ids(), [], 'and none of them is an agent');
+  w.note(sys('task_notification', 'c1', { run_id: 'r1' }));
+  w.note({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'c2' }] });
+  w.note({ type: 'system', subtype: 'background_tasks_changed', tasks: [] });
+  assert.deepEqual(w.live.listCommands(), []);
+});
+
+test('a helper reporting to the agent it works for gives it no work', () => {
+  const live = new LiveAgents();
+  live.note(start('m', { prompt: '[task:search]', description: 'Manager', tool_use_id: 'call-m' }));
+  live.note(start('h', { parent_task_id: 'm', tool_use_id: 'call-h' }));
+  const send = (from: string, to: string) =>
+    live.note({ type: 'assistant', parent_tool_use_id: from, message: { content: [{ type: 'tool_use', name: 'SendMessage', input: { to, message: '[task:export]', summary: 'Three hashes' } }] } });
+  send('call-h', 'm');
+  assert.deepEqual(live.list().map((a) => [a.id, a.description, a.task]), [['m', 'Manager', 'search'], ['h', 'Agent h', 'search']]);
+  send('call-m', 'h');
+  assert.deepEqual([live.list()[1].description, live.list()[1].task], ['Three hashes', 'export']);
 });

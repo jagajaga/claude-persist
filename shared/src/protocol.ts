@@ -59,6 +59,22 @@ export interface ChatActivity {
   background: number;
   /** Agents at work on each board task, by task id. */
   byTask?: Record<string, number>;
+  /**
+   * What is really running on each board task, by task id; a task not in it
+   * has nothing. Absent from servers that only counted agents.
+   */
+  work?: Record<string, TaskWork>;
+}
+
+/** What is running on one task, from Claude's own reports and not from what the board says. */
+export interface TaskWork {
+  agents: number;
+  /** The main agent's own background commands. */
+  commands: number;
+  /** The main agent itself is in a turn on it. */
+  main: boolean;
+  /** How many of them are on each stage, by stage name, where that is known. */
+  stages: Record<string, number>;
 }
 
 /** What one agent has done, oldest first: its own events, nothing of the main agent's. */
@@ -370,6 +386,9 @@ export interface BoardTask {
   stageNotes?: Record<string, string>;
   updatedAt: number;
   doneAt?: number;
+  /** A job Claude cannot see, such as one on another machine, and when the main agent last said it was running. */
+  outside?: string;
+  outsideAt?: number;
   /** Where the chat was when this task last changed, for "Show in chat". */
   chatSeq: number;
 }
@@ -401,6 +420,8 @@ export interface BoardChange {
 /** A chat's task board. Only the chat's main agent writes it. */
 export interface Board {
   note?: string;
+  /** The task the main agent itself is on. */
+  now?: string;
   updatedAt: number;
   tasks: BoardTask[];
   decisions: BoardDecision[];
@@ -416,6 +437,10 @@ export interface BoardAgent {
   description: string;
   /** The board task it works on; absent when the main agent did not say. */
   task?: string;
+  /** Which of the task's stages, when that is known. */
+  stage?: string;
+  /** The main agent itself, or one of its background commands; absent for an agent. */
+  kind?: 'main' | 'command';
   startedAt: number;
   steps: number;
   lastTool?: string;

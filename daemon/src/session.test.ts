@@ -1436,3 +1436,31 @@ test('a chat whose process ends has no agents left, whatever the other list says
   (session as unknown as { disposeActiveQuery(): void }).disposeActiveQuery();
   assert.deepEqual(session.liveAgents.list(), []);
 });
+
+test('what is running: agents and background commands apart, and neither lapses when quiet', () => {
+  const session = makeSession(`activity-${Date.now()}`);
+  assert.deepEqual(session.activity, { running: false, agents: 0, background: 0 });
+  sdkMessage(session, { type: 'system', subtype: 'task_started', task_id: 'a', task_type: 'local_agent', description: 'Look around', is_backgrounded: true });
+  sdkMessage(session, {
+    type: 'system',
+    subtype: 'background_tasks_changed',
+    tasks: ['a', 'not-reported-yet'].map((task_id) => ({ task_id, task_type: 'local_agent' })).concat({ task_id: 'sh', task_type: 'local_bash' }),
+  });
+  for (const a of (session as unknown as { agents: Map<string, { lastActivityAt: number }> }).agents.values()) a.lastActivityAt -= 10 * 60_000;
+  session.status = 'idle';
+  assert.deepEqual(session.activity, { running: false, agents: 1, background: 1 });
+  sdkMessage(session, { type: 'system', subtype: 'background_tasks_changed', tasks: [] });
+  assert.deepEqual(session.activity, { running: false, agents: 0, background: 0 });
+});
+
+test('an agent starting or ending says that what is running changed; its steps do not', () => {
+  let told = 0;
+  const meta = { id: `activity-told-${Date.now()}`, title: 't', cwd: '/tmp', createdAt: 0, lastActivityAt: 0 };
+  const session = new DaemonSession(meta, { ...noopCallbacks, onActivity: () => told++ });
+  sdkMessage(session, { type: 'system', subtype: 'task_started', task_id: 'a', task_type: 'local_agent', description: 'x' });
+  assert.equal(told, 1);
+  sdkMessage(session, { type: 'assistant', parent_tool_use_id: 'p', message: { content: [{ type: 'text', text: 'hm' }] } });
+  assert.equal(told, 1);
+  sdkMessage(session, { type: 'system', subtype: 'task_notification', task_id: 'a', status: 'completed' });
+  assert.equal(told, 2);
+});

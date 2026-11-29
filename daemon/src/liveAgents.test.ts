@@ -17,6 +17,10 @@ test('the task is read from the prompt', () => {
   assert.equal(taskTag('[Task: Login-Fix ] do it'), 'login-fix');
   assert.equal(taskTag('no tag, task:login'), undefined);
   assert.equal(taskTag(undefined), undefined);
+  assert.equal(taskTag('\n[task:login-fix] go'), 'login-fix');
+  assert.equal(taskTag('Resume your helpers:\n- one: [task:search]\n- two: [task:export]'), undefined, 'orders to a manager');
+  assert.equal(taskTag('[task:search] and [task:export]'), undefined);
+  assert.equal(taskTag('Manage the helpers.\nOne of them is on [task:search].'), undefined);
 });
 
 test('an agent shows its task, its steps and the tool it is using', () => {

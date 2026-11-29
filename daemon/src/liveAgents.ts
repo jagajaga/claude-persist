@@ -11,9 +11,17 @@ import type { BoardAgent } from '@claude-persist/shared';
 const MAX_LINKS = 500;
 const ENDED = new Set(['completed', 'failed', 'killed', 'stopped']);
 
-/** The board task a prompt names, if it names one. */
+const TAG = /\[task:\s*([a-z0-9][a-z0-9-]{0,39})\s*\]/gi;
+
+/**
+ * The board task a prompt is for: the one its first line names. Tags further
+ * down are about other agents' work -- a manager's orders name every task --
+ * and a first line with several is for none of them.
+ */
 export function taskTag(text: unknown): string | undefined {
-  return typeof text === 'string' ? /\[task:\s*([a-z0-9][a-z0-9-]{0,39})\s*\]/i.exec(text)?.[1].toLowerCase() : undefined;
+  if (typeof text !== 'string') return undefined;
+  const named = new Set([...text.trimStart().split('\n', 1)[0].matchAll(TAG)].map((m) => m[1].toLowerCase()));
+  return named.size === 1 ? [...named][0] : undefined;
 }
 
 interface Live extends BoardAgent {

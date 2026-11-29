@@ -71,6 +71,7 @@ test('one mistake leaves the whole board as it was, and says what is wrong', () 
     [{ tasks: [{ id: 'new', title: 'New' }] }, /needs its own stages/],
     [{ tasks: [{ id: 'Bad Id', title: 'x' }] }, /lowercase/],
     [{ tasks: [{ id: 'search', title: 'Renamed' }, { id: 'export', stage: 'Nope' }] }, /its stages are Outline/],
+    [{ tasks: [{ id: 'search', stages: ['Smoke tests and more', 'Ship'], stage: 'Ship' }] }, /at most 14/],
     [{ tasks: [{ id: 'search', stages: ['One'] }] }, /2 to 6/],
     [{ tasks: [{ id: 'search', stages: ['One', 'one'] }] }, /twice/],
     [{ tasks: [{ id: 'search', stages: ['Draft', 'Send'] }] }, /which one it is at/],

@@ -6,6 +6,7 @@ import { appRelease } from './appRelease.js';
 import { FcmSender, PushTokens, createPush } from './push.js';
 import { coalescingSender } from './coalesce.js';
 import { Boards } from './board.js';
+import { Talks } from './talk.js';
 import { shouldActivateAfterSignIn } from './signInPolicy.js';
 import { accessTokenOf, fetchAccountLimits } from './accountLimits.js';
 import { newestOfEachFamily } from './modelList.js';
@@ -17,19 +18,22 @@ import path from 'node:path';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type {
   AccountInfo,
+  ChatActivity,
   ModelDescriptor,
   PersistedEvent,
   RateLimits,
   Request,
   ServerMessage,
   SessionInfo,
+  TalkReply,
+  TalkState,
   UsageSnapshot,
 } from '@claude-persist/shared';
 import type { HelloResult } from '@claude-persist/shared';
 import { PROTOCOL_VERSION } from '@claude-persist/shared';
 import { NO_CLAUDE_MESSAGE, claudeExecutable } from './claudeExecutable.js';
 import { AccountUsageStore } from './accountUsage.js';
-import { baseDir, boardPath, ensureDirs, gatewayPort, gatewayProtect, socketPath, socketIsFile, lockPath, sessionLogPath, logPath, pendingTurnSessionIds, pendingTurnPath } from './paths.js';
+import { baseDir, boardPath, talkPath, ensureDirs, gatewayPort, gatewayProtect, socketPath, socketIsFile, lockPath, sessionLogPath, logPath, pendingTurnSessionIds, pendingTurnPath } from './paths.js';
 import { releaseLock } from './lock.js';
 import { claimOwnership } from './ownership.js';
 import { Registry } from './registry.js';
@@ -143,6 +147,49 @@ const boards = new Boards(boardPath, {
     void push.notify({ kind: 'resolved', sessionId, title: '', text: '', requestId: `board:${decisionId}` });
   },
 });
+const talks = new Talks(
+  talkPath,
+  (sessionId) => {
+    const session = getSession(sessionId);
+    return session.eventsSince(Math.max(0, session.eventCount - 1000), 1000).events;
+  },
+  logLine,
+);
+const NOTHING_RUNNING: ChatActivity = { running: false, agents: 0, background: 0 };
+const activityOf = (sessionId: string): ChatActivity => sessions.get(sessionId)?.activity ?? NOTHING_RUNNING;
+
+function sendTalk(sessionId: string, reply?: TalkReply): void {
+  const watching = [...clients].filter((c) => c.boards.has(sessionId));
+  if (watching.length === 0) return;
+  const activity = activityOf(sessionId);
+  sentActivity.set(sessionId, JSON.stringify(activity));
+  const message = { kind: 'talk' as const, sessionId, ...(reply ? { reply } : {}), asked: talks.get(sessionId).asked, activity };
+  for (const client of watching) client.send(message);
+}
+
+/** What each chat's phones were last told is running, so a step that changes nothing sends nothing. */
+const sentActivity = new Map<string, string>();
+const activityTimers = new Map<string, NodeJS.Timeout>();
+/** Chats with agents at work, so every client's list is told when that starts and stops, and only then. */
+const withAgents = new Set<string>();
+
+/** Agents start in bursts: a phone is told once a second at most, where they ended up. */
+function activityChanged(sessionId: string): void {
+  if (activityTimers.has(sessionId)) return;
+  const timer = setTimeout(() => {
+    activityTimers.delete(sessionId);
+    const activity = activityOf(sessionId);
+    if (activity.agents > 0 !== withAgents.has(sessionId)) {
+      if (activity.agents > 0) withAgents.add(sessionId);
+      else withAgents.delete(sessionId);
+      broadcastAll({ kind: 'sessions_changed' });
+    }
+    if (JSON.stringify(activity) !== sentActivity.get(sessionId)) sendTalk(sessionId);
+  }, 1000);
+  timer.unref();
+  activityTimers.set(sessionId, timer);
+}
+
 /**
  * Loaded apart from everything else: it needs a package nothing else does,
  * and a chat must start without its board rather than not start at all.
@@ -407,8 +454,14 @@ const callbacks = {
     void push.onEvent(sessionId, registry.get(sessionId)?.title ?? '', event);
     // Status flips (idle/running/error) should update every client's session
     // list, not just subscribers of this session — e.g. the sidebar tree.
-    if (event.event.type === 'status') broadcastAll({ kind: 'sessions_changed' });
+    if (event.event.type === 'status') {
+      broadcastAll({ kind: 'sessions_changed' });
+      activityChanged(sessionId);
+    }
+    const said = talks.add(sessionId, event);
+    if (said) sendTalk(sessionId, said === 'asked' ? undefined : said);
   },
+  onActivity: activityChanged,
   onDelta(sessionId: string, text: string): void {
     broadcast(sessionId, { kind: 'delta', sessionId, text });
   },
@@ -577,6 +630,8 @@ function sessionInfo(id: string): SessionInfo {
     lastActivityAt: meta.lastActivityAt,
     eventCount: live?.eventCount ?? 0,
     ...(live?.retryAt ? { retryAt: live.retryAt } : {}),
+    // Agents still working after the main agent's turn: `status` says idle then.
+    ...(live && live.activity.agents > 0 ? { busy: true } : {}),
   };
 }
 
@@ -823,6 +878,7 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
         // already gone
       }
       boards.remove(req.sessionId);
+      talks.remove(req.sessionId);
       broadcastAll({ kind: 'sessions_changed' });
       return null;
     }
@@ -834,6 +890,12 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
     case 'unwatchBoard':
       client.boards.delete(req.sessionId);
       return null;
+    case 'talk': {
+      if (!registry.get(req.sessionId)) throw new Error(`unknown session ${req.sessionId}`);
+      const { replies, asked } = talks.get(req.sessionId);
+      const state: TalkState = { replies: replies.filter((r) => r.seq > req.sinceSeq), asked, activity: activityOf(req.sessionId) };
+      return state;
+    }
     case 'boardAgents':
       // Never loads a chat to answer: one not loaded has no agents.
       return sessions.get(req.sessionId)?.liveAgents.list() ?? [];

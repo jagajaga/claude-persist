@@ -37,6 +37,35 @@ export type PermissionMode = 'default' | 'acceptEdits' | 'bypassPermissions' | '
 /** Reasoning effort ("how smart"), mirrors the Agent SDK's EffortLevel. */
 export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
+export interface TalkMessage {
+  /** Its event's number in the chat. */
+  seq: number;
+  at: number;
+  text: string;
+}
+
+/** What the main agent said last in a turn: not what it said along the way, and never a subagent's. */
+export interface TalkReply extends TalkMessage {
+  /** The owner's messages it came after; empty when the agent spoke up by itself. */
+  prompts: TalkMessage[];
+}
+
+export interface ChatActivity {
+  /** The main agent is in a turn. */
+  running: boolean;
+  /** Subagents at work, whether or not the main agent is. */
+  agents: number;
+  /** Commands and watchers running in the background. */
+  background: number;
+}
+
+export interface TalkState {
+  replies: TalkReply[];
+  /** The owner's messages with no reply yet. */
+  asked: TalkMessage[];
+  activity: ChatActivity;
+}
+
 export interface SessionInfo {
   /**
    * Working, whatever `status` says: a turn in flight, live subagents, or the
@@ -449,6 +478,12 @@ export type Request =
   | { id: number; op: 'unwatchBoard'; sessionId: string }
   /** The subagents at work in a chat now. Asked for only while a task is open. */
   | { id: number; op: 'boardAgents'; sessionId: string }
+  /**
+   * What the main agent and the owner last said to each other, replies after
+   * `sinceSeq` only, and what is running. Answers TalkState; `talk` pushes
+   * follow to whoever follows the chat's board.
+   */
+  | { id: number; op: 'talk'; sessionId: string; sinceSeq: number }
   | { id: number; op: 'interrupt'; sessionId: string }
   | { id: number; op: 'permission'; sessionId: string; requestId: string; allow: boolean; message?: string; answers?: Record<string, string> }
   | { id: number; op: 'setPermissionMode'; sessionId: string; mode: PermissionMode }
@@ -532,6 +567,8 @@ export type Push =
   | { kind: 'thinking_delta'; sessionId: string; text: string }
   /** A watched chat's board changed (see watchBoard); null when it is gone. */
   | { kind: 'board'; sessionId: string; board: Board | null }
+  /** In a followed chat: a new reply, a message waiting for one, or a change in what is running. */
+  | { kind: 'talk'; sessionId: string; reply?: TalkReply; asked: TalkMessage[]; activity: ChatActivity }
   | { kind: 'sessions_changed' }
   /** Broadcast whenever the active account or the set of known accounts changes. */
   | { kind: 'accounts'; accounts: AccountInfo[] };

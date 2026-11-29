@@ -269,3 +269,39 @@ test('e2e: a board reaches the phone following it, takes its answer, and goes to
   assert.equal(told().length, before, 'a phone that stopped following hears nothing more');
   assert.equal(fs.existsSync(path.join(home, '.claude-persist', 'sessions', `${other.id}.board.json`)), false);
 });
+
+test('e2e: a phone on the board is sent what was asked, without attaching to the chat', async () => {
+  const dir = fs.mkdtempSync(path.join(home, 'talk-'));
+  const s = (await call('createSession', { cwd: dir, title: 'talking' })).result as { id: string };
+  // A connection of its own: the shared one follows the feed, which carries chat events.
+  const phone = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+  await new Promise((r, j) => { phone.once('open', r); phone.once('error', j); });
+  const got: Array<Record<string, unknown>> = [];
+  phone.on('message', (d) => got.push(JSON.parse(String(d)) as Record<string, unknown>));
+  let id = 0;
+  const ask = async (op: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    const mine = ++id;
+    phone.send(JSON.stringify({ id: mine, op, ...args }));
+    for (let i = 0; i < 200; i++) {
+      const answer = got.find((m) => m.kind === 'response' && m.id === mine);
+      if (answer) return answer;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error(`no answer to ${op}`);
+  };
+  try {
+    await ask('watchBoard', { sessionId: s.id });
+    assert.deepEqual((await ask('talk', { sessionId: s.id, sinceSeq: -1 })).result, {
+      replies: [], asked: [], activity: { running: false, agents: 0, background: 0 },
+    });
+    await ask('sendMessage', { sessionId: s.id, text: 'How is it going?', clientMessageId: 'talk-1' });
+    const talk = got.filter((m) => m.kind === 'talk' && m.sessionId === s.id);
+    assert.deepEqual((talk.at(-1)?.asked as Array<{ text: string }>).map((m) => m.text), ['How is it going?']);
+    assert.equal(got.some((m) => m.kind === 'event'), false, 'none of the chat itself');
+    const after = (await ask('talk', { sessionId: s.id, sinceSeq: -1 })).result as { asked: unknown[] };
+    assert.equal(after.asked.length, 1);
+    assert.equal((await ask('talk', { sessionId: 'nobody', sinceSeq: -1 })).ok, false);
+  } finally {
+    phone.close();
+  }
+});

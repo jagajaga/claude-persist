@@ -5,6 +5,7 @@ import { LiveAgents } from './liveAgents.js';
 import type {
   Attachment,
   AttachmentRef,
+  ChatActivity,
   ChatEvent,
   PersistedEvent,
   RateLimits,
@@ -145,6 +146,8 @@ export interface SessionCallbacks {
    * when the board could not be loaded, and the chat then runs without one.
    */
   boardOptions?(sessionId: string): Pick<Options, 'mcpServers' | 'hooks'> | undefined;
+  /** What is running in the chat may have changed (see `activity`). */
+  onActivity?(sessionId: string): void;
   onMetaChanged(): void;
   /** A session renamed itself; persist it and tell the windows. */
   onRetitled(): void;
@@ -550,6 +553,20 @@ export class DaemonSession {
     // Nothing named as an agent, but the SDK is still talking to us: background
     // tasks report through the same channel and are just as much work in flight.
     return this.lastSdkActivityAt > 0 && now - this.lastSdkActivityAt < AGENT_ACTIVE_MS;
+  }
+
+  /**
+   * What is running, as the owner would count it. Unlike `busy` it goes by
+   * what Claude reports starting and ending, so it does not lapse when agents
+   * are quiet.
+   */
+  get activity(): ChatActivity {
+    const agents = this.liveAgents.list();
+    const ids = new Set(agents.map((a) => a.id));
+    const background = this.hasLevelSignal
+      ? [...this.agents.values()].filter((a) => a.kind !== 'local_agent' && !ids.has(a.id)).length
+      : 0;
+    return { running: this.status === 'running', agents: agents.length, background };
   }
 
   /** Epoch ms a parked turn will be retried, or null. Surfaced in SessionInfo. */
@@ -1228,6 +1245,7 @@ export class DaemonSession {
     }
     this.liveAgents.clear();
     this.boardCalls.clear();
+    this.callbacks.onActivity?.(this.meta.id);
     this.input?.close();
     this.input = null;
     try {
@@ -1571,6 +1589,10 @@ export class DaemonSession {
       this.agents = new Map(tasks.map((t) => [t.id, t]));
       this.lastAgentSignature = '';
       this.publishAgents();
+    }
+    // Agents only come and go with these; everything else is steps and words.
+    if (msg.type === 'result' || (msg.type === 'system' && String(msg.subtype).includes('task'))) {
+      this.callbacks.onActivity?.(this.meta.id);
     }
     const parent = msg.parent_tool_use_id;
     if (!this.hasLevelSignal && typeof parent === 'string' && parent) {

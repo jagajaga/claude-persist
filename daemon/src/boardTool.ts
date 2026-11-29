@@ -28,7 +28,7 @@ Keep a board when the work has three or more separate tasks, when you run sub-ag
 - For a choice only the owner can make, use "ask" with neutral options. The answer comes as a normal message from the owner. Act on it, then clear the decision. Never act on a decision before that message arrives.
 - The board doesn't replace your replies in the chat. After a restart or a compaction, use "read" first, then correct anything out of date.`;
 
-const stages = z.array(z.string()).describe('2 to 6 short stage names in order. Needed for a new task.');
+const stages = z.array(z.string()).describe('2 to 6 stage names in order, one or two words and at most 14 letters each. Needed for a new task.');
 
 const updateShape = {
   note: z.string().optional().describe('Replaces your note. Empty removes it.'),

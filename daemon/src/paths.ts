@@ -62,6 +62,11 @@ export function boardPath(sessionId: string): string {
   return path.join(sessionsDir, `${sessionId}.board.json`);
 }
 
+/** What a chat's main agent and its owner last said, beside its log. */
+export function talkPath(sessionId: string): string {
+  return path.join(sessionsDir, `${sessionId}.talk.json`);
+}
+
 /** Session ids that have a parked turn on disk, for rescheduling at startup. */
 export function pendingTurnSessionIds(): string[] {
   try {

@@ -54,7 +54,10 @@ function checkId(id: string, what: string): string {
 }
 
 function checkStages(id: string, raw: string[]): string[] {
-  const stages = raw.map((s) => fit(s, LIMIT.stage));
+  const stages = raw.map((s) => s.replace(/\s+/g, ' ').trim());
+  // Refused, not cut: "Smoke tests a…" names nothing, and it is on every row.
+  const long = stages.find((s) => s.length > LIMIT.stage);
+  if (long) throw new Error(`task "${id}" has the stage "${long}"; stage names are at most ${LIMIT.stage} letters, so use one or two short words`);
   if (stages.length < 2 || stages.length > 6) throw new Error(`task "${id}" needs 2 to 6 stages`);
   if (stages.some((s) => !s)) throw new Error(`task "${id}" has an empty stage name`);
   if (new Set(stages.map((s) => s.toLowerCase())).size !== stages.length) throw new Error(`task "${id}" has the same stage twice`);

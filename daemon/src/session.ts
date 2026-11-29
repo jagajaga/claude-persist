@@ -4,6 +4,7 @@ import { query, type Options } from '@anthropic-ai/claude-agent-sdk';
 import { LiveAgents } from './liveAgents.js';
 import type {
   Attachment,
+  AgentLog,
   AttachmentRef,
   ChatActivity,
   ChatEvent,
@@ -70,6 +71,9 @@ import {
  * disk.
  */
 const MAX_TAIL = 1000;
+/** Events kept for each agent, and how many agents. */
+const MAX_AGENT_EVENTS = 600;
+const MAX_AGENT_LOGS = 80;
 
 /**
  * Push-based AsyncIterable used as the SDK's streaming prompt input. The
@@ -449,6 +453,18 @@ export class DaemonSession {
     this.totalCount++;
     this.tail.push(persisted);
     if (this.tail.length > MAX_TAIL) this.tail.shift();
+    if (this.sdkParent && 'agent' in event && event.agent) {
+      const call = this.sdkParent;
+      const list = this.agentEvents.get(call) ?? [];
+      this.agentEvents.delete(call); // the most recent last, so the oldest go first
+      list.push(persisted);
+      if (list.length > MAX_AGENT_EVENTS) list.shift();
+      this.agentEvents.set(call, list);
+      for (const oldest of this.agentEvents.keys()) {
+        if (this.agentEvents.size <= MAX_AGENT_LOGS) break;
+        this.agentEvents.delete(oldest);
+      }
+    }
     if (this.logFd === null) {
       this.logFd = fs.openSync(sessionLogPath(this.meta.id), 'a');
     }
@@ -560,13 +576,28 @@ export class DaemonSession {
    * what Claude reports starting and ending, so it does not lapse when agents
    * are quiet.
    */
+  /** One agent's events since `sinceSeq`, by its task id. */
+  agentLog(agentId: string, sinceSeq: number): AgentLog {
+    const call = this.liveAgents.callOf(agentId);
+    let held = call ? this.agentEvents.get(call) : undefined;
+    if (call && !held) {
+      // Started before this server: what of it is still in memory.
+      const tag = this.agentTagFor(call);
+      held = tag ? this.tail.filter((e) => 'agent' in e.event && e.event.agent === tag) : [];
+    }
+    const events = (held ?? []).filter((e) => e.seq > sinceSeq);
+    return { events, done: this.liveAgents.isDone(agentId), hasEarlier: (held?.length ?? 0) >= MAX_AGENT_EVENTS };
+  }
+
   get activity(): ChatActivity {
     const agents = this.liveAgents.list();
+    const byTask: Record<string, number> = {};
+    for (const a of agents) if (a.task) byTask[a.task] = (byTask[a.task] ?? 0) + 1;
     const ids = new Set(agents.map((a) => a.id));
     const background = this.hasLevelSignal
       ? [...this.agents.values()].filter((a) => a.kind !== 'local_agent' && !ids.has(a.id)).length
       : 0;
-    return { running: this.status === 'running', agents: agents.length, background };
+    return { running: this.status === 'running', agents: agents.length, background, ...(Object.keys(byTask).length ? { byTask } : {}) };
   }
 
   /** Epoch ms a parked turn will be retried, or null. Surfaced in SessionInfo. */
@@ -1531,6 +1562,10 @@ export class DaemonSession {
    * own output, so recording it here is enough.
    */
   private agentNames = new Map<string, string>();
+  /** Each agent's newest events, by the call that started it: what a phone shows when the agent is opened. */
+  private readonly agentEvents = new Map<string, PersistedEvent[]>();
+  /** The agent whose message is being read now, if any. */
+  private sdkParent: string | undefined;
 
   /** Bounded: a long session dispatches hundreds of agents. Oldest first out. */
   private rememberAgentName(id: string, description: string): void {
@@ -1602,6 +1637,7 @@ export class DaemonSession {
     // produces is badged with which one — several of them write into this one
     // transcript at once, interleaved.
     const agent = this.agentTagFor(parent);
+    this.sdkParent = typeof parent === 'string' && parent ? parent : undefined;
     this.lastSdkActivityAt = Date.now();
     // The model is talking, so a turn is under way, whatever the status says.
     // Two ways that happens with no message from us to set "running": a

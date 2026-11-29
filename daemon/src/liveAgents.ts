@@ -34,6 +34,19 @@ export class LiveAgents {
   /** Outlives the agent: one resumed later, often without the tag, keeps its task. */
   private readonly links = new Map<string, string>();
   private listed = new Set<string>();
+  /** The call that started each agent: its events are labelled with it. Outlives the agent, so its work can still be read. */
+  private readonly calls = new Map<string, string>();
+  private readonly ended = new Set<string>();
+
+  /** The call that started this agent, if it is known. */
+  callOf(id: string): string | undefined {
+    return this.calls.get(id);
+  }
+
+  /** It has stopped, or was never seen working here. */
+  isDone(id: string): boolean {
+    return !this.live.has(id);
+  }
 
   /** Read one message from Claude; anything that is not about a task is ignored. */
   note(msg: Record<string, unknown>, now = Date.now()): void {
@@ -58,6 +71,14 @@ export class LiveAgents {
         const parent = typeof msg.parent_task_id === 'string' ? this.links.get(msg.parent_task_id) : undefined;
         const task = taskTag(msg.prompt) ?? taskTag(msg.description) ?? this.links.get(id) ?? parent;
         if (task) this.link(id, task);
+        if (typeof msg.tool_use_id === 'string') {
+          this.calls.delete(id);
+          this.calls.set(id, msg.tool_use_id);
+          for (const oldest of this.calls.keys()) {
+            if (this.calls.size <= MAX_LINKS) break;
+            this.calls.delete(oldest);
+          }
+        }
         this.live.set(id, {
           id,
           description: describe(msg.description),

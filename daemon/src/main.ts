@@ -896,6 +896,8 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
       const state: TalkState = { replies: replies.filter((r) => r.seq > req.sinceSeq), asked, activity: activityOf(req.sessionId) };
       return state;
     }
+    case 'agentLog':
+      return sessions.get(req.sessionId)?.agentLog(req.agentId, req.sinceSeq) ?? { events: [], done: true, hasEarlier: false };
     case 'boardAgents':
       // Never loads a chat to answer: one not loaded has no agents.
       return sessions.get(req.sessionId)?.liveAgents.list() ?? [];

@@ -57,6 +57,17 @@ export interface ChatActivity {
   agents: number;
   /** Commands and watchers running in the background. */
   background: number;
+  /** Agents at work on each board task, by task id. */
+  byTask?: Record<string, number>;
+}
+
+/** What one agent has done, oldest first: its own events, nothing of the main agent's. */
+export interface AgentLog {
+  events: PersistedEvent[];
+  /** It has stopped working. */
+  done: boolean;
+  /** Older events of it are no longer kept. */
+  hasEarlier: boolean;
 }
 
 export interface TalkState {
@@ -478,6 +489,8 @@ export type Request =
   | { id: number; op: 'unwatchBoard'; sessionId: string }
   /** The subagents at work in a chat now. Asked for only while a task is open. */
   | { id: number; op: 'boardAgents'; sessionId: string }
+  /** One agent's events after `sinceSeq`, while it is open on a phone. Answers AgentLog. */
+  | { id: number; op: 'agentLog'; sessionId: string; agentId: string; sinceSeq: number }
   /**
    * What the main agent and the owner last said to each other, replies after
    * `sinceSeq` only, and what is running. Answers TalkState; `talk` pushes

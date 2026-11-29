@@ -1464,3 +1464,25 @@ test('an agent starting or ending says that what is running changed; its steps d
   sdkMessage(session, { type: 'system', subtype: 'task_notification', task_id: 'a', status: 'completed' });
   assert.equal(told, 2);
 });
+
+test("an agent's own events can be read by themselves, and only its own", () => {
+  const session = makeSession(`agentlog-${Date.now()}`);
+  sdkMessage(session, { type: 'system', subtype: 'task_started', task_id: 'a', tool_use_id: 'call-a', task_type: 'local_agent', description: 'Look around', prompt: '[task:search] go' });
+  sdkMessage(session, { type: 'system', subtype: 'task_started', task_id: 'b', tool_use_id: 'call-b', task_type: 'local_agent', description: 'Other' });
+  const say = (parent: string | null, text: string) =>
+    sdkMessage(session, { type: 'assistant', parent_tool_use_id: parent, message: { content: [{ type: 'text', text }] } });
+  say('call-a', 'a one');
+  say('call-b', 'b one');
+  say(null, 'main');
+  say('call-a', 'a two');
+  const log = session.agentLog('a', -1);
+  const texts = log.events.map((e) => (e.event as { text?: string }).text);
+  assert.deepEqual(texts, ['a one', 'a two']);
+  assert.equal(log.done, false);
+  assert.deepEqual(session.agentLog('a', log.events[0].seq).events.length, 1, 'only what is new');
+  assert.deepEqual(session.activity.byTask, { search: 1 });
+  sdkMessage(session, { type: 'system', subtype: 'task_notification', task_id: 'a', status: 'completed' });
+  assert.equal(session.agentLog('a', -1).done, true);
+  assert.equal(session.agentLog('a', -1).events.length, 2, 'still readable once finished');
+  assert.deepEqual(session.agentLog('nobody', -1), { events: [], done: true, hasEarlier: false });
+});

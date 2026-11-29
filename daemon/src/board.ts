@@ -13,7 +13,6 @@
 import fs from 'node:fs';
 import type { Board, BoardChange, BoardChangeKind, BoardDecision, BoardStatus, BoardTask } from '@claude-persist/shared';
 
-export const DEFAULT_STAGES = ['Plan', 'Build', 'Review', 'Test', 'Live'];
 export const MAX_OPEN_TASKS = 200;
 export const MAX_DONE_TASKS = 100;
 export const MAX_CHANGES = 200;
@@ -74,7 +73,9 @@ function applyTask(before: BoardTask | undefined, patch: TaskPatch, now: number,
   const id = checkId(patch.id, 'task');
   const title = text(patch.title, before?.title, LIMIT.title);
   if (!title) throw new Error(`new task "${id}" needs a title`);
-  const stages = patch.stages ? checkStages(id, patch.stages) : (before?.stages ?? DEFAULT_STAGES);
+  // No default: with one, every task would end up with the same steps, whatever the work.
+  const stages = patch.stages ? checkStages(id, patch.stages) : before?.stages;
+  if (!stages) throw new Error(`new task "${id}" needs its own stages, 2 to 6 steps that fit this task`);
   const status = patch.status ?? before?.status ?? 'waiting';
 
   let stage: number;

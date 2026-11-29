@@ -70,7 +70,7 @@ test('a mistake is told to the main agent as one, with nothing changed', async (
 
 test('the main agent can read it back, with stages by name and the answers given', () => {
   assert.equal(readout(null), 'The board is empty.');
-  const board = applyUpdate(emptyBoard(), { tasks: [{ id: 'a', title: 'A', stage: 'Test' }], ask: [{ id: 'q', title: 'Q?', options: ['X', 'Y'] }] }, { now: 1, chatSeq: 1 });
+  const board = applyUpdate(emptyBoard(), { tasks: [{ id: 'a', title: 'A', stages: ['Draft', 'Test'], stage: 'Test' }], ask: [{ id: 'q', title: 'Q?', options: ['X', 'Y'] }] }, { now: 1, chatSeq: 1 });
   board.decisions[0].answer = 'Y';
   const said = JSON.parse(readout(board));
   assert.equal(said.tasks[0].stage, 'Test');

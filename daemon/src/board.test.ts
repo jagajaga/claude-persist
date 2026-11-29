@@ -11,12 +11,16 @@ const at = (now: number) => ({ now, chatSeq: now });
 const build = (...updates: BoardUpdate[]): Board => updates.reduce((b, u, i) => applyUpdate(b, u, at(i + 1)), emptyBoard());
 const kinds = (b: Board) => b.changes.map((c) => `${c.taskId}:${c.kind}`);
 
-const FIRST: BoardUpdate = { note: 'Starting', tasks: [{ id: 'search', title: 'Search page', status: 'working' }, { id: 'export', title: 'Export' }] };
+const CODE = ['Plan', 'Build', 'Review', 'Test', 'Live'];
+const FIRST: BoardUpdate = {
+  note: 'Starting',
+  tasks: [{ id: 'search', title: 'Search page', status: 'working', stages: CODE }, { id: 'export', title: 'Export', stages: ['Outline', 'Draft', 'Send'] }],
+};
 
-test('a new task needs only an id and a title; the first filling of a board is not news', () => {
+test('each task has its own stages; the first filling of a board is not news', () => {
   const b = build(FIRST);
   assert.deepEqual(b.tasks[1], {
-    id: 'export', title: 'Export', status: 'waiting', stages: ['Plan', 'Build', 'Review', 'Test', 'Live'], stage: 0, updatedAt: 1, chatSeq: 1,
+    id: 'export', title: 'Export', status: 'waiting', stages: ['Outline', 'Draft', 'Send'], stage: 0, updatedAt: 1, chatSeq: 1,
   });
   assert.deepEqual(b.changes, []);
 });
@@ -38,7 +42,7 @@ test('what counts as a change: not notes or status lines', () => {
     { tasks: [{ id: 'search', stage: 'Build' }] },
     { tasks: [{ id: 'search', status: 'stuck' }] },
     { tasks: [{ id: 'search', status: 'working' }, { id: 'export', status: 'working' }] },
-    { tasks: [{ id: 'extra', title: 'Extra' }] },
+    { tasks: [{ id: 'extra', title: 'Extra', stages: CODE }] },
     { tasks: [{ id: 'search', status: 'done', stage: 'Live' }] },
     { tasks: [{ id: 'search', status: 'working' }] },
     { remove_tasks: ['extra'] },
@@ -64,8 +68,9 @@ test('one mistake leaves the whole board as it was, and says what is wrong', () 
     [{}, /nothing to update/],
     [{ tasks: [] }, /nothing to update/],
     [{ tasks: [{ id: 'new' }] }, /needs a title/],
+    [{ tasks: [{ id: 'new', title: 'New' }] }, /needs its own stages/],
     [{ tasks: [{ id: 'Bad Id', title: 'x' }] }, /lowercase/],
-    [{ tasks: [{ id: 'search', title: 'Renamed' }, { id: 'export', stage: 'Nope' }] }, /its stages are Plan/],
+    [{ tasks: [{ id: 'search', title: 'Renamed' }, { id: 'export', stage: 'Nope' }] }, /its stages are Outline/],
     [{ tasks: [{ id: 'search', stages: ['One'] }] }, /2 to 6/],
     [{ tasks: [{ id: 'search', stages: ['One', 'one'] }] }, /twice/],
     [{ tasks: [{ id: 'search', stages: ['Draft', 'Send'] }] }, /which one it is at/],
@@ -80,7 +85,7 @@ test('one mistake leaves the whole board as it was, and says what is wrong', () 
 });
 
 test('long text is cut to fit, not refused', () => {
-  const title = build({ tasks: [{ id: 'a', title: 'x'.repeat(500) }] }).tasks[0].title;
+  const title = build({ tasks: [{ id: 'a', title: 'x'.repeat(500), stages: CODE }] }).tasks[0].title;
   assert.equal(title.length, 80);
   assert.ok(title.endsWith('…'));
 });
@@ -93,7 +98,7 @@ test('new stage names keep the stage it is at, and drop notes on stages that wen
 
 test('finished tasks and changes are kept to a limit, the newest of each', () => {
   let b = build(FIRST);
-  for (let i = 0; i < MAX_DONE_TASKS + 5; i++) b = applyUpdate(b, { tasks: [{ id: `t${i}`, title: 't', status: 'done' }] }, at(i + 2));
+  for (let i = 0; i < MAX_DONE_TASKS + 5; i++) b = applyUpdate(b, { tasks: [{ id: `t${i}`, title: 't', status: 'done', stages: CODE }] }, at(i + 2));
   for (let i = 0; i < MAX_CHANGES; i++) b = applyUpdate(b, { tasks: [{ id: 'search', stage: i % 2 ? 'Plan' : 'Build' }] }, at(1000 + i));
   const done = b.tasks.filter((t) => t.status === 'done').map((t) => t.id);
   assert.equal(done.length, MAX_DONE_TASKS);

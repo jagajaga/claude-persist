@@ -10,7 +10,7 @@
 import { createSdkMcpServer, tool, type HookCallback, type Options } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import type { Board } from '@claude-persist/shared';
-import { DEFAULT_STAGES, summary, type BoardUpdate } from './board.js';
+import { summary, type BoardUpdate } from './board.js';
 
 export const BOARD_SERVER = 'taskboard';
 const UPDATE = `mcp__${BOARD_SERVER}__update`;
@@ -22,12 +22,13 @@ const INSTRUCTIONS = `The owner follows this chat on a phone through its task bo
 Keep a board when the work has three or more separate tasks, when you run sub-agents on several things, or when the owner asks. Small jobs don't need one.
 - Update it when something the owner would want to know changes: a task is added, starts, moves to another stage, gets stuck or finishes. Not for every step. Put changes that happen together in one call. Everything you send replaces what was there; nothing is added to the end.
 - Use plain, short words the owner would use. "line" says what is happening now. "note" is the overall picture in one or two sentences.
+- Give each task its own stages: the real steps of that task, not one set for all. A feature may be Plan, Build, Review, Test, Live; a bug Reproduce, Find cause, Fix, Check; a document Outline, Draft, Review, Send. If the steps change, change the stages.
 - working: being worked on now. waiting: not started, or waiting for something. stuck: can't go on without a new idea or a decision. done: finished, and you checked it yourself. A sub-agent finishing does not make a task done.
 - Put [task:<id>] on the first line of the prompt of every sub-agent that works on a task, and in messages that start an existing one working again. The owner then sees it under that task.
 - For a choice only the owner can make, use "ask" with neutral options. The answer comes as a normal message from the owner. Act on it, then clear the decision. Never act on a decision before that message arrives.
 - The board doesn't replace your replies in the chat. After a restart or a compaction, use "read" first, then correct anything out of date.`;
 
-const stages = z.array(z.string()).describe(`2 to 6 short stage names in order. Default: ${DEFAULT_STAGES.join(', ')}. Choose others when the work is not code.`);
+const stages = z.array(z.string()).describe('2 to 6 short stage names in order. Needed for a new task.');
 
 const updateShape = {
   note: z.string().optional().describe('Replaces your note. Empty removes it.'),

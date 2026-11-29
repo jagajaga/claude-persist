@@ -20,10 +20,11 @@ says only that. Nothing in it scrolls by: tasks appear, move and go.
 
 ## What it holds
 
-One note; tasks (title, status, 2 to 6 stages, a status line, what it is
-about, a note per stage); up to 5 decisions with 2 to 4 options; the last 200
+One note; tasks (title, status, 2 to 6 stages of their own, a status line,
+what it is about, a note per stage); up to 5 decisions with 2 to 4 options; the last 200
 changes. It is kept beside the chat's log and survives restarts, account
-switches and compaction. A fork takes the tasks, not the decisions. An update
+switches and compaction. A fork takes the tasks, not the decisions. Stages have no default, so each task gets
+steps that fit it, and they can change as the work does. An update
 is all or nothing, and a mistake is told to the main agent.
 
 A change is a task added, started, moved to another stage, stuck, finished or

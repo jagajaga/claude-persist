@@ -37,6 +37,6 @@ test('the check sees every way of naming a runner', () => {
   assert.deepEqual(seen('    runs-on: [self-hosted, hq-mac]'), ['[self-hosted, hq-mac]']);
   assert.deepEqual(seen('        os: [ubuntu-latest, macos-latest]'), ['[ubuntu-latest, macos-latest]']);
   assert.deepEqual(seen('    runs-on: ${{ matrix.runner }}'), []);
-  assert.deepEqual(seen('    runs-on:\\n      - self-hosted'), [''], 'a list on lines of its own names nothing allowed');
+  assert.deepEqual(seen('    runs-on:\n      - self-hosted'), [''], 'a list on lines of its own names nothing allowed');
   assert.deepEqual(seen('    # runs-on: macos-latest'), []);
 });

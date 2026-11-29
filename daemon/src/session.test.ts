@@ -1486,3 +1486,42 @@ test("an agent's own events can be read by themselves, and only its own", () => 
   assert.equal(session.agentLog('a', -1).events.length, 2, 'still readable once finished');
   assert.deepEqual(session.agentLog('nobody', -1), { events: [], done: true, hasEarlier: false });
 });
+
+test('a resumed agent, made by another agent, still has its name and its own events', () => {
+  const id = `resumed-agent-${Date.now()}`;
+  const session = makeSession(id);
+  const sdk = `conv-${Date.now()}`;
+  (session as unknown as Modelled).meta.sdkSessionId = sdk;
+  const folder = path.join(tmpHome, '.claude', 'projects', '-tmp', sdk, 'subagents');
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(tmpHome, '.claude', 'projects', '-tmp', `${sdk}.jsonl`), '');
+  fs.writeFileSync(path.join(folder, 'agent-h1.meta.json'), '{"toolUseId":"toolu_created_KTam"}');
+  const say = (text: string) =>
+    sdkMessage(session, { type: 'assistant', parent_tool_use_id: 'toolu_created_KTam', message: { content: [{ type: 'text', text }] } });
+  say('before its start was heard');
+  sdkMessage(session, { type: 'system', subtype: 'task_started', task_id: 'h1', tool_use_id: 'toolu_message', task_type: 'local_agent', description: 'Check the index', parent_task_id: 'm', is_backgrounded: true });
+  say('after');
+  const log = session.agentLog('h1', -1);
+  assert.deepEqual(log.events.map((e) => (e.event as { text?: string }).text), ['before its start was heard', 'after']);
+  assert.equal((log.events.at(-1)?.event as { agent?: string }).agent, 'Check the index');
+});
+
+test('after a server restart a resumed agent is still on its task, with its earlier events', () => {
+  const id = `restart-agents-${Date.now()}`;
+  const sdk = `conv-r-${Date.now()}`;
+  const before = makeSession(id);
+  append(before, { type: 'tool_use', toolName: 'SendMessage', input: { to: 'h2', message: '[task:search]\nGo', summary: 'Check the index' } });
+  append(before, { type: 'assistant_text', text: 'from before', agent: 'subagent QZ42' });
+  append(before, { type: 'assistant_text', text: 'another agent', agent: 'subagent XXXX' });
+
+  const folder = path.join(tmpHome, '.claude', 'projects', '-tmp', sdk, 'subagents');
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(tmpHome, '.claude', 'projects', '-tmp', `${sdk}.jsonl`), '');
+  fs.writeFileSync(path.join(folder, 'agent-h2.meta.json'), '{"toolUseId":"toolu_made_QZ42"}');
+  const after = makeSession(id);
+  (after as unknown as Modelled).meta.sdkSessionId = sdk;
+  sdkMessage(after, { type: 'system', subtype: 'task_started', task_id: 'h2', tool_use_id: 'toolu_resume', task_type: 'local_agent', description: 'Old name' });
+  sdkMessage(after, { type: 'assistant', parent_tool_use_id: 'toolu_made_QZ42', message: { content: [{ type: 'text', text: 'since' }] } });
+  assert.deepEqual(after.liveAgents.list().map((a) => [a.task, a.description]), [['search', 'Check the index']]);
+  assert.deepEqual(after.agentLog('h2', -1).events.map((e) => (e.event as { text?: string }).text), ['from before', 'since']);
+});

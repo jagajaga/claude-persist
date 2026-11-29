@@ -75,7 +75,73 @@ test('a resumed agent and a helper keep the task without naming it again', () =>
   w.live.clear();
   assert.deepEqual(w.ids(), []);
   w.note(start('a', { prompt: 'carry on', run_id: 'r2' }));
-  w.note(start('h', { parent_task_id: 'a' }));
+  w.note(start('h', { parent_task_id: 'a', tool_use_id: 'call-h' }));
   w.note(start('other'));
   assert.deepEqual(w.live.list().map((x) => [x.id, x.task]), [['a', 'search'], ['h', 'search'], ['other', undefined]]);
+});
+
+// What Claude really sends, as seen with helpers resumed after a restart.
+
+test('the task is found under the lines Claude puts above a message', () => {
+  assert.equal(taskTag('Another Claude session sent a message while you were working:\n<agent-message from="a1">\n[task:mac-fixes] Review it'), 'mac-fixes');
+  assert.equal(taskTag('The coordinator sent a message while you were working:\n[task:payments]\nGo'), 'payments');
+  assert.equal(taskTag('Another Claude session sent a message:\n<agent-message from="a1">\nYour helpers:\n- one: [task:search]'), undefined);
+});
+
+test('a resumed agent keeps the call that created it, not the one that resumed it', () => {
+  const live = new LiveAgents((id) => (id === 'old' ? 'call-created' : undefined));
+  live.note(start('old', { tool_use_id: 'call-resumed', run_id: 'r5' }));
+  assert.equal(live.callOf('old'), 'call-created', 'after a restart, from the note Claude keeps');
+  live.note(start('new', { tool_use_id: 'call-new' }));
+  live.note(start('new', { tool_use_id: 'call-later', run_id: 'r2' }));
+  assert.equal(live.callOf('new'), 'call-new', 'and without one, from its first start');
+});
+
+test('a new helper is on the task of the agent that made it; a resumed one is not', () => {
+  const live = new LiveAgents((id) => (id === 'resumed' ? 'call-created' : undefined));
+  live.note(start('manager', { prompt: '[task:search]', tool_use_id: 'call-m' }));
+  live.note(start('made', { parent_task_id: 'manager', tool_use_id: 'call-h' }));
+  live.note(start('resumed', { parent_task_id: 'manager', tool_use_id: 'call-message' }));
+  assert.deepEqual(live.list().map((a) => [a.id, a.task]), [['manager', 'search'], ['made', 'search'], ['resumed', undefined]]);
+});
+
+test('a message gives an agent another task while it works, whoever sends it', () => {
+  const w = watching(start('a', { prompt: '[task:search]' }));
+  const send = (to: string, message: string, parent: string | null) =>
+    w.note({ type: 'assistant', parent_tool_use_id: parent, message: { content: [{ type: 'tool_use', name: 'SendMessage', input: { to, message } }] } });
+  send('a', '[task:export]\nDo this next', 'call-manager');
+  assert.equal(w.live.list()[0].task, 'export');
+  send('a', 'Carry on', null);
+  send('b', '[task:search] not for a', null);
+  assert.equal(w.live.list()[0].task, 'export');
+});
+
+const order = (to: string, task: string, summary?: string) => ({ to, message: `[task:${task}]\nDetails`, ...(summary ? { summary } : {}) });
+
+test('a reused agent is shown by what it was last asked to do', () => {
+  const w = watching(start('a', { prompt: '[task:search]', description: 'Review backups' }));
+  w.live.order(order('a', 'export', 'Check the  export format'));
+  assert.deepEqual(w.live.list().map((a) => [a.task, a.description]), [['export', 'Check the export format']]);
+  w.live.order({ to: 'a', message: 'Thanks', summary: 'Thanks' });
+  assert.equal(w.live.list()[0].description, 'Check the export format', 'a message that gives it no task changes nothing');
+  w.live.order(order('a', 'search'));
+  assert.deepEqual(w.live.list().map((a) => [a.task, a.description]), [['search', 'Review backups']]);
+});
+
+test('work for later does not move an agent from what it is doing', () => {
+  const w = watching(start('a'));
+  w.live.order(order('a', 'notes', 'Urgent: correct the design'));
+  for (const later of ['Afterwards: label clashes', 'After F1: replace the text', 'Then review the plan']) w.live.order(order('a', 'labels', later));
+  assert.deepEqual(w.live.list().map((a) => [a.task, a.description]), [['notes', 'Urgent: correct the design']]);
+});
+
+test('an agent whose helpers are on several tasks manages them, and is on none', () => {
+  const w = watching(start('m', { prompt: '[task:search]' }), start('h1', { parent_task_id: 'm', prompt: '[task:search]' }));
+  const taskOfM = () => w.live.list().find((a) => a.id === 'm')?.task;
+  assert.equal(taskOfM(), 'search', 'one task between them is simply theirs');
+  w.note(start('h2', { parent_task_id: 'm', prompt: '[task:export]' }));
+  assert.equal(taskOfM(), undefined);
+  w.note(sys('task_notification', 'h2', { status: 'completed' }));
+  assert.equal(taskOfM(), 'search');
+  assert.equal('parent' in w.live.list()[0], false);
 });

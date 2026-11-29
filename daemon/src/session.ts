@@ -15,7 +15,8 @@ import type {
 import type { SessionMeta } from './registry.js';
 import { pendingTurnPath, sessionLogPath } from './paths.js';
 import { ROTATE_THRESHOLD, allLogFiles, loadTailAndCount, readRange, rotateActiveLog } from './logStore.js';
-import { accountsStore, ensureSdkTranscript, sdkTranscriptExists } from './accounts.js';
+import { accountsStore, ensureSdkTranscript, sdkTranscriptExists, transcriptFiles } from './accounts.js';
+import { originalCall } from './agentCalls.js';
 import {
   AGENT_ACTIVE_MS,
   type AgentActivity,
@@ -311,7 +312,9 @@ export class DaemonSession {
   /** Subagents dispatched this turn, and when each last produced anything. */
   private agents = new Map<string, AgentActivity>();
   /** The subagents at work now, with their progress, for the task board. */
-  readonly liveAgents = new LiveAgents();
+  readonly liveAgents = new LiveAgents((id) =>
+    originalCall(transcriptFiles(this.meta.sdkSessionId, accountsStore.allConcreteDirs()), id),
+  );
   /** Board calls under way, whose results are kept out of the chat as the calls were. */
   private readonly boardCalls = new Set<string>();
   /**
@@ -360,6 +363,11 @@ export class DaemonSession {
     this.tail = tail;
     this.totalCount = count;
     this.activeCount = perFile[perFile.length - 1] ?? 0;
+    // What each agent was last asked to do, which only the messages say: a
+    // server restart would otherwise leave resumed agents on no task.
+    for (const { event } of tail) {
+      if (event.type === 'tool_use' && event.toolName === 'SendMessage') this.liveAgents.order(event.input);
+    }
     // Catch up a pre-existing oversized active file (e.g. one that predates
     // this rotation policy) immediately, rather than waiting for its next
     // appended event.
@@ -579,14 +587,18 @@ export class DaemonSession {
   /** One agent's events since `sinceSeq`, by its task id. */
   agentLog(agentId: string, sinceSeq: number): AgentLog {
     const call = this.liveAgents.callOf(agentId);
-    let held = call ? this.agentEvents.get(call) : undefined;
-    if (call && !held) {
-      // Started before this server: what of it is still in memory.
-      const tag = this.agentTagFor(call);
-      held = tag ? this.tail.filter((e) => 'agent' in e.event && e.event.agent === tag) : [];
-    }
-    const events = (held ?? []).filter((e) => e.seq > sinceSeq);
-    return { events, done: this.liveAgents.isDone(agentId), hasEarlier: (held?.length ?? 0) >= MAX_AGENT_EVENTS };
+    const kept = (call ? this.agentEvents.get(call) : undefined) ?? [];
+    // From before this server started: what of it is still in memory. It was
+    // labelled by the end of its call, the one label no two agents share.
+    const label = call ? agentTag(undefined, call) : undefined;
+    const from = kept[0]?.seq ?? Infinity;
+    const older = label ? this.tail.filter((e) => e.seq < from && 'agent' in e.event && e.event.agent === label) : [];
+    const all = [...older, ...kept];
+    return {
+      events: all.filter((e) => e.seq > sinceSeq),
+      done: this.liveAgents.isDone(agentId),
+      hasEarlier: kept.length >= MAX_AGENT_EVENTS || older.length > 0,
+    };
   }
 
   get activity(): ChatActivity {
@@ -1616,6 +1628,12 @@ export class DaemonSession {
     // Subagent output is stamped with the Agent call that launched it, which is
     // the only live signal available — the dispatch itself resolves instantly.
     this.liveAgents.note(msg);
+    if (msg.type === 'system' && msg.subtype === 'task_started' && typeof msg.task_id === 'string' && typeof msg.description === 'string') {
+      // A helper's helper is not called from this thread, so its call was never
+      // seen: without this it is "subagent x7Qz" in the chat, not its name.
+      const call = this.liveAgents.callOf(msg.task_id);
+      if (call) this.rememberAgentName(call, msg.description);
+    }
     const tasks = tasksFromLevelSignal(msg);
     if (tasks) {
       // REPLACE semantics: swap the set rather than pairing start/stop edges,

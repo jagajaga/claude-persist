@@ -24,7 +24,7 @@ Keep a board when the work has three or more separate tasks, when you run sub-ag
 - Use plain, short words the owner would use. "line" says what is happening now. "note" is the overall picture in one or two sentences.
 - Give each task its own stages: the real steps of that task, not one set for all. A feature may be Plan, Build, Review, Test, Live; a bug Reproduce, Find cause, Fix, Check; a document Outline, Draft, Review, Send. If the steps change, change the stages.
 - working: being worked on now. waiting: not started, or waiting for something. stuck: can't go on without a new idea or a decision. done: finished, and you checked it yourself. A sub-agent finishing does not make a task done.
-- Put [task:<id>] on the first line of the prompt of every sub-agent that works on a task, and in messages that start an existing one working again. The owner then sees it under that task.
+- Put [task:<id>] on the first line of the prompt of every sub-agent that works on a task, and in messages that start an existing one working again. The owner then sees it under that task. Tag only work to start now, not work queued for later, and give such a message a short, clear summary: the owner sees it as what that agent is doing.
 - For a choice only the owner can make, use "ask" with neutral options. The answer comes as a normal message from the owner. Act on it, then clear the decision. Never act on a decision before that message arrives.
 - The board doesn't replace your replies in the chat. After a restart or a compaction, use "read" first, then correct anything out of date.`;
 

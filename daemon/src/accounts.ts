@@ -250,6 +250,11 @@ export interface TranscriptSync {
   to: string;
 }
 
+/** Every account's copy of a conversation's transcript. */
+export function transcriptFiles(sdkSessionId: string | undefined, configDirs: string[]): string[] {
+  return sdkSessionId ? findTranscripts(sdkSessionId, configDirs).map((found) => found.file) : [];
+}
+
 /**
  * The Agent SDK resumes a session by reading
  * `<CLAUDE_CONFIG_DIR>/projects/<projectDirName(realpath(cwd))>/<sdkSessionId>.jsonl`

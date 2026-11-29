@@ -127,3 +127,18 @@ test('an answered request is pushed only if its request was', async () => {
   assert.deepEqual(kinds(), ['attention', 'resolved']);
 });
 
+
+test('a decision on the board is pushed, and taken down once settled', async () => {
+  const tokens = new PushTokens(path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'push-')), 't.json'));
+  const g = fakeGoogle(200);
+  const push = createPush({ sender: new FcmSender(account, g.fetchImpl), tokens, log: () => {} });
+  push.register('wants', ['attention']);
+  push.register('only-done', ['done']);
+  await push.notify({ kind: 'attention', sessionId: 's1', title: 'chat', text: 'Which colour?', requestId: 'board:colour' });
+  await push.notify({ kind: 'resolved', sessionId: 's1', title: '', text: '', requestId: 'board:colour' });
+  const sent = g.calls.filter((c) => c.url.includes('messages:send')).map((c) => JSON.parse(c.body).message);
+  assert.deepEqual(sent.map((m) => [m.token, m.data.kind, m.data.requestId]), [
+    ['wants', 'attention', 'board:colour'],
+    ['wants', 'resolved', 'board:colour'],
+  ]);
+});

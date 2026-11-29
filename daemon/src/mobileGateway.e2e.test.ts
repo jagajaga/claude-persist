@@ -240,3 +240,32 @@ test('e2e: the feed delivers new messages from chats the client never attached',
   assert.ok(hit, `feed got ${seen.length} events, none of them the new message`);
   feedWs.close();
 });
+
+test('e2e: a board reaches the phone following it, takes its answer, and goes to a fork', async () => {
+  const dir = fs.mkdtempSync(path.join(home, 'board-'));
+  const s = (await call('createSession', { cwd: dir, title: 'boarded' })).result as { id: string };
+  assert.equal((await call('watchBoard', { sessionId: s.id })).result, null);
+  assert.deepEqual((await call('boardAgents', { sessionId: s.id })).result, []);
+  assert.equal((await call('watchBoard', { sessionId: 'nobody' })).ok, false);
+
+  // Only Claude can write one, so this one is put where the server keeps it, for a chat it has not read yet.
+  const other = (await call('createSession', { cwd: dir, title: 'asked' })).result as { id: string };
+  const board = {
+    updatedAt: 1, changes: [], lastChange: 0,
+    tasks: [{ id: 'a', title: 'A', status: 'working', stages: ['Plan', 'Build'], stage: 0, updatedAt: 1, chatSeq: 0 }],
+    decisions: [{ id: 'colour', title: 'Which?', options: ['Red', 'Blue'], askedAt: 1 }],
+  };
+  fs.writeFileSync(path.join(home, '.claude-persist', 'sessions', `${other.id}.board.json`), JSON.stringify(board));
+  assert.deepEqual((await call('watchBoard', { sessionId: other.id })).result, board);
+
+  const answer = { sessionId: other.id, text: 'Blue', clientMessageId: 'board-1', boardAnswer: { decisionId: 'colour', option: 'Blue' } };
+  assert.equal((await call('sendMessage', answer)).ok, true);
+  const told = () => pushes.filter((p) => p.kind === 'board' && p.sessionId === other.id);
+  assert.equal((told().at(-1)?.board as typeof board & { decisions: Array<{ answer?: string }> }).decisions[0].answer, 'Blue');
+
+  const before = told().length;
+  await call('unwatchBoard', { sessionId: other.id });
+  await call('deleteSession', { sessionId: other.id });
+  assert.equal(told().length, before, 'a phone that stopped following hears nothing more');
+  assert.equal(fs.existsSync(path.join(home, '.claude-persist', 'sessions', `${other.id}.board.json`)), false);
+});

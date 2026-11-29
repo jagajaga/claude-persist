@@ -59,6 +59,9 @@ cp -r node_modules/ws/. extension/daemon/node_modules/ws/
 # forty-odd packages it needs: VS Code's own grammars and themes.
 node scripts/copy-deps.mjs extension/daemon/node_modules shiki
 
+# Zod, for the task board's tool (daemon/src/boardTool.ts).
+node scripts/copy-deps.mjs extension/daemon/node_modules zod
+
 cp -r node_modules/@anthropic-ai/claude-agent-sdk \
       extension/daemon/node_modules/@anthropic-ai/
 # The SDK package that matches CP_TARGET. Derived rather than passed in, so

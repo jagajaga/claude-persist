@@ -127,7 +127,7 @@ with `pkill -f 'claude-persist.*daemon/dist/main.js'`, and delete
 ```bash
 npm install
 npm run build          # tsc for shared, daemon and extension
-npm test               # 547 daemon + 313 extension tests
+npm test               # 608 daemon + 313 extension tests
 ./scripts/package.sh   # -> claude-persist-<version>.vsix, no bundled runtime
 ```
 
@@ -246,6 +246,13 @@ stops answering; a message sent with a `clientMessageId` is recorded once
 however many times a phone retries it, even across a daemon restart; and
 `POST /rpc` answers any single request over plain HTTP for networks where
 WebSockets keep dying.
+
+#### Task board
+
+Each chat has a task board: a note, the tasks with their stages, and the
+decisions waiting on you. The chat's main agent keeps it with a tool of its
+own; subagents are refused, and none of it is written to the chat. The phone
+follows it with `watchBoard`, without receiving the chat itself.
 
 #### When the machine is overloaded
 

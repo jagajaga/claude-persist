@@ -57,6 +57,11 @@ export function pendingTurnPath(sessionId: string): string {
   return path.join(sessionsDir, `${sessionId}.pending.json`);
 }
 
+/** A chat's task board, beside its log. */
+export function boardPath(sessionId: string): string {
+  return path.join(sessionsDir, `${sessionId}.board.json`);
+}
+
 /** Session ids that have a parked turn on disk, for rescheduling at startup. */
 export function pendingTurnSessionIds(): string[] {
   try {

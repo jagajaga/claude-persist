@@ -5,6 +5,7 @@ import { dirsInUseBySession } from './activeDirs.js';
 import { appRelease } from './appRelease.js';
 import { FcmSender, PushTokens, createPush } from './push.js';
 import { coalescingSender } from './coalesce.js';
+import { Boards } from './board.js';
 import { shouldActivateAfterSignIn } from './signInPolicy.js';
 import { accessTokenOf, fetchAccountLimits } from './accountLimits.js';
 import { newestOfEachFamily } from './modelList.js';
@@ -28,7 +29,7 @@ import type { HelloResult } from '@claude-persist/shared';
 import { PROTOCOL_VERSION } from '@claude-persist/shared';
 import { NO_CLAUDE_MESSAGE, claudeExecutable } from './claudeExecutable.js';
 import { AccountUsageStore } from './accountUsage.js';
-import { baseDir, ensureDirs, gatewayPort, gatewayProtect, socketPath, socketIsFile, lockPath, sessionLogPath, logPath, pendingTurnSessionIds, pendingTurnPath } from './paths.js';
+import { baseDir, boardPath, ensureDirs, gatewayPort, gatewayProtect, socketPath, socketIsFile, lockPath, sessionLogPath, logPath, pendingTurnSessionIds, pendingTurnPath } from './paths.js';
 import { releaseLock } from './lock.js';
 import { claimOwnership } from './ownership.js';
 import { Registry } from './registry.js';
@@ -124,9 +125,32 @@ const subscribers = new Map<string, Set<Client>>();
 interface Client {
   send(message: ServerMessage): void;
   attached: Set<string>;
+  /** Chats whose task board this connection follows. */
+  boards: Set<string>;
   /** Stops whatever the connection keeps running (its text gathering). */
   dispose?: () => void;
 }
+
+/** Each chat's task board, sent to the phones following it. */
+const boards = new Boards(boardPath, {
+  changed(sessionId, board) {
+    for (const client of clients) if (client.boards.has(sessionId)) client.send({ kind: 'board', sessionId, board });
+  },
+  asked(sessionId, decision) {
+    void push.notify({ kind: 'attention', sessionId, title: registry.get(sessionId)?.title || 'Claude', text: decision.title, requestId: `board:${decision.id}` });
+  },
+  settled(sessionId, decisionId) {
+    void push.notify({ kind: 'resolved', sessionId, title: '', text: '', requestId: `board:${decisionId}` });
+  },
+});
+/**
+ * Loaded apart from everything else: it needs a package nothing else does,
+ * and a chat must start without its board rather than not start at all.
+ */
+const boardTool = await import('./boardTool.js').catch((err: unknown) => {
+  logLine(`task boards are off: ${err instanceof Error ? err.message : String(err)}`);
+  return null;
+});
 
 /** Clients following every session at once: the phone's feed across all chats. */
 const feedSubscribers = new Set<Client>();
@@ -394,6 +418,12 @@ const callbacks = {
   onAgents(sessionId: string, agents: Array<{ id: string; description: string }>): void {
     broadcast(sessionId, { kind: 'agents', sessionId, agents });
   },
+  boardOptions(sessionId: string) {
+    return boardTool?.boardOptions({
+      read: () => boards.get(sessionId),
+      update: (update) => boards.update(sessionId, update, getSession(sessionId).eventCount),
+    });
+  },
   onMetaChanged(): void {
     registry.save();
   },
@@ -611,6 +641,11 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
         } catch {
           // No history on disk yet: the fork opens empty but still carries on the conversation.
         }
+        try {
+          boards.copy(from, to);
+        } catch (err) {
+          logLine(`could not copy the task board of ${from}: ${String(err)}`);
+        }
       });
       broadcastAll({ kind: 'sessions_changed' });
       return sessionInfo(meta.id);
@@ -683,6 +718,15 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
         : keepImageCopies(req.sessionId, loadImageData(req.attachments ?? []));
       const accepted = session.sendMessage(req.text, attachments, req.clientMessageId);
       if (accepted) registry.touch(req.sessionId);
+      // With the message, so an answer is marked exactly when the chat has it.
+      if (req.boardAnswer) {
+        try {
+          boards.answer(req.sessionId, req.boardAnswer.decisionId, req.boardAnswer.option);
+        } catch (err) {
+          // The chat has the answer; failing now would make the phone send it for ever.
+          logLine(`could not mark a decision answered: ${String(err)}`);
+        }
+      }
       return { duplicate: !accepted };
     }
     case 'serverStats':
@@ -778,9 +822,21 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
       } catch {
         // already gone
       }
+      boards.remove(req.sessionId);
       broadcastAll({ kind: 'sessions_changed' });
       return null;
     }
+    case 'watchBoard': {
+      if (!registry.get(req.sessionId)) throw new Error(`unknown session ${req.sessionId}`);
+      client.boards.add(req.sessionId);
+      return boards.get(req.sessionId);
+    }
+    case 'unwatchBoard':
+      client.boards.delete(req.sessionId);
+      return null;
+    case 'boardAgents':
+      // Never loads a chat to answer: one not loaded has no agents.
+      return sessions.get(req.sessionId)?.liveAgents.list() ?? [];
     case 'setOptions': {
       if (typeof req.switchAccountOnLimit === 'boolean') {
         options.switchAccountOnLimit = req.switchAccountOnLimit;
@@ -839,7 +895,7 @@ const clients = new Set<Client>();
 
 /** A new connection, however it arrived. */
 function openClient(send: (message: ServerMessage) => void): Client {
-  const client: Client = { attached: new Set(), send };
+  const client: Client = { attached: new Set(), boards: new Set(), send };
   clients.add(client);
   return client;
 }

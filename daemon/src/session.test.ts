@@ -1391,3 +1391,48 @@ test('super bypass turns bypass on with it, and leaving bypass leaves super bypa
   assert.equal(autoApprovedLine('Bash', { command: 'a\n  b' }), 'Bash: a b');
   assert.equal(autoApprovedLine('WebFetch', {}), 'WebFetch');
 });
+
+// ---------------------------------------------------------------------------
+// The task board
+
+test('a restart queues a chat whose background command has gone quiet', () => {
+  const session = makeSession(`quiet-work-${Date.now()}`);
+  sdkMessage(session, { type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'build', task_type: 'local_bash', description: 'a long build' }] });
+  session.status = 'idle';
+  const inside = session as unknown as { lastSdkActivityAt: number; agents: Map<string, { lastActivityAt: number }> };
+  inside.lastSdkActivityAt -= 10 * 60_000;
+  for (const a of inside.agents.values()) a.lastActivityAt -= 10 * 60_000;
+  assert.equal(session.busy, false, 'a server left running must not hold an upgrade up for ever');
+  assert.equal(session.parkForRestart(), true, 'but a restart kills it, so the chat has to hear');
+});
+
+test('a restart leaves a chat alone once its background work has ended', () => {
+  const session = makeSession(`quiet-ended-${Date.now()}`);
+  sdkMessage(session, { type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'build' }] });
+  sdkMessage(session, { type: 'system', subtype: 'background_tasks_changed', tasks: [] });
+  session.status = 'idle';
+  (session as unknown as { lastSdkActivityAt: number }).lastSdkActivityAt -= 10 * 60_000;
+  assert.equal(session.parkForRestart(), false);
+});
+
+test('board calls and their results stay out of the chat; other tools do not', () => {
+  const session = makeSession(`board-quiet-${Date.now()}`);
+  const use = (id: string, name: string) =>
+    sdkMessage(session, { type: 'assistant', message: { content: [{ type: 'tool_use', id, name, input: {} }] } });
+  const result = (id: string) =>
+    sdkMessage(session, { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] } });
+  use('b1', 'mcp__taskboard__update');
+  use('x1', 'Read');
+  result('b1');
+  result('x1');
+  const seen = session.eventsSince(0, 50).events.map((e) => e.event.type).filter((t) => t.startsWith('tool_'));
+  assert.deepEqual(seen, ['tool_use', 'tool_result']);
+});
+
+test('a chat whose process ends has no agents left, whatever the other list says', () => {
+  const session = makeSession(`board-agents-${Date.now()}`);
+  sdkMessage(session, { type: 'system', subtype: 'task_started', task_id: 'a', task_type: 'local_agent', description: 'Look around' });
+  assert.equal(session.liveAgents.list().length, 1);
+  (session as unknown as { disposeActiveQuery(): void }).disposeActiveQuery();
+  assert.deepEqual(session.liveAgents.list(), []);
+});

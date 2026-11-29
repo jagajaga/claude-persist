@@ -231,7 +231,12 @@ export function createPush(opts: { sender: FcmSender | null; tokens: PushTokens;
     async onEvent(sessionId: string, chatTitle: string, stored: PersistedEvent): Promise<void> {
       if (!sender) return;
       const notice = noticeFor(sessionId, chatTitle, stored);
-      if (!notice) return;
+      if (notice) await this.notify(notice);
+    },
+    /** Send one notice to every phone that shows its kind. */
+    async notify(notice: PushNotice): Promise<void> {
+      if (!sender) return;
+      const { sessionId } = notice;
       const key = `${sessionId}:${notice.requestId ?? ''}`;
       let to: string[];
       if (notice.kind === 'resolved') {

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { query } from '@anthropic-ai/claude-agent-sdk';
+import { query, type Options } from '@anthropic-ai/claude-agent-sdk';
+import { LiveAgents } from './liveAgents.js';
 import type {
   Attachment,
   AttachmentRef,
@@ -139,6 +140,11 @@ export interface SessionCallbacks {
   onDelta(sessionId: string, text: string): void;
   /** Thinking as it streams. Optional: tests and old callers need not care. */
   onThinkingDelta?(sessionId: string, text: string): void;
+  /**
+   * Launch options that give this chat's main agent its task board; undefined
+   * when the board could not be loaded, and the chat then runs without one.
+   */
+  boardOptions?(sessionId: string): Pick<Options, 'mcpServers' | 'hooks'> | undefined;
   onMetaChanged(): void;
   /** A session renamed itself; persist it and tell the windows. */
   onRetitled(): void;
@@ -297,6 +303,10 @@ export class DaemonSession {
   private consecutiveRetries = 0;
   /** Subagents dispatched this turn, and when each last produced anything. */
   private agents = new Map<string, AgentActivity>();
+  /** The subagents at work now, with their progress, for the task board. */
+  readonly liveAgents = new LiveAgents();
+  /** Board calls under way, whose results are kept out of the chat as the calls were. */
+  private readonly boardCalls = new Set<string>();
   /**
    * Set once the CLI reports its live task set. From then on that is the only
    * source: it is exact and carries the ids stopTask needs, whereas inferring
@@ -920,7 +930,10 @@ export class DaemonSession {
    * was queued.
    */
   parkForRestart(): boolean {
-    if (!this.busy) return false;
+    // Wider than `busy`, which lets an upgrade go ahead: a background command
+    // can run for an hour without a word, and dies with the restart all the same.
+    const quietWork = this.hasLevelSignal && this.agents.size > 0;
+    if (!this.busy && !quietWork) return false;
     if (this.pending) return true; // already queued for a limit or a stall
     this.pending = {
       text: 'daemon restart',
@@ -1213,6 +1226,8 @@ export class DaemonSession {
       this.hasLevelSignal = false;
       this.publishAgents();
     }
+    this.liveAgents.clear();
+    this.boardCalls.clear();
     this.input?.close();
     this.input = null;
     try {
@@ -1295,6 +1310,7 @@ export class DaemonSession {
         // mid-session; actual behavior is still governed by permissionMode.
         allowDangerouslySkipPermissions: true,
         canUseTool: this.canUseTool,
+        ...this.callbacks.boardOptions?.(this.meta.id),
         // Point the SDK at the binary we resolved. Without this it looks only
         // for the platform package bundled beside it, so a macOS, Windows or
         // ARM user — who gets the packaged platform's binary, or none — fails
@@ -1546,6 +1562,7 @@ export class DaemonSession {
   private handleSdkMessage(msg: Record<string, unknown>): void {
     // Subagent output is stamped with the Agent call that launched it, which is
     // the only live signal available — the dispatch itself resolves instantly.
+    this.liveAgents.note(msg);
     const tasks = tasksFromLevelSignal(msg);
     if (tasks) {
       // REPLACE semantics: swap the set rather than pairing start/stop edges,
@@ -1623,6 +1640,11 @@ export class DaemonSession {
               this.noteAgentActivity(toolUseId, description);
               this.rememberAgentName(toolUseId, description);
             }
+            // The board is where this shows; in the chat it would be noise.
+            if (toolName.startsWith('mcp__taskboard__')) {
+              if (toolUseId) this.boardCalls.add(toolUseId);
+              continue;
+            }
             this.appendEvent({
               type: 'tool_use',
               toolUseId,
@@ -1641,6 +1663,7 @@ export class DaemonSession {
         if (Array.isArray(content)) {
           for (const block of content as Array<Record<string, unknown>>) {
             if (block.type === 'tool_result') {
+              if (typeof block.tool_use_id === 'string' && this.boardCalls.delete(block.tool_use_id)) continue;
               this.appendEvent({
                 type: 'tool_result',
                 toolUseId: typeof block.tool_use_id === 'string' ? block.tool_use_id : undefined,

@@ -309,6 +309,78 @@ export interface AccountInfo {
   email?: string;
 }
 
+// ---------- task board ------------------------------------------------------
+
+export type BoardStatus = 'working' | 'waiting' | 'stuck' | 'done';
+
+/** One piece of work the owner follows; agents come and go on it. */
+export interface BoardTask {
+  id: string;
+  title: string;
+  status: BoardStatus;
+  /** 2-6 short names, in order. */
+  stages: string[];
+  /** Index into `stages`: the one being worked on, not an amount done. */
+  stage: number;
+  /** What is happening now, in one line. Replaced, never appended to. */
+  line?: string;
+  /** What the task is and why, shown when it is opened. */
+  about?: string;
+  /** A few words per stage, by stage name. */
+  stageNotes?: Record<string, string>;
+  updatedAt: number;
+  doneAt?: number;
+  /** Where the chat was when this task last changed, for "Show in chat". */
+  chatSeq: number;
+}
+
+/** A choice only the owner can make. Answering sends an ordinary chat message. */
+export interface BoardDecision {
+  id: string;
+  title: string;
+  detail?: string;
+  options: string[];
+  askedAt: number;
+  /** Set once the owner's answer reached the chat; the main agent then clears it. */
+  answer?: string;
+}
+
+export type BoardChangeKind = 'added' | 'stage' | 'stuck' | 'started' | 'restarted' | 'done' | 'removed';
+
+export interface BoardChange {
+  /** Counts up for the life of the board: "since you looked" compares these, never clocks. */
+  n: number;
+  at: number;
+  taskId: string;
+  title: string;
+  kind: BoardChangeKind;
+  from?: string;
+  to?: string;
+}
+
+/** A chat's task board. Only the chat's main agent writes it. */
+export interface Board {
+  note?: string;
+  updatedAt: number;
+  tasks: BoardTask[];
+  decisions: BoardDecision[];
+  /** The newest changes, oldest first; bounded. */
+  changes: BoardChange[];
+  /** The last change number given out, so it survives `changes` being trimmed. */
+  lastChange: number;
+}
+
+/** A subagent at work right now, from Claude's own progress reports. */
+export interface BoardAgent {
+  id: string;
+  description: string;
+  /** The board task it works on; absent when the main agent did not say. */
+  task?: string;
+  startedAt: number;
+  steps: number;
+  lastTool?: string;
+}
+
 export type Request =
   | { id: number; op: 'hello'; protocolVersion: number }
   | { id: number; op: 'listSessions' }
@@ -367,7 +439,16 @@ export type Request =
    * same `clientMessageId` is already in the transcript: a retry from a client
    * that never saw the first acknowledgement.
    */
-  | { id: number; op: 'sendMessage'; sessionId: string; text: string; attachments?: Attachment[]; clientMessageId?: string }
+  | { id: number; op: 'sendMessage'; sessionId: string; text: string; attachments?: Attachment[]; clientMessageId?: string; /** The board decision this message answers: marked answered with it. */ boardAnswer?: { decisionId: string; option: string } }
+  /**
+   * Follow a chat's task board without attaching to the chat, so the phone
+   * showing the board is not sent the chat's whole stream. Answers the board,
+   * or null when it has none; `board` pushes follow until unwatchBoard.
+   */
+  | { id: number; op: 'watchBoard'; sessionId: string }
+  | { id: number; op: 'unwatchBoard'; sessionId: string }
+  /** The subagents at work in a chat now. Asked for only while a task is open. */
+  | { id: number; op: 'boardAgents'; sessionId: string }
   | { id: number; op: 'interrupt'; sessionId: string }
   | { id: number; op: 'permission'; sessionId: string; requestId: string; allow: boolean; message?: string; answers?: Record<string, string> }
   | { id: number; op: 'setPermissionMode'; sessionId: string; mode: PermissionMode }
@@ -449,6 +530,8 @@ export type Push =
   | { kind: 'delta'; sessionId: string; text: string }
   /** Thinking as it streams, before its `thinking` event lands. */
   | { kind: 'thinking_delta'; sessionId: string; text: string }
+  /** A watched chat's board changed (see watchBoard); null when it is gone. */
+  | { kind: 'board'; sessionId: string; board: Board | null }
   | { kind: 'sessions_changed' }
   /** Broadcast whenever the active account or the set of known accounts changes. */
   | { kind: 'accounts'; accounts: AccountInfo[] };

@@ -94,6 +94,10 @@ export interface TalkState {
 }
 
 export interface SessionInfo {
+  /** The account this chat runs on, by name. */
+  account?: string;
+  /** Its config dir; null for the default ~/.claude. */
+  accountDir?: string | null;
   /**
    * Working, whatever `status` says: a turn in flight, live subagents, or the
    * SDK still producing. A session that dispatched async subagents reports
@@ -559,6 +563,8 @@ export type Request =
   | { id: number; op: 'stopAgent'; sessionId: string; taskId: string }
   /** `configDir: null` switches back to the default account. */
   | { id: number; op: 'setAccount'; configDir: string | null }
+  /** Move one chat to an account; every other chat stays where it is. */
+  | { id: number; op: 'setSessionAccount'; sessionId: string; configDir: string | null }
   // ---- for the mobile client, served through the gateway ----
   /** CPU, memory, swap, load and disk of the machine the daemon runs on. */
   | { id: number; op: 'serverStats' }

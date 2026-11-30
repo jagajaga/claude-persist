@@ -172,11 +172,11 @@ export interface SessionCallbacks {
    * not scoped to this session — see the comment on the 'rate_limit_event'
    * case in handleSdkMessage for why this is the only wired source.
    */
-  onRateLimit(info: Record<string, unknown>): void;
+  onRateLimit(info: Record<string, unknown>, sessionId?: string): void;
   /** Raw SDKControlGetUsageResponse from the experimental usage control call. */
   onUsage(usage: Record<string, unknown>): void;
   /** Current plan windows, for scheduling a retry off the real reset instant. */
-  rateLimitWindows(): RateLimits;
+  rateLimitWindows(sessionId?: string): RateLimits;
   /** Lifecycle logging (parked/retrying), so a stuck turn is diagnosable. */
   log(message: string): void;
   /**
@@ -184,9 +184,11 @@ export interface SessionCallbacks {
    * may move to an account with room; the reply says when to retry and which
    * account we ended up on.
    */
-  onLimited(ownResetAt: number): { retryAt: number; switchedTo: string | null; why: string };
+  onLimited(ownResetAt: number, sessionId?: string): { retryAt: number; switchedTo: string | null; why: string };
   /** A login that has stopped working: mark it and move on if there is anywhere to go. */
-  onAuthFailure(): { retryAt: number; switchedTo: string | null };
+  onAuthFailure(sessionId?: string): { retryAt: number; switchedTo: string | null };
+  /** The config dir this chat runs on: null for the default ~/.claude. Absent: the default account. */
+  accountFor?(sessionId: string): string | null;
   /**
    * Open incidents on the status page, or null when that could not be found out.
    * A callback rather than a direct import so a test can answer for the page,
@@ -194,7 +196,7 @@ export interface SessionCallbacks {
    */
   fetchOpenIncidents(): Promise<StatusIncident[] | null>;
   /** About to fire a queued retry; may switch to an account whose limit ended. */
-  beforeRetry(): string | null;
+  beforeRetry(sessionId?: string): string | null;
   /** The set of subagents working for this session changed. */
   onAgents(sessionId: string, agents: Array<{ id: string; description: string }>): void;
 }
@@ -623,6 +625,11 @@ export class DaemonSession {
     return { running: this.status === 'running', agents: agents.length, background };
   }
 
+  /** The config dir this chat runs on; null is the default ~/.claude. */
+  get account(): string | null {
+    return this.callbacks.accountFor ? this.callbacks.accountFor(this.meta.id) : accountsStore.active;
+  }
+
   /** Epoch ms a parked turn will be retried, or null. Surfaced in SessionInfo. */
   get retryAt(): number | null {
     return this.pending?.retryAt ?? null;
@@ -684,7 +691,7 @@ export class DaemonSession {
       : opts.launchFailed
       ? { at: Date.now() + LAUNCH_RETRY_MS, source: 'launch' as const }
       : planRetry({
-          windows: this.callbacks.rateLimitWindows(),
+          windows: this.callbacks.rateLimitWindows(this.meta.id),
           text,
           now: Date.now(),
           attempts,
@@ -700,7 +707,7 @@ export class DaemonSession {
         ? { retryAt: plan.at, switchedTo: null as string | null, why: 'overloaded' }
         : opts.launchFailed
           ? { retryAt: plan.at, switchedTo: null as string | null, why: 'launch-failed' }
-          : this.callbacks.onLimited(plan.at);
+          : this.callbacks.onLimited(plan.at, this.meta.id);
     if (opts.stalled || opts.launchFailed) {
       // Tear the query down before retrying into it.
       //
@@ -908,7 +915,7 @@ export class DaemonSession {
       current: withoutTag(this.meta.title),
       siblings: this.callbacks.siblingTitles(this.meta.id, this.meta.cwd),
       project,
-      configDir: accountsStore.activeConcreteDir(),
+      configDir: this.account ?? accountsStore.dirs.claudeDir,
       // Somewhere other than the session's own directory: this leaves a
       // throwaway transcript behind, and the importer lists transcripts by cwd.
       cwd: os.homedir(),
@@ -956,7 +963,7 @@ export class DaemonSession {
     // Whatever the outcome, nothing is parked after this: stop asking.
     this.stopStatusWatch();
     this.namedIncident = null;
-    const switched = this.callbacks.beforeRetry();
+    const switched = this.callbacks.beforeRetry(this.meta.id);
     this.callbacks.log(
       `session ${this.meta.id} sending "${RESUME_MESSAGE}" (attempt ${pending.attempts}` +
         `${switched ? `, on account ${switched}` : ''})`,
@@ -1041,7 +1048,7 @@ export class DaemonSession {
       type: 'status',
       status: 'error',
       detail:
-        `The active account changed${account ? ` to "${account}"` : ''} mid-turn (${reason}). ` +
+        `This chat moved to ${account ? `account "${account}"` : 'another account'} mid-turn (${reason}). ` +
         `This turn will continue automatically — you don't need to come back.`,
     });
     this.scheduleRetry();
@@ -1324,8 +1331,8 @@ export class DaemonSession {
       return false;
     }
     // null = default account, env stays untouched (SDK falls back to ~/.claude).
-    const activeAccountDir = accountsStore.active;
-    const activeConcreteDir = accountsStore.activeConcreteDir();
+    const activeAccountDir = this.account;
+    const activeConcreteDir = activeAccountDir ?? accountsStore.dirs.claudeDir;
     // Sync unconditionally, including when switching *back* to the default:
     // a session created while a named account was active has its SDK-side
     // transcript only under that account, so gating this on activeAccountDir
@@ -1841,11 +1848,11 @@ export class DaemonSession {
         // It is the first thing a new user sees, so it says what to do instead.
         let rotatedForAuth = false;
         if (msg.is_error === true && isSetupFailure(summaryText)) {
-          const failing = accountsStore.activeName;
+          const failing = accountsStore.list().find((a) => a.configDir === this.account)?.name ?? null;
           // A dead login is not a quota: there is nothing to wait for, and
           // another account may work right now. Move on rather than making the
           // user notice, and only ask for a sign-in when nowhere is left.
-          const moved = needsSignIn(summaryText) ? this.callbacks.onAuthFailure() : null;
+          const moved = needsSignIn(summaryText) ? this.callbacks.onAuthFailure(this.meta.id) : null;
           if (moved?.switchedTo) {
             rotatedForAuth = true;
             this.appendEvent({
@@ -1877,7 +1884,7 @@ export class DaemonSession {
         // Corroborate against measured usage before parking. Prose and the
         // result's own error flags have both produced false positives; the
         // windows are data.
-        const corroborated = textLooksLimited && windowsLookLimited(this.callbacks.rateLimitWindows());
+        const corroborated = textLooksLimited && windowsLookLimited(this.callbacks.rateLimitWindows(this.meta.id));
         if (textLooksLimited && !corroborated) {
           // Record enough to diagnose the flags, since they are demonstrably
           // not reliable and this is the only place their values are visible.
@@ -1929,7 +1936,7 @@ export class DaemonSession {
         // switch) is the only rate-limit source this daemon has verified
         // actually fires, so it is the only one wired up.
         const info = msg.rate_limit_info as Record<string, unknown> | undefined;
-        if (info) this.callbacks.onRateLimit(info);
+        if (info) this.callbacks.onRateLimit(info, this.meta.id);
         break;
       }
       default:

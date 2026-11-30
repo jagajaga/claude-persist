@@ -17,6 +17,11 @@ export interface SessionMeta {
   /** Super bypass: permissions the chat still asks for are allowed by the server (see setAutoApprove). */
   autoApprove?: boolean;
   permissionMode?: 'default' | 'acceptEdits' | 'bypassPermissions' | 'plan';
+  /**
+   * The account this chat runs on, as a config dir (null: the default
+   * ~/.claude). Absent: whichever account is the default for new chats.
+   */
+  account?: string | null;
   model?: string;
   effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
   createdAt: number;

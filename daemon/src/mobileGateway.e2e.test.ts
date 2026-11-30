@@ -12,6 +12,9 @@ import path from 'node:path';
 import { WebSocket } from 'ws';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cp-gw-e2e-'));
+// A second account, so a chat can be moved to it.
+fs.mkdirSync(path.join(home, '.claude-accounts', 'second'), { recursive: true });
+fs.writeFileSync(path.join(home, '.claude-accounts', 'second', '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'not-a-real-token', expiresAt: 4102444800000 } }));
 let daemon: ChildProcess;
 let port = 0;
 let ws: WebSocket;
@@ -304,4 +307,26 @@ test('e2e: a phone on the board is sent what was asked, without attaching to the
   } finally {
     phone.close();
   }
+});
+
+test('e2e: one chat moves to another account and the others stay where they are', async () => {
+  const dir = fs.mkdtempSync(path.join(home, 'acct-'));
+  const a = (await call('createSession', { cwd: dir, title: 'stays' })).result as { id: string; account?: string };
+  const b = (await call('createSession', { cwd: dir, title: 'moves' })).result as { id: string };
+  const second = path.join(home, '.claude-accounts', 'second');
+  const moved = await call('setSessionAccount', { sessionId: b.id, configDir: second });
+  assert.equal(moved.ok, true, String(moved.error));
+  const list = (await call('listSessions')).result as Array<{ id: string; account?: string; accountDir?: string | null }>;
+  const of = (id: string) => list.find((s) => s.id === id);
+  assert.equal(of(b.id)?.account, 'second');
+  assert.equal(of(b.id)?.accountDir, second);
+  assert.equal(of(a.id)?.accountDir, null, 'the other chat is still on the default');
+  assert.equal((await call('setSessionAccount', { sessionId: b.id, configDir: '/nowhere' })).ok, false);
+  // Choosing an account for everything brings every chat to it.
+  await call('setAccount', { configDir: second });
+  const after = (await call('listSessions')).result as Array<{ id: string; accountDir?: string | null }>;
+  assert.equal(after.find((s) => s.id === a.id)?.accountDir, second);
+  await call('setAccount', { configDir: null });
+  const back = (await call('listSessions')).result as Array<{ id: string; accountDir?: string | null }>;
+  assert.equal(back.find((s) => s.id === b.id)?.accountDir, null, 'and none keeps its own');
 });

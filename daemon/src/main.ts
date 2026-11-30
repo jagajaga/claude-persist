@@ -8,6 +8,7 @@ import { coalescingSender } from './coalesce.js';
 import { Boards } from './board.js';
 import { assignWork, differences, mainTask, placed, taskWork, type Running } from './taskWork.js';
 import { Talks } from './talk.js';
+import { ChatAccounts } from './chatAccounts.js';
 import { shouldActivateAfterSignIn } from './signInPolicy.js';
 import { accessTokenOf, fetchAccountLimits } from './accountLimits.js';
 import { newestOfEachFamily } from './modelList.js';
@@ -412,9 +413,37 @@ const accountUsage = new AccountUsageStore();
 /** Which accounts are known spent, and when we last rotated. */
 const rotation: RotationState = { limited: new Map(), unusable: new Set(), lastSwitchAt: 0 };
 
+/** Which account each chat runs on: a limit moves only the chat that met it. */
+const chatAccounts = new ChatAccounts({
+  accounts: () => accountsStore.list(),
+  defaultAccount: () => accountsStore.active,
+  ownAccount: (id) => registry.get(id)?.account,
+  setOwnAccount(sessionId, configDir, name, reason) {
+    const meta = registry.get(sessionId);
+    if (!meta) return;
+    meta.account = configDir;
+    registry.save();
+    // Its live query runs as the old account; the next turn starts on the new one.
+    // A turn cut off by the move carries on there (one refused for a limit is queued already).
+    const session = sessions.get(sessionId);
+    session?.parkForAccountSwitch(Date.now() + SWITCH_SETTLE_MS, name, reason);
+    session?.disposeActiveQuery();
+    broadcastAll({ kind: 'sessions_changed' });
+    logLine(`session ${sessionId} moved to account ${name} (${reason})`);
+  },
+  rotation,
+  identityOf: (account) => identityOf(account),
+  switchOnLimit: () => options.switchAccountOnLimit,
+  settleMs: SWITCH_SETTLE_MS,
+});
+const accountOf = (sessionId: string): string | null => chatAccounts.of(sessionId);
+
 /** Activate an account and tear down live queries, as a user switch would. */
 function activateAccount(configDir: string | null, reason: string): void {
   const accounts = accountsStore.setActive(configDir);
+  // Chosen for every chat: none keeps an account of its own.
+  for (const meta of registry.list()) delete meta.account;
+  registry.save();
   rotation.lastSwitchAt = Date.now();
   const name = accounts.find((a) => a.active)?.name ?? String(configDir);
   // Every session shares the account, so a rotation cuts off every live turn --
@@ -435,6 +464,8 @@ function activateAccount(configDir: string | null, reason: string): void {
 // ---------- plan rate limits (account-wide, learned from the live SDK push) -
 
 let usage: UsageSnapshot = { windows: {}, subscriptionType: null, available: true };
+/** The limits last reported for each account, by account key. */
+const windowsByAccount = new Map<string, RateLimits>();
 
 function broadcastUsage(): void {
   broadcastAll({ kind: 'rateLimits', usage });
@@ -462,12 +493,19 @@ const callbacks = {
   onModels(models: unknown[]): void {
     cacheModels(models);
   },
-  onRateLimit(info: Record<string, unknown>): void {
-    const windows = applyRateLimitEvent(usage.windows, info);
-    if (windows === usage.windows) return; // a kind we don't model
+  onRateLimit(info: Record<string, unknown>, sessionId?: string): void {
+    // Each chat reports the limits of the account it runs on.
+    const key = accountKey(sessionId ? accountOf(sessionId) : accountsStore.active);
+    const before = windowsByAccount.get(key) ?? {};
+    const windows = applyRateLimitEvent(before, info);
+    if (windows === before) return; // a kind we don't model
+    windowsByAccount.set(key, windows);
+    if (accountUsage.record(key, windows)) broadcastAccounts(accountsStore.list());
+    if (key !== accountKey(accountsStore.active)) return;
     usage = { ...usage, windows };
     broadcastUsage();
   },
+  accountFor: accountOf,
   onUsage(raw: Record<string, unknown>): void {
     usage = applyUsageResponse(usage, raw);
     broadcastUsage();
@@ -529,8 +567,9 @@ const callbacks = {
     registry.save();
     broadcastAll({ kind: 'sessions_changed' });
   },
-  rateLimitWindows(): RateLimits {
-    return usage.windows;
+  rateLimitWindows(sessionId?: string): RateLimits {
+    if (!sessionId) return usage.windows;
+    return windowsByAccount.get(accountKey(accountOf(sessionId))) ?? {};
   },
   /**
    * The active account was refused. Record it, move to one with room if that is
@@ -557,10 +596,15 @@ const callbacks = {
     return fetchOpenIncidents();
   },
 
-  onAuthFailure(): { retryAt: number; switchedTo: string | null } {
+  onAuthFailure(sessionId?: string): { retryAt: number; switchedTo: string | null } {
+    if (sessionId) {
+      const moved = chatAccounts.loginFailed(sessionId);
+      if (!moved.switchedTo) logLine(`no account left with a working login for session ${sessionId}`);
+      return moved;
+    }
     const now = Date.now();
-    const current = accountsStore.active;
-    const currentAccount = accountsStore.list().find((a) => a.active);
+    const current = sessionId ? accountOf(sessionId) : accountsStore.active;
+    const currentAccount = accountsStore.list().find((a) => accountKey(a.configDir) === accountKey(current));
     const key = currentAccount ? identityOf(currentAccount) : accountKey(current);
     rotation.unusable.add(key);
     logLine(`account ${currentAccount?.name ?? key} cannot authenticate; marking it unusable`);
@@ -574,12 +618,17 @@ const callbacks = {
     return { retryAt: now + SWITCH_SETTLE_MS, switchedTo: next.name };
   },
 
-  onLimited(ownResetAt: number): { retryAt: number; switchedTo: string | null; why: string } {
+  onLimited(ownResetAt: number, sessionId?: string): { retryAt: number; switchedTo: string | null; why: string } {
+    if (sessionId) {
+      const plan = chatAccounts.limited(sessionId, ownResetAt);
+      if (!plan.switchedTo) logLine(`limit handling for session ${sessionId}: ${plan.why}; retry at ${new Date(plan.retryAt).toISOString()}`);
+      return plan;
+    }
     const now = Date.now();
-    const current = accountsStore.active;
+    const current = sessionId ? accountOf(sessionId) : accountsStore.active;
     // Key by identity: two directories logged into the same account share one
     // quota, so refusing one means the other is spent too.
-    const currentAccount = accountsStore.list().find((a) => a.active);
+    const currentAccount = accountsStore.list().find((a) => accountKey(a.configDir) === accountKey(current));
     rotation.limited.set(
       currentAccount ? identityOf(currentAccount) : accountKey(current),
       ownResetAt,
@@ -610,12 +659,13 @@ const callbacks = {
    * A queued retry is about to fire. Decided here rather than at park time so we
    * land on the account whose limit has actually ended.
    */
-  beforeRetry(): string | null {
+  beforeRetry(sessionId?: string): string | null {
+    if (sessionId) return chatAccounts.beforeRetry(sessionId);
     const now = Date.now();
     for (const [key, until] of rotation.limited) if (until <= now) rotation.limited.delete(key);
     const target = accountForRetry(
       accountsStore.list(),
-      accountsStore.active,
+      sessionId ? accountOf(sessionId) : accountsStore.active,
       rotation,
       now,
       options.switchAccountOnLimit,
@@ -644,10 +694,13 @@ function getSession(id: string): DaemonSession {
 function sessionInfo(id: string): SessionInfo {
   const meta = registry.get(id)!;
   const live = sessions.get(id);
+  const dir = accountOf(id);
+  const account = accountsStore.list().find((a) => accountKey(a.configDir) === accountKey(dir));
   return {
     id: meta.id,
     title: meta.title,
     cwd: meta.cwd,
+    ...(account ? { account: account.name, accountDir: account.configDir } : {}),
     status: live?.status ?? 'idle',
     permissionMode: meta.permissionMode ?? 'default',
     ...(meta.autoApprove ? { autoApprove: true } : {}),
@@ -968,8 +1021,17 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
       return getSession(req.sessionId).stopAgent(req.taskId);
     case 'listAccounts':
       return accountsWithUsage();
+    case 'setSessionAccount': {
+      if (!registry.get(req.sessionId)) throw new Error(`Unknown session: ${req.sessionId}`);
+      if (!accountsStore.list().some((a) => accountKey(a.configDir) === accountKey(req.configDir))) throw new Error('No such account');
+      chatAccounts.move(req.sessionId, req.configDir, 'chosen');
+      return sessionInfo(req.sessionId);
+    }
     case 'setAccount': {
       const accounts = accountsWithUsage(accountsStore.setActive(req.configDir));
+      // The default for every chat: none keeps an account of its own.
+      for (const meta of registry.list()) delete meta.account;
+      registry.save();
       // Live queries were launched with the previous account's env (or none);
       // tear them down so the next message spawns fresh under the new one.
       // Sessions and transcripts are untouched — only the in-flight SDK query.

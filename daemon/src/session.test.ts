@@ -1551,3 +1551,11 @@ test('what the main agent itself is doing: its newest tool, never a helper\'s, a
   assert.equal(session.running.inTurn, false);
   assert.equal(session.mainWork.lastTool, undefined);
 });
+
+test('a chat runs on the account the server says is its own', () => {
+  const meta = { id: `own-account-${Date.now()}`, title: 't', cwd: '/tmp', createdAt: 0, lastActivityAt: 0 };
+  const asked: string[] = [];
+  const session = new DaemonSession(meta, { ...noopCallbacks, accountFor: (id: string) => (asked.push(id), '/accounts/second') });
+  assert.equal(session.account, '/accounts/second');
+  assert.deepEqual(asked, [meta.id]);
+});

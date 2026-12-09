@@ -10,8 +10,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import type { RateLimits } from '@claude-persist/shared';
-import { applyUsageResponse } from './usage.js';
+import type { RateLimits, RateLimitWindowKind } from '@claude-persist/shared';
+import { applyUsageResponse, toEpochMs } from './usage.js';
 
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 
@@ -39,8 +39,43 @@ export async function fetchAccountLimits(token: string, fetchImpl: Fetch = fetch
     });
     if (r.status !== 200) return null;
     const body = (await r.json()) as Record<string, unknown>;
-    return applyUsageResponse({ windows: {}, subscriptionType: null, available: true }, { rate_limits: body }).windows;
+    const windows = applyUsageResponse({ windows: {}, subscriptionType: null, available: true }, { rate_limits: body }).windows;
+    return { ...windows, ...modelScopedWindows(body.limits) };
   } catch {
     return null;
   }
+}
+
+/**
+ * The window a live chat reports each model's weekly limit under. Claude Code
+ * names `seven_day_overage_included` "Fable limit".
+ */
+const MODEL_WINDOWS: Record<string, RateLimitWindowKind> = {
+  fable: 'seven_day_overage_included',
+  opus: 'seven_day_opus',
+  sonnet: 'seven_day_sonnet',
+};
+
+/**
+ * Weekly limits scoped to one model, from the answer's `limits` list.
+ *
+ * The Fable limit appears only there (`kind: weekly_scoped`, scope.model
+ * "Fable"); the named window it would have is always null. Read defensively:
+ * this list is newer than the named windows and not documented.
+ */
+export function modelScopedWindows(limits: unknown): RateLimits {
+  const out: RateLimits = {};
+  if (!Array.isArray(limits)) return out;
+  for (const raw of limits) {
+    if (!raw || typeof raw !== 'object') continue;
+    const l = raw as { kind?: unknown; percent?: unknown; percent_precise?: unknown; resets_at?: unknown; scope?: { model?: { display_name?: unknown } | null } | null };
+    if (l.kind !== 'weekly_scoped') continue;
+    const model = l.scope?.model?.display_name;
+    const kind = typeof model === 'string' ? MODEL_WINDOWS[model.toLowerCase()] : undefined;
+    if (!kind) continue;
+    const percent = typeof l.percent_precise === 'number' ? l.percent_precise : typeof l.percent === 'number' ? l.percent : null;
+    if (percent === null) continue;
+    out[kind] = { utilization: percent, resetsAt: toEpochMs(l.resets_at) ?? null, status: 'allowed' };
+  }
+  return out;
 }

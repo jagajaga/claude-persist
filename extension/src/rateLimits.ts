@@ -42,7 +42,7 @@ const WINDOW_LABELS: Record<RateLimitWindowKind, string> = {
   seven_day: '7d',
   seven_day_opus: '7d opus',
   seven_day_sonnet: '7d sonnet',
-  seven_day_overage_included: '7d overage',
+  seven_day_overage_included: '7d Fable',
   overage: 'overage',
 };
 

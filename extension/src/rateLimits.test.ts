@@ -113,7 +113,7 @@ test('windowLabel: every window kind gets a short label', () => {
   assert.equal(windowLabel('seven_day'), '7d');
   assert.equal(windowLabel('seven_day_opus'), '7d opus');
   assert.equal(windowLabel('seven_day_sonnet'), '7d sonnet');
-  assert.equal(windowLabel('seven_day_overage_included'), '7d overage');
+  assert.equal(windowLabel('seven_day_overage_included'), '7d Fable');
   assert.equal(windowLabel('overage'), 'overage');
 });
 

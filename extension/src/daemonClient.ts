@@ -633,6 +633,11 @@ export class DaemonClient {
     return this.request({ op: 'setAccount', configDir });
   }
 
+  /** Move one chat to an account; every other chat stays where it is. */
+  setSessionAccount(sessionId: string, configDir: string | null): Promise<SessionInfo> {
+    return this.request({ op: 'setSessionAccount', sessionId, configDir });
+  }
+
   dispose(): void {
     this.socket?.destroy();
     this.socket = null;

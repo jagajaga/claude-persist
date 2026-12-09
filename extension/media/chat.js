@@ -1739,6 +1739,17 @@
   let activeModel = '';
   let currentEffort = '';
   let accountInfos = [];
+  /**
+   * The account this chat runs on, as the server says: `{ name, dir }`, dir
+   * null for the default. Null when the server does not say (older than
+   * per-chat accounts), and the menu then keeps the server-wide switch.
+   */
+  let chatAccount = null;
+  function setChatAccount(info) {
+    chatAccount = info && typeof info.account === 'string'
+      ? { name: info.account, dir: info.accountDir ?? null }
+      : null;
+  }
 
   const modelMenu = el('div', 'attach-menu model-menu');
   modelMenu.hidden = true;
@@ -1857,7 +1868,7 @@
         }),
       );
     }
-    modelMenu.appendChild(el('div', 'menu-title', 'Account'));
+    modelMenu.appendChild(el('div', 'menu-title', chatAccount ? 'Account for this chat' : 'Account'));
     for (const account of accountInfos) {
       // The default account is always listed, credentials or not: it is the
       // normal already-logged-in case. On a machine that has never run Claude
@@ -1872,8 +1883,19 @@
         : account.loginExpired
           ? `${account.name} — login expired`
           : account.name;
-      const item = menuChoice(label, account.active, () => {
-        vscode.postMessage({ type: 'setAccount', configDir: account.configDir });
+      // Each chat runs on its own account: tick that one and move only this
+      // chat. The server-wide default is what new chats start on, and ticking
+      // it showed a chat moved elsewhere as still on the default.
+      const onIt = chatAccount
+        ? (account.configDir ?? null) === chatAccount.dir
+        : account.active;
+      const item = menuChoice(label, onIt, () => {
+        if (chatAccount) {
+          vscode.postMessage({ type: 'setSessionAccount', configDir: account.configDir });
+          chatAccount = { name: account.name, dir: account.configDir ?? null };
+        } else {
+          vscode.postMessage({ type: 'setAccount', configDir: account.configDir });
+        }
         modelMenu.hidden = true;
         // Switch, because it is what was asked for -- but say so now and offer
         // the one thing that fixes it, rather than letting the next message
@@ -1890,6 +1912,17 @@
         item.appendChild(el('span', 'account-usage', account.usageLabel));
       }
       modelMenu.appendChild(item);
+    }
+    // Moving every chat at once is still sometimes what you want: all onto
+    // the account this one is on, which also becomes where new chats start.
+    if (chatAccount && accountInfos.length > 1) {
+      const everyDir = chatAccount.dir;
+      modelMenu.appendChild(
+        menuChoice(`Every chat on ${chatAccount.name}`, false, () => {
+          vscode.postMessage({ type: 'setAccount', configDir: everyDir });
+          modelMenu.hidden = true;
+        }),
+      );
     }
     // "another" is wrong when you have none, which is exactly when someone is
     // hunting for this item: a new user reads it, concludes it is not what they
@@ -2307,6 +2340,7 @@
           activeModel = msg.info.activeModel || '';
           currentEffort = msg.info.effort || '';
           if (typeof msg.info.imageCount === 'number') conversationImages = msg.info.imageCount;
+          setChatAccount(msg.info);
           renderPill();
         }
         // Nothing at all in this session: say something rather than showing a
@@ -2382,6 +2416,11 @@
         break;
       case 'accounts':
         accountInfos = msg.accounts ?? [];
+        if (!modelMenu.hidden) renderModelMenu();
+        break;
+      case 'chatAccount':
+        // Moved from elsewhere: the phone, another window, or a limit.
+        setChatAccount(msg);
         if (!modelMenu.hidden) renderModelMenu();
         break;
       case 'branch':

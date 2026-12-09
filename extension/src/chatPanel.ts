@@ -646,6 +646,11 @@ export class ChatPanelManager {
             this.handleAccounts(accounts);
             break;
           }
+          case 'setSessionAccount': {
+            const configDir = typeof msg.configDir === 'string' ? msg.configDir : null;
+            this.setChatAccount(await client.setSessionAccount(sessionId, configDir));
+            break;
+          }
         }
       } catch (err) {
         void vscode.window.showErrorMessage(
@@ -661,6 +666,17 @@ export class ChatPanelManager {
       this.panels.delete(sessionId);
       void this.client()?.detach(sessionId).catch(() => undefined);
     });
+  }
+
+  /**
+   * Tell an open panel which account its chat runs on. A chat moves without
+   * this window asking (the phone, another window, a limit), so this follows
+   * every sessions_changed rather than only our own switches.
+   */
+  setChatAccount(info: SessionInfo): void {
+    const entry = this.panels.get(info.id);
+    if (!entry || typeof info.account !== 'string') return;
+    this.post(entry, { type: 'chatAccount', account: info.account, accountDir: info.accountDir ?? null });
   }
 
   /** Update an open panel's tab title after a rename. */

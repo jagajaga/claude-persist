@@ -1471,6 +1471,89 @@ test('account menu: an account with no credentials says so', () => {
   assert.equal(h.document.querySelectorAll('.account-unauthed').length, 1);
 });
 
+// ---------- each chat has its own account -----------------------------------
+
+/**
+ * The server runs each chat on its own account. The menu used to tick the
+ * server-wide default and switch every chat, so a chat moved to another account
+ * (by the phone, or by a limit) still showed the default ticked.
+ */
+function withChatOn(h: Harness, accountDir: string | null, account: string): void {
+  h.send({
+    type: 'accounts',
+    accounts: [
+      { name: 'default', configDir: null, active: true, signedIn: true },
+      { name: 'work', configDir: '/acc/work', active: false, signedIn: true },
+      { name: 'spare', configDir: '/acc/spare', active: false, signedIn: true },
+    ],
+  });
+  h.send({ type: 'replay', reset: true, hasEarlier: false, events: [], info: { account, accountDir } });
+  h.document.getElementById('model-pill').dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+}
+
+/** The ticked rows of the account section only: model and effort have a "default" row too. */
+function ticked(h: Harness): string[] {
+  const all = [...h.document.querySelector('.model-menu').children] as DomNode[];
+  const start = all.findIndex((n) => n.classList.contains('menu-title') && /^Account/.test(n.textContent));
+  return all.slice(start + 1)
+    .filter((i) => i.querySelector('.menu-check')?.textContent === '✓')
+    .map((i) => i.textContent.replace('✓', '').trim());
+}
+
+test('account menu: ticks the account this chat runs on, not the default', () => {
+  const h = createHarness('chat-account-tick');
+  withChatOn(h, '/acc/work', 'work');
+  const titles = [...h.document.querySelectorAll('.menu-title')].map((t: DomNode) => t.textContent);
+  assert.ok(titles.includes('Account for this chat'), `titles: ${titles.join(' | ')}`);
+  assert.deepEqual(ticked(h), ['work']);
+});
+
+test('account menu: the default account is ticked when the chat is on it', () => {
+  const h = createHarness('chat-account-default');
+  withChatOn(h, null, 'default');
+  assert.ok(ticked(h).includes('default'));
+  assert.ok(!ticked(h).includes('work'));
+});
+
+test('account menu: choosing an account moves only this chat', () => {
+  const h = createHarness('chat-account-move');
+  withChatOn(h, '/acc/work', 'work');
+  menuItemFor(h, 'spare').dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+  const moved = h.posted.filter((m) => m.type === 'setSessionAccount');
+  assert.equal(moved.length, 1);
+  assert.equal(moved[0].configDir, '/acc/spare');
+  assert.equal(h.posted.filter((m) => m.type === 'setAccount').length, 0, 'every other chat must stay put');
+});
+
+test('account menu: every chat can still be put on this chat\'s account', () => {
+  const h = createHarness('chat-account-every');
+  withChatOn(h, '/acc/work', 'work');
+  menuItemFor(h, 'Every chat on work').dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+  const all = h.posted.filter((m) => m.type === 'setAccount');
+  assert.equal(all.length, 1);
+  assert.equal(all[0].configDir, '/acc/work');
+});
+
+test('account menu: follows the chat when it is moved elsewhere', () => {
+  const h = createHarness('chat-account-follow');
+  withChatOn(h, '/acc/work', 'work');
+  h.send({ type: 'chatAccount', account: 'spare', accountDir: '/acc/spare' });
+  h.document.getElementById('model-pill').dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+  if (!h.document.querySelector('.menu-title')) {
+    h.document.getElementById('model-pill').dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+  }
+  assert.ok(ticked(h).includes('spare'), `ticked: ${ticked(h).join(' | ')}`);
+  assert.ok(!ticked(h).includes('work'));
+});
+
+test('account menu: a server that does not say the chat\'s account keeps the old switch', () => {
+  const h = createHarness('chat-account-old-server');
+  withExpiredAccount(h);
+  const titles = [...h.document.querySelectorAll('.menu-title')].map((t: DomNode) => t.textContent);
+  assert.ok(titles.includes('Account'));
+  assert.ok(ticked(h).includes('default'));
+});
+
 // ---------------------------------------------------------------------------
 // Soft keyboard fit
 //

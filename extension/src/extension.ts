@@ -32,6 +32,7 @@ async function refreshPanelTitles(): Promise<void> {
   try {
     for (const session of await live.listSessions()) {
       panels.setTitle(session.id, session.title);
+      panels.setChatAccount(session);
     }
   } catch {
     // The daemon spoke a moment ago; if it has gone since, the tab keeps the

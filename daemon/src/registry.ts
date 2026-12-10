@@ -30,6 +30,8 @@ export interface SessionMeta {
   geminiSessionId?: string;
   /** The Gemini model chosen for this chat; absent is Antigravity's default. */
   geminiModel?: string;
+  /** The Gemini thinking level chosen for this chat; absent is the model's default. */
+  geminiEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
   /**
    * The seq of the first event each engine has not seen. When a chat moves,
    * the engine taking over is told what happened from here on.

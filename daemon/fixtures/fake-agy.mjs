@@ -45,6 +45,34 @@ let waitingForAnswer = null;
 let earlyAnswers = 0;
 let currentPrompt = null;
 
+let currentModel = 'gemini-4-neon';
+let currentThought = 'high';
+const THOUGHT_BY_MODEL = {
+  'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
+  'gemini-4-carbon': ['low', 'medium', 'high'],
+  'gemini-4-hydrogen': ['low', 'medium', 'high', 'xhigh'],
+  'claude-opus-5-5': ['low', 'medium', 'high'],
+  'claude-sonnet-5-5': ['low', 'medium', 'high'],
+};
+
+function currentConfigOptions() {
+  const base = (newResult.configOptions ?? []).filter((c) => c.id !== 'thought_level').map((c) =>
+    c.id === 'model' ? { ...c, currentValue: currentModel } : c,
+  );
+  const levels = THOUGHT_BY_MODEL[currentModel] ?? [];
+  if (!levels.length) return base;
+  const names = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra' };
+  const thought = {
+    id: 'thought_level',
+    name: 'Thinking Level',
+    category: 'thought_level',
+    type: 'select',
+    currentValue: levels.includes(currentThought) ? currentThought : 'high',
+    options: levels.map((v) => ({ value: v, name: names[v] ?? v })),
+  };
+  return [base[0], thought, ...base.slice(1)];
+}
+
 function reopened(params) {
   if (process.env.FAKE_AGY_RESUME_FAIL) return { error: { code: -32002, message: `Session not found: ${params.sessionId}` } };
   return { result: { ...newResult, sessionId: params.sessionId } };
@@ -109,6 +137,26 @@ process.stdin.on('data', (chunk) => {
         }
         reply(reopened(msg.params));
         break;
+      case 'session/set_config_option': {
+        const { configId, value } = msg.params ?? {};
+        if (configId === 'model') {
+          currentModel = value;
+          const levels = THOUGHT_BY_MODEL[currentModel] ?? [];
+          currentThought = levels.includes('high') ? 'high' : levels[0] ?? '';
+          reply({ result: { configOptions: currentConfigOptions() } });
+        } else if (configId === 'thought_level') {
+          const levels = THOUGHT_BY_MODEL[currentModel] ?? [];
+          if (!levels.includes(value)) {
+            reply({ error: { code: -32602, message: `Thinking level "${value}" is not offered for model "${currentModel}"` } });
+          } else {
+            currentThought = value;
+            reply({ result: { configOptions: currentConfigOptions() } });
+          }
+        } else {
+          reply({ result: { configOptions: currentConfigOptions() } });
+        }
+        break;
+      }
       case 'session/set_model':
       case 'session/set_mode':
         reply({ result: {} });

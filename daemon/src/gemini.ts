@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import type { EngineModel, GeminiQuota, GeminiStatus } from '@claude-persist/shared';
+import type { EffortLevel, EngineModel, GeminiQuota, GeminiStatus } from '@claude-persist/shared';
 import type { AcpCommand } from './acp.js';
 
 /** How long `agy usage` is believed. It is a network call to Google. */
@@ -69,15 +69,68 @@ export function parseUsage(text: string): GeminiQuota[] {
   return out;
 }
 
-/** The lines of `agy models`: id, tab, name. */
+/** Effort levels in display order; Antigravity lists them unsorted (High, XHigh, Medium, Low). */
+export const GEMINI_EFFORT_ORDER: readonly EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+const EFFORT_SUFFIX = /^(.*)-(low|medium|high|xhigh|max)$/i;
+const DISPLAY_EFFORT_SUFFIX = /\s*\((Low|Medium|High|XHigh|Extra|Max)\)\s*$/i;
+
+/**
+ * Split a flat Antigravity model id (`gemini-4-neon-high`) into its base model
+ * and thinking level (`gemini-4-neon`, `high`). Models with no thinking suffix
+ * (such as Orchestrators) come back unchanged with no effort.
+ */
+export function splitGeminiModelId(id: string): { model: string; effort?: EffortLevel } {
+  const m = EFFORT_SUFFIX.exec(id);
+  if (!m || !m[1]) return { model: id };
+  return { model: m[1], effort: m[2].toLowerCase() as EffortLevel };
+}
+
+/** Claude models served inside Antigravity under Google's quota, not the user's Claude accounts. */
+export function isAntigravityClaudeModel(id: string): boolean {
+  return /^claude-/i.test(id);
+}
+
+/**
+ * Group Antigravity's flat `(model, effort)` rows into one entry per base model
+ * with its sorted `effortLevels` (empty when the model manages thinking itself,
+ * as Orchestrators do). Claude models offered through Antigravity are marked
+ * `· via Google` so they aren't mistaken for the user's own Claude accounts.
+ */
+export function groupGeminiModels(raw: ReadonlyArray<{ value: string; displayName: string }>): EngineModel[] {
+  const byBase = new Map<string, { displayName: string; efforts: Set<EffortLevel> }>();
+  for (const item of raw) {
+    const id = item.value.trim();
+    if (!id) continue;
+    const { model, effort } = splitGeminiModelId(id);
+    const rawName = (item.displayName || id).trim();
+    let baseName = effort ? rawName.replace(DISPLAY_EFFORT_SUFFIX, '').trim() || model : rawName;
+    if (isAntigravityClaudeModel(model) && !/via google$/i.test(baseName)) {
+      baseName = `${baseName} · via Google`;
+    }
+    let entry = byBase.get(model);
+    if (!entry) {
+      entry = { displayName: baseName, efforts: new Set() };
+      byBase.set(model, entry);
+    }
+    if (effort) entry.efforts.add(effort);
+  }
+  return [...byBase.entries()].map(([value, entry]) => ({
+    value,
+    displayName: entry.displayName,
+    effortLevels: GEMINI_EFFORT_ORDER.filter((level) => entry.efforts.has(level)),
+  }));
+}
+
+/** The lines of `agy models`: id, tab, name — grouped by base model with effortLevels. */
 export function parseModels(text: string): EngineModel[] {
-  const out: EngineModel[] = [];
+  const raw: Array<{ value: string; displayName: string }> = [];
   for (const line of text.split('\n')) {
     const cols = line.replace(/\r$/, '').split('\t');
     if (cols.length < 2 || !cols[0].trim() || /\s/.test(cols[0].trim())) continue;
-    out.push({ value: cols[0].trim(), displayName: cols[1].trim() || cols[0].trim() });
+    raw.push({ value: cols[0].trim(), displayName: cols[1].trim() || cols[0].trim() });
   }
-  return out;
+  return groupGeminiModels(raw);
 }
 
 /** The signed-in Google account, from the file Antigravity keeps it in. */
@@ -153,6 +206,11 @@ export class GeminiState {
       this.reading = null;
     });
     return this.reading;
+  }
+
+  /** The last model list read or heard from a session, without running `agy`. */
+  get cachedModels(): EngineModel[] {
+    return this.models ?? [];
   }
 
   /** Models a session listed: the freshest source there is. */
@@ -308,11 +366,13 @@ export class GeminiLogins {
 }
 
 /**
- * When Gemini's used-up quota comes back: the latest reset among its Gemini
- * quotas at 0% left (all of them must be back before a turn can run), or null
- * when none is at 0 or the report gives no time.
+ * When Antigravity's used-up quota comes back: the latest reset among the
+ * quotas for this model's bucket at 0% left (Claude models on Antigravity use
+ * Google's "Claude and GPT models" bucket; everything else uses "Gemini Models"),
+ * or null when none is at 0 or the report gives no time.
  */
-export function geminiQuotaBack(quotas: GeminiQuota[], now: number): number | null {
-  const spent = quotas.filter((q) => /gemini/i.test(q.group) && q.remaining <= 0 && q.resetsAt !== null && q.resetsAt > now);
+export function geminiQuotaBack(quotas: GeminiQuota[], now: number, model?: string): number | null {
+  const match = model && isAntigravityClaudeModel(model) ? /claude/i : /gemini/i;
+  const spent = quotas.filter((q) => match.test(q.group) && q.remaining <= 0 && q.resetsAt !== null && q.resetsAt > now);
   return spent.length ? Math.max(...spent.map((q) => q.resetsAt as number)) : null;
 }

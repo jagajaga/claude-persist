@@ -101,10 +101,16 @@ export interface TalkState {
  */
 export type Engine = 'claude' | 'gemini';
 
-/** One Gemini model as Antigravity lists it. */
+/** One Gemini model as Antigravity lists it, grouped by base model. */
 export interface EngineModel {
   value: string;
   displayName: string;
+  /**
+   * Supported thinking levels (`low`, `medium`, `high`, `xhigh`, `max`).
+   * Empty means the model manages thinking itself (e.g. Orchestrator) and has
+   * no effort choice; absent means an older server sent flat model+effort rows.
+   */
+  effortLevels?: EffortLevel[];
 }
 
 /** One line of `agy usage`: a quota and how much of it is left. */
@@ -169,9 +175,9 @@ export interface SessionInfo {
   autoApprove?: boolean;
   /**
    * Model alias/id override; undefined = account default. On a Gemini chat
-   * this is its Gemini model (undefined = Antigravity's default) and `effort`
-   * is absent: each engine keeps its own choice, and setSessionOptions.model
-   * sets the one for the engine the chat is on.
+   * this is its Gemini base model (undefined = Antigravity's default) and
+   * `effort` is its Gemini thinking level: each engine keeps its own choices,
+   * and setSessionOptions updates the engine the chat is currently on.
    */
   model?: string;
   /**

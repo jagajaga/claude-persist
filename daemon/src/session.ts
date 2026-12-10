@@ -50,6 +50,7 @@ import {
 import { incidentNotice } from './statusPage.js';
 import type { AcpCommand } from './acp.js';
 import { GeminiRunner, type AcpBlock, type GeminiHost, type GeminiTurnEnd } from './geminiRunner.js';
+import { splitGeminiModelId } from './gemini.js';
 import { ENGINE_NAMES, buildHandoff } from './handoff.js';
 import type { StatusIncident } from './statusPage.js';
 import { friendlyError, isSetupFailure, needsSignIn } from './errorHints.js';
@@ -211,11 +212,13 @@ export interface SessionCallbacks {
   geminiAvailable?(): boolean;
   /** The Gemini models an Antigravity session listed. */
   onGeminiModels?(models: EngineModel[]): void;
+  /** The last known Gemini models, to drop an effort level a newly chosen model does not support. */
+  geminiModels?(): EngineModel[];
   /**
    * When Gemini's used-up quota comes back (epoch ms), as Antigravity last
-   * reported it; null when it does not say.
+   * reported it for [model]'s quota group; null when it does not say.
    */
-  geminiQuotaBack?(): number | null;
+  geminiQuotaBack?(model?: string): number | null;
   /** Some Claude account has room now: a Gemini chat out of quota may offer to go back. */
   claudeHasRoom?(): boolean;
 }
@@ -1033,7 +1036,8 @@ export class DaemonSession {
       return;
     }
     const now = Date.now();
-    const reported = this.callbacks.geminiQuotaBack?.() ?? null;
+    const activeGeminiModel = this.gemini?.currentModel ?? (this.meta.geminiModel ? splitGeminiModelId(this.meta.geminiModel).model : undefined);
+    const reported = this.callbacks.geminiQuotaBack?.(activeGeminiModel) ?? null;
     const named = geminiWaitFrom(message);
     const retryAt =
       reported !== null && reported > now
@@ -1517,19 +1521,46 @@ export class DaemonSession {
     effort?: NonNullable<SessionMeta['effort']> | null;
   }): Promise<void> {
     if (this.engine === 'gemini') {
-      // Gemini's model is its own; Claude's choice waits for the chat to come back.
-      // Effort is part of a Gemini model's name ("… (High)"), so there is none to set.
-      if (opts.model === undefined) return;
-      if (opts.model && opts.model !== 'default') this.meta.geminiModel = opts.model;
-      else delete this.meta.geminiModel;
+      // Gemini's model and effort are its own; Claude's choices wait for the chat to come back.
+      if (opts.model === undefined && opts.effort === undefined) return;
+      let modelChanged = false;
+      let effortChanged = false;
+      if (opts.model !== undefined) {
+        modelChanged = true;
+        if (opts.model && opts.model !== 'default') {
+          const split = splitGeminiModelId(opts.model);
+          this.meta.geminiModel = split.model;
+          // An older client sending a combined `model-effort` id sets both at once.
+          if (split.effort && opts.effort === undefined) {
+            this.meta.geminiEffort = split.effort;
+            effortChanged = true;
+          } else if (opts.effort === undefined && this.meta.geminiEffort) {
+            const known = this.callbacks.geminiModels?.().find((m) => m.value === split.model);
+            if (known?.effortLevels && !known.effortLevels.includes(this.meta.geminiEffort)) {
+              delete this.meta.geminiEffort;
+              effortChanged = true;
+            }
+          }
+        } else {
+          delete this.meta.geminiModel;
+        }
+      }
+      if (opts.effort !== undefined) {
+        effortChanged = true;
+        if (opts.effort) this.meta.geminiEffort = opts.effort;
+        else delete this.meta.geminiEffort;
+      }
       this.callbacks.onMetaChanged();
       try {
-        await this.gemini?.setModel(this.meta.geminiModel);
+        if (modelChanged) await this.gemini?.setModel(this.meta.geminiModel);
+        if (effortChanged || (modelChanged && this.meta.geminiEffort)) {
+          await this.gemini?.setEffort(this.meta.geminiEffort);
+        }
       } catch (err) {
         this.appendEvent({
           type: 'status',
           status: this.status,
-          detail: `Could not switch the Gemini model: ${err instanceof Error ? err.message : String(err)}`,
+          detail: `Could not switch the Gemini model/effort: ${err instanceof Error ? err.message : String(err)}`,
         });
       }
       return;

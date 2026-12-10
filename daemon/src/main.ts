@@ -42,7 +42,7 @@ import { releaseLock } from './lock.js';
 import { claimOwnership } from './ownership.js';
 import { Registry } from './registry.js';
 import { DaemonSession } from './session.js';
-import { GEMINI_STATUS_TTL_MS, GeminiLogins, GeminiState, agyAcpCommand, agyBinary, geminiQuotaBack } from './gemini.js';
+import { GEMINI_STATUS_TTL_MS, GeminiLogins, GeminiState, agyAcpCommand, agyBinary, geminiQuotaBack, splitGeminiModelId } from './gemini.js';
 import { fetchOpenIncidents } from './statusPage.js';
 import type { StatusIncident } from './statusPage.js';
 import { importClaudeSession, listClaudeSessions } from './importer.js';
@@ -502,11 +502,12 @@ const callbacks = {
   },
   geminiCommand: agyAcpCommand,
   geminiAvailable: (): boolean => gemini.available,
-  geminiQuotaBack(): number | null {
+  geminiQuotaBack(model?: string): number | null {
     // Read again for next time: the cached report may predate running out.
     void gemini.read(true).catch(() => undefined);
-    return geminiQuotaBack(gemini.cached?.quotas ?? [], Date.now());
+    return geminiQuotaBack(gemini.cached?.quotas ?? [], Date.now(), model);
   },
+  geminiModels: (): EngineModel[] => gemini.cachedModels,
   claudeHasRoom(): boolean {
     const now = Date.now();
     return accountsStore.list().some((a) => {
@@ -721,9 +722,11 @@ function sessionInfo(id: string): SessionInfo {
   const dir = accountOf(id);
   const account = accountsStore.list().find((a) => accountKey(a.configDir) === accountKey(dir));
   const onGemini = meta.engine === 'gemini';
-  // On Gemini, `model` and `activeModel` are Gemini's: the model menu shows the engine in use.
-  const model = onGemini ? meta.geminiModel : meta.model;
+  // On Gemini, `model`, `activeModel` and `effort` are Gemini's: legacy flat ids split cleanly.
+  const splitGemini = onGemini && meta.geminiModel ? splitGeminiModelId(meta.geminiModel) : undefined;
+  const model = onGemini ? splitGemini?.model : meta.model;
   const activeModel = onGemini ? live?.geminiActiveModel : meta.activeModel;
+  const effort = onGemini ? (meta.geminiEffort ?? splitGemini?.effort) : meta.effort;
   return {
     id: meta.id,
     title: meta.title,
@@ -735,7 +738,7 @@ function sessionInfo(id: string): SessionInfo {
     ...(meta.autoApprove ? { autoApprove: true } : {}),
     ...(model ? { model } : {}),
     ...(activeModel ? { activeModel } : {}),
-    ...(meta.effort && !onGemini ? { effort: meta.effort } : {}),
+    ...(effort ? { effort } : {}),
     createdAt: meta.createdAt,
     lastActivityAt: meta.lastActivityAt,
     eventCount: live?.eventCount ?? 0,

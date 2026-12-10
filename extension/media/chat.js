@@ -1817,8 +1817,14 @@
     return (info && info.displayName) || resolved;
   }
 
-  /** Effort levels the selected model supports; the full set when unknown. */
+  /** Effort levels the selected model supports; empty when the model has none (e.g. Gemini Orchestrator). */
   function effortLevels() {
+    if (chatEngine === 'gemini') {
+      const effective = currentModel || activeModel || (geminiModels[0] && geminiModels[0].value) || '';
+      const info = geminiModels.find((m) => m.value === effective);
+      if (info && Array.isArray(info.effortLevels)) return info.effortLevels;
+      return geminiModels.some((m) => Array.isArray(m.effortLevels)) ? ['low', 'medium', 'high', 'xhigh'] : [];
+    }
     const info = modelInfos.find((m) => m.value === currentModel);
     return info && Array.isArray(info.effortLevels) && info.effortLevels.length
       ? info.effortLevels
@@ -1830,10 +1836,13 @@
     modelPillLabel.appendChild(el('span', 'pill-model', modelLabel(currentModel)));
     // Separate span so narrow viewports can drop the effort and keep the model
     // name whole, rather than ellipsizing mid-token.
-    if (currentEffort && chatEngine !== 'gemini') {
+    if (currentEffort) {
       modelPillLabel.appendChild(el('span', 'pill-effort', ` · ${currentEffort}`));
     }
-    modelPill.title = `Model: ${modelLabel(currentModel)} — Effort: ${currentEffort || 'default'}`;
+    modelPill.title =
+      chatEngine === 'gemini' && effortLevels().length === 0 && !currentEffort
+        ? `Model: ${modelLabel(currentModel)}`
+        : `Model: ${modelLabel(currentModel)} — Effort: ${currentEffort || 'default'}`;
   }
 
   function menuChoice(label, selected, onPick) {
@@ -1861,10 +1870,13 @@
     }
   }
 
-  /** On Gemini: its models, no effort (it is part of each model's name), no Claude account. */
+  /** On Gemini: base models and their thinking levels (when the model supports them); no Claude account. */
   function renderGeminiModels() {
     modelMenu.appendChild(el('div', 'menu-title', 'Model'));
-    const models = [{ value: '', label: 'default' }].concat(
+    const activeLabel = activeModel ? (geminiModels.find((m) => m.value === activeModel)?.displayName || activeModel) : '';
+    const models = [
+      { value: '', label: activeLabel && !currentModel ? `default (${activeLabel})` : 'default' },
+    ].concat(
       geminiModels.map((m) => ({ value: m.value, label: m.displayName || m.value })),
     );
     if (currentModel && !models.some((m) => m.value === currentModel)) {
@@ -1874,11 +1886,30 @@
       modelMenu.appendChild(
         menuChoice(entry.label, entry.value === currentModel, () => {
           currentModel = entry.value;
+          const nextLevels = effortLevels();
+          if (currentEffort && !nextLevels.includes(currentEffort)) currentEffort = '';
           vscode.postMessage({ type: 'setOptions', model: currentModel });
           renderPill();
-          modelMenu.hidden = true;
+          if (nextLevels.length > 0) renderModelMenu();
+          else modelMenu.hidden = true;
         }),
       );
+    }
+    const levels = effortLevels().slice();
+    if (levels.length > 0 || currentEffort) {
+      modelMenu.appendChild(el('div', 'menu-title', 'Effort'));
+      if (currentEffort && !levels.includes(currentEffort)) levels.push(currentEffort);
+      const efforts = [{ value: '', label: 'default' }].concat(levels.map((l) => ({ value: l, label: l })));
+      for (const entry of efforts) {
+        modelMenu.appendChild(
+          menuChoice(entry.label, entry.value === currentEffort, () => {
+            currentEffort = entry.value;
+            vscode.postMessage({ type: 'setOptions', effort: currentEffort });
+            renderPill();
+            modelMenu.hidden = true;
+          }),
+        );
+      }
     }
   }
 
@@ -2492,13 +2523,16 @@
         if (!modelMenu.hidden) renderModelMenu();
         break;
       case 'chatEngine': {
-        // The model menu and pill change with the engine: each keeps its own model.
+        // The model menu and pill change with the engine or when options change elsewhere.
         const engine = msg.engine === 'gemini' ? 'gemini' : 'claude';
-        if (engine !== chatEngine) {
+        const nextModel = msg.model || '';
+        const nextActive = msg.activeModel || '';
+        const nextEffort = msg.effort || '';
+        if (engine !== chatEngine || nextModel !== currentModel || nextActive !== activeModel || nextEffort !== currentEffort) {
           chatEngine = engine;
-          currentModel = msg.model || '';
-          activeModel = msg.activeModel || '';
-          currentEffort = msg.effort || '';
+          currentModel = nextModel;
+          activeModel = nextActive;
+          currentEffort = nextEffort;
           renderPill();
           if (!modelMenu.hidden) renderModelMenu();
         }

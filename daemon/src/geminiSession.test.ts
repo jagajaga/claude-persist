@@ -36,6 +36,7 @@ function harness(
   over: {
     meta?: Record<string, unknown>;
     env?: Record<string, string>;
+    geminiModels?: Array<{ value: string; displayName: string; effortLevels?: Array<'low' | 'medium' | 'high' | 'xhigh' | 'max'> }>;
     geminiAvailable?: boolean;
     command?: null;
     quotaBack?: number | null;
@@ -76,6 +77,7 @@ function harness(
         ? null
         : { cmd: 'env', args: [...Object.entries(env).map(([k, v]) => `${k}=${v}`), process.execPath, fakeAgy] },
     geminiAvailable: () => over.geminiAvailable ?? false,
+    geminiModels: () => over.geminiModels ?? [],
     geminiQuotaBack: () => over.quotaBack ?? null,
     claudeHasRoom: () => over.claudeHasRoom ?? false,
   });
@@ -186,18 +188,37 @@ test('a name the person gave is kept', async (t) => {
   assert.equal(h.session.meta.title, 'Mine');
 });
 
-test('a chat Gemini ran before resumes its Antigravity session, with the chosen model', async (t) => {
+test('a chat Gemini ran before resumes its Antigravity session, with the chosen model and effort', async (t) => {
+  // Legacy combined `gemini-4-carbon-low` splits automatically into base model + thinking level.
   const h = harness({ meta: { permissionMode: 'bypassPermissions', geminiSessionId: 'earlier-session', geminiModel: 'gemini-4-carbon-low' } });
   t.after(() => h.session.dispose());
   h.session.sendMessage('carry on');
   await until('the result', () => h.events.some((e) => e.type === 'result'));
   const methods = h.received().map((m) => m.method).filter(Boolean);
-  assert.deepEqual(methods.slice(0, 4), ['initialize', 'session/resume', 'session/set_model', 'session/prompt']);
+  assert.deepEqual(methods.slice(0, 5), ['initialize', 'session/resume', 'session/set_config_option', 'session/set_config_option', 'session/prompt']);
   const resume = h.received().find((m) => m.method === 'session/resume');
   assert.equal((resume?.params as { sessionId: string }).sessionId, 'earlier-session');
-  const setModel = h.received().find((m) => m.method === 'session/set_model');
-  assert.equal((setModel?.params as { modelId: string }).modelId, 'gemini-4-carbon-low');
+  const configs = h.received().filter((m) => m.method === 'session/set_config_option').map((m) => m.params);
+  assert.deepEqual(configs, [
+    { sessionId: 'earlier-session', configId: 'model', value: 'gemini-4-carbon' },
+    { sessionId: 'earlier-session', configId: 'thought_level', value: 'low' },
+  ]);
+  assert.equal(h.session.meta.geminiModel, 'gemini-4-carbon');
+  assert.equal(h.session.meta.geminiEffort, 'low');
+  assert.equal(h.session.geminiActiveModel, 'gemini-4-carbon');
   assert.equal(h.session.meta.geminiSessionId, 'earlier-session');
+});
+
+test('orchestrator models skip thought_level instead of failing', async (t) => {
+  const h = harness({
+    meta: { permissionMode: 'bypassPermissions', geminiSessionId: 'earlier-session', geminiModel: 'gemini-pro-orchestrator', geminiEffort: 'high' },
+  });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('plan it');
+  await until('the result', () => h.events.some((e) => e.type === 'result'));
+  const configs = h.received().filter((m) => m.method === 'session/set_config_option').map((m) => m.params);
+  assert.deepEqual(configs, [{ sessionId: 'earlier-session', configId: 'model', value: 'gemini-pro-orchestrator' }]);
+  assert.ok(!h.events.some((e) => e.type === 'status' && /Could not set Gemini effort/.test(e.detail ?? '')));
 });
 
 test('without session/resume it reopens with session/load, and the history it replays is not shown again', async (t) => {
@@ -261,12 +282,33 @@ test('without agy the chat says so instead of hanging', () => {
   assert.ok(h.events.some((e) => e.type === 'status' && /not installed/.test(e.detail ?? '')));
 });
 
-test('choosing a model on a Gemini chat keeps Claude’s choice', async () => {
-  const h = harness({ meta: { model: 'opus' } });
-  await h.session.setOptions({ model: 'gemini-4-neon-low', effort: 'max' });
-  assert.equal(h.session.meta.geminiModel, 'gemini-4-neon-low');
+test('choosing a model and effort on a Gemini chat keeps Claude’s choices, and drops unsupported effort on switch', async () => {
+  const h = harness({
+    meta: { model: 'opus', effort: 'max' },
+    geminiModels: [
+      { value: 'gemini-4-neon', displayName: 'Gemini 4 Neon', effortLevels: ['low', 'medium', 'high', 'xhigh'] },
+      { value: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon', effortLevels: ['low', 'medium', 'high'] },
+      { value: 'gemini-pro-orchestrator', displayName: 'Orchestrator (Carbon)', effortLevels: [] },
+    ],
+  });
+  await h.session.setOptions({ model: 'gemini-4-neon', effort: 'xhigh' });
+  assert.equal(h.session.meta.geminiModel, 'gemini-4-neon');
+  assert.equal(h.session.meta.geminiEffort, 'xhigh');
   assert.equal(h.session.meta.model, 'opus');
-  assert.equal(h.session.meta.effort, undefined);
+  assert.equal(h.session.meta.effort, 'max');
+  // Switching to Carbon drops xhigh (Carbon stops at high).
+  await h.session.setOptions({ model: 'gemini-4-carbon' });
+  assert.equal(h.session.meta.geminiModel, 'gemini-4-carbon');
+  assert.equal(h.session.meta.geminiEffort, undefined);
+  // Setting effort back works, then switching to an Orchestrator drops it.
+  await h.session.setOptions({ effort: 'medium' });
+  assert.equal(h.session.meta.geminiEffort, 'medium');
+  await h.session.setOptions({ model: 'gemini-pro-orchestrator' });
+  assert.equal(h.session.meta.geminiEffort, undefined);
+  // Legacy combined model id from an older client sets both model and effort.
+  await h.session.setOptions({ model: 'gemini-4-neon-low' });
+  assert.equal(h.session.meta.geminiModel, 'gemini-4-neon');
+  assert.equal(h.session.meta.geminiEffort, 'low');
 });
 
 test('moving a Claude chat to Gemini tells Gemini the conversation, and records the move', async (t) => {

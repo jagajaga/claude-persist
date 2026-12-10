@@ -2844,8 +2844,9 @@ test('upload: several chunks travel at once, and each ack sends the next', async
 // ---------- engines: Claude and Gemini (Antigravity) ------------------------
 
 const GEMINI_MODELS = [
-  { value: 'gemini-4-neon-high', displayName: 'Gemini 4 Neon (High)' },
-  { value: 'gemini-4-neon-low', displayName: 'Gemini 4 Neon (Low)' },
+  { value: 'gemini-4-neon', displayName: 'Gemini 4 Neon', effortLevels: ['low', 'medium', 'high', 'xhigh'] },
+  { value: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon', effortLevels: ['low', 'medium', 'high'] },
+  { value: 'gemini-pro-orchestrator', displayName: 'Orchestrator (Carbon)', effortLevels: [] },
 ];
 
 /** Messages are built in the webview's realm; compare them as data. */
@@ -2884,19 +2885,34 @@ test('engine menu: once signed in, a Claude chat can move to Gemini', () => {
   assert.deepEqual(plain(h.posted.filter((m) => m.type === 'setEngine')), [{ type: 'setEngine', engine: 'gemini' }]);
 });
 
-test('engine menu: on Gemini the models are Gemini’s, with no effort and no account', () => {
+test('engine menu: on Gemini the models and effort are Gemini’s, with no account, and Orchestrators hide effort', () => {
   const h = createHarness('engine-gemini-menu');
   h.send({ type: 'models', models: MODELS });
   h.send({ type: 'accounts', accounts: [{ name: 'default', configDir: null, active: true, signedIn: true }] });
   h.send({ type: 'gemini', ready: true, models: GEMINI_MODELS });
-  sendInfo(h, { engine: 'gemini', model: 'gemini-4-neon-low', account: 'default', accountDir: null });
-  assert.equal(pill(h), 'Gemini 4 Neon (Low)');
+  sendInfo(h, { engine: 'gemini', model: 'gemini-4-neon', effort: 'xhigh', account: 'default', accountDir: null });
+  assert.equal(pill(h), 'Gemini 4 Neon · xhigh');
   const labels = openModelMenu(h).map((l) => l.replace('✓', '').trim());
-  assert.deepEqual(menuTitles(h), ['Engine', 'Model']);
-  assert.ok(labels.includes('Gemini 4 Neon (High)'), labels.join(' | '));
+  assert.deepEqual(menuTitles(h), ['Engine', 'Model', 'Effort']);
+  assert.ok(labels.includes('Gemini 4 Carbon'), labels.join(' | '));
+  assert.ok(labels.includes('xhigh'), labels.join(' | '));
   assert.ok(!labels.includes('Sonnet'), 'a Claude model offered on a Gemini chat');
-  clickItem(h, 'Gemini 4 Neon (High)');
-  assert.deepEqual(plain(h.posted.filter((m) => m.type === 'setOptions').at(-1)), { type: 'setOptions', model: 'gemini-4-neon-high' });
+  // Switching to Carbon drops unsupported xhigh and keeps the menu open for effort picking.
+  clickItem(h, 'Gemini 4 Carbon');
+  assert.deepEqual(plain(h.posted.filter((m) => m.type === 'setOptions').at(-1)), { type: 'setOptions', model: 'gemini-4-carbon' });
+  assert.equal(pill(h), 'Gemini 4 Carbon');
+  assert.deepEqual(menuTitles(h), ['Engine', 'Model', 'Effort']);
+  const carbonLabels = [...h.document.querySelectorAll('.model-menu .menu-item')].map((i: DomNode) => i.textContent.replace('✓', '').trim());
+  assert.ok(!carbonLabels.includes('xhigh'), 'Carbon stops at high');
+  clickItem(h, 'medium');
+  assert.deepEqual(plain(h.posted.filter((m) => m.type === 'setOptions').at(-1)), { type: 'setOptions', effort: 'medium' });
+  assert.equal(pill(h), 'Gemini 4 Carbon · medium');
+  // Switching to an Orchestrator hides Effort and clears effort from the pill.
+  openModelMenu(h);
+  clickItem(h, 'Orchestrator (Carbon)');
+  assert.equal(pill(h), 'Orchestrator (Carbon)');
+  openModelMenu(h);
+  assert.deepEqual(menuTitles(h), ['Engine', 'Model']);
 });
 
 test('engine: a move made elsewhere switches the pill to that engine’s model', () => {
@@ -2905,8 +2921,8 @@ test('engine: a move made elsewhere switches the pill to that engine’s model',
   h.send({ type: 'gemini', ready: true, models: GEMINI_MODELS });
   sendInfo(h, { engine: 'claude', model: 'sonnet' });
   assert.match(pill(h), /Sonnet/);
-  h.send({ type: 'chatEngine', engine: 'gemini', model: '', activeModel: 'gemini-4-neon-high', effort: '' });
-  assert.equal(pill(h), 'Gemini 4 Neon (High)');
+  h.send({ type: 'chatEngine', engine: 'gemini', model: '', activeModel: 'gemini-4-neon', effort: 'high' });
+  assert.equal(pill(h), 'Gemini 4 Neon · high');
   h.send({ type: 'chatEngine', engine: 'claude', model: 'sonnet', activeModel: '', effort: 'high' });
   assert.match(pill(h), /Sonnet/);
 });

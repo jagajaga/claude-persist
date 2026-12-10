@@ -12,8 +12,10 @@ import {
   extractGoogleUrl,
   geminiEmail,
   geminiQuotaBack,
+  groupGeminiModels,
   parseModels,
   parseUsage,
+  splitGeminiModelId,
 } from './gemini.js';
 import { buildHandoff, handoffLines } from './handoff.js';
 import { toolSummary } from './geminiRunner.js';
@@ -33,10 +35,30 @@ test('usage: each tab-separated line is a quota, with its reset when given', () 
   ]);
 });
 
-test('models: id and name per line; the header is not a model', () => {
-  assert.deepEqual(parseModels('Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-low\tGemini 4 Neon (Low)\n'), [
-    { value: 'gemini-4-neon-high', displayName: 'Gemini 4 Neon (High)' },
-    { value: 'gemini-4-neon-low', displayName: 'Gemini 4 Neon (Low)' },
+test('models: grouped by base model with sorted effortLevels, orchestrators without effort, Claude marked via Google', () => {
+  const stdout =
+    'Fetching available models...\n' +
+    'gemini-4-neon-high\tGemini 4 Neon (High)\n' +
+    'gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n' +
+    'gemini-4-neon-medium\tGemini 4 Neon (Medium)\n' +
+    'gemini-4-neon-low\tGemini 4 Neon (Low)\n' +
+    'gemini-4-carbon-high\tGemini 4 Carbon (High)\n' +
+    'gemini-4-carbon-low\tGemini 4 Carbon (Low)\n' +
+    'gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n' +
+    'gemini-pro-orchestrator\tOrchestrator (Carbon)\n' +
+    'claude-opus-5-5-high\tClaude Opus 5.5 (High)\n' +
+    'claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n';
+  assert.deepEqual(parseModels(stdout), [
+    { value: 'gemini-4-neon', displayName: 'Gemini 4 Neon', effortLevels: ['low', 'medium', 'high', 'xhigh'] },
+    { value: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon', effortLevels: ['low', 'high'] },
+    { value: 'gemini-pro-orchestrator-neon', displayName: 'Orchestrator (Neon)', effortLevels: [] },
+    { value: 'gemini-pro-orchestrator', displayName: 'Orchestrator (Carbon)', effortLevels: [] },
+    { value: 'claude-opus-5-5', displayName: 'Claude Opus 5.5 · via Google', effortLevels: ['low', 'high'] },
+  ]);
+  assert.deepEqual(splitGeminiModelId('gemini-4-neon-xhigh'), { model: 'gemini-4-neon', effort: 'xhigh' });
+  assert.deepEqual(splitGeminiModelId('gemini-pro-orchestrator-neon'), { model: 'gemini-pro-orchestrator-neon' });
+  assert.deepEqual(groupGeminiModels([{ value: 'claude-sonnet-5-5', displayName: 'Claude Sonnet 5.5 · via Google' }]), [
+    { value: 'claude-sonnet-5-5', displayName: 'Claude Sonnet 5.5 · via Google', effortLevels: [] },
   ]);
 });
 
@@ -199,6 +221,15 @@ test('Gemini comes back when every spent Gemini quota has reset', () => {
   assert.equal(
     geminiQuotaBack([q('Gemini Models', 'Five Hour Limit', 0, '2026-12-10T03:00:00Z'), q('Gemini Models', 'Weekly Limit', 0, '2026-12-14T00:00:00Z'), q('Claude and GPT models', 'Weekly Limit', 0, '2026-12-20T00:00:00Z')], now),
     Date.parse('2026-12-14T00:00:00Z'),
+  );
+  assert.equal(
+    geminiQuotaBack(
+      [q('Gemini Models', 'Five Hour Limit', 100, '2026-12-10T03:00:00Z'), q('Claude and GPT models', 'Weekly Limit', 0, '2026-12-20T00:00:00Z')],
+      now,
+      'claude-opus-5-5',
+    ),
+    Date.parse('2026-12-20T00:00:00Z'),
+    'Claude models via Antigravity follow the Claude and GPT quota bucket',
   );
   assert.equal(geminiQuotaBack([q('Gemini Models', 'Five Hour Limit', 12, '2026-12-10T03:00:00Z')], now), null, 'nothing spent');
   assert.equal(geminiQuotaBack([q('Gemini Models', 'Five Hour Limit', 0, null)], now), null, 'no time given');

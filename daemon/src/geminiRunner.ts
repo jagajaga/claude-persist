@@ -6,9 +6,10 @@
 // started on the first message in the chat's folder, its ACP session resumed
 // from meta.geminiSessionId, and what agy streams turned into the same
 // ChatEvents a Claude turn produces.
-import type { ChatEvent, EngineModel, SessionStatus } from '@claude-persist/shared';
+import type { ChatEvent, EffortLevel, EngineModel, SessionStatus } from '@claude-persist/shared';
 import type { SessionMeta } from './registry.js';
 import { AcpConnection, AcpError, type AcpCommand } from './acp.js';
+import { GEMINI_EFFORT_ORDER, groupGeminiModels, splitGeminiModelId } from './gemini.js';
 
 /** A Gemini chat nobody has written to for this long gives its agy process back. */
 export const GEMINI_IDLE_MS = 20 * 60_000;
@@ -78,14 +79,32 @@ function clip(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max)}\n… [truncated]` : text;
 }
 
-/** The models in a session/new or session/resume answer. */
+function asEffort(v: unknown): EffortLevel | undefined {
+  if (typeof v !== 'string') return undefined;
+  const lower = v.toLowerCase() as EffortLevel;
+  return GEMINI_EFFORT_ORDER.includes(lower) ? lower : undefined;
+}
+
+/** The grouped Gemini models in a session/new or session/resume answer. */
 export function modelsOf(result: Record<string, unknown> | undefined): EngineModel[] {
   const list = obj(result?.models)?.availableModels;
-  if (!Array.isArray(list)) return [];
-  return list
-    .map((m) => obj(m))
-    .filter((m): m is Record<string, unknown> => !!m && typeof m.modelId === 'string')
-    .map((m) => ({ value: m.modelId as string, displayName: str(m.name) ?? (m.modelId as string) }));
+  if (Array.isArray(list)) {
+    const raw = list
+      .map((m) => obj(m))
+      .filter((m): m is Record<string, unknown> => !!m && typeof m.modelId === 'string')
+      .map((m) => ({ value: m.modelId as string, displayName: str(m.name) ?? (m.modelId as string) }));
+    if (raw.length) return groupGeminiModels(raw);
+  }
+  // Fallback when a server only sends ACP configOptions without availableModels.
+  const configs = Array.isArray(result?.configOptions) ? result.configOptions : [];
+  const modelOpt = configs.map((c) => obj(c)).find((c) => c?.id === 'model');
+  const options = Array.isArray(modelOpt?.options) ? modelOpt.options : [];
+  return groupGeminiModels(
+    options
+      .map((o) => obj(o))
+      .filter((o): o is Record<string, unknown> => !!o && typeof o.value === 'string')
+      .map((o) => ({ value: o.value as string, displayName: str(o.name) ?? (o.value as string) })),
+  );
 }
 
 /** The name a tool call is shown under: agy's own (`run_command`), else its kind. */
@@ -136,8 +155,16 @@ export class GeminiRunner {
   private used: number | undefined;
   private size: number | undefined;
   private idleTimer: NodeJS.Timeout | null = null;
-  /** The model agy says it is running, when it has said. */
+  /** The base model agy says it is running, when it has said. */
   currentModel: string | undefined;
+  /** The thinking level agy says it is running, when it has said. */
+  currentEffort: EffortLevel | undefined;
+  /** The model agy opened with before our overrides, so clearing model back to default can restore it. */
+  private defaultModel: string | undefined;
+  /** The thinking level the active model defaults to, so clearing effort can restore it. */
+  private defaultEffort: EffortLevel | undefined;
+  /** Levels the active model supports from ACP configOptions; empty = none (e.g. Orchestrator); undefined = unknown. */
+  private supportedEfforts: EffortLevel[] | undefined;
 
   constructor(
     private readonly host: GeminiHost,
@@ -178,9 +205,69 @@ export class GeminiRunner {
   }
 
   async setModel(model: string | undefined): Promise<void> {
-    if (!model || !this.conn?.alive || !this.sessionId) return;
-    await this.conn.request('session/set_model', { sessionId: this.sessionId, modelId: model });
-    this.currentModel = model;
+    if (!this.conn?.alive || !this.sessionId) return;
+    const target = model ? splitGeminiModelId(model).model : this.defaultModel;
+    if (!target) return;
+    try {
+      const res = await this.conn.request('session/set_config_option', {
+        sessionId: this.sessionId,
+        configId: 'model',
+        value: target,
+      });
+      if (this.syncConfig(res.configOptions)) {
+        this.defaultEffort = this.currentEffort;
+      } else {
+        this.currentModel = target;
+      }
+    } catch (err) {
+      if (!(err instanceof AcpError) || err.code !== -32601) throw err;
+      await this.conn.request('session/set_model', { sessionId: this.sessionId, modelId: target });
+      this.currentModel = target;
+    }
+  }
+
+  async setEffort(effort: EffortLevel | undefined): Promise<void> {
+    if (!this.conn?.alive || !this.sessionId) return;
+    const target = effort ?? this.defaultEffort;
+    if (!target) return;
+    if (this.supportedEfforts !== undefined && !this.supportedEfforts.includes(target)) return;
+    try {
+      const res = await this.conn.request('session/set_config_option', {
+        sessionId: this.sessionId,
+        configId: 'thought_level',
+        value: target,
+      });
+      if (!this.syncConfig(res.configOptions)) this.currentEffort = target;
+    } catch (err) {
+      if (!(err instanceof AcpError) || err.code !== -32601) throw err;
+      if (!this.currentModel) return;
+      await this.conn.request('session/set_model', { sessionId: this.sessionId, modelId: `${this.currentModel}-${target}` });
+      this.currentEffort = target;
+    }
+  }
+
+  /** Read model, thought_level and supported levels from ACP configOptions. Returns true when configOptions was present. */
+  private syncConfig(raw: unknown): boolean {
+    if (!Array.isArray(raw)) return false;
+    const items = raw.map((c) => obj(c)).filter((c): c is Record<string, unknown> => !!c);
+    const modelOpt = items.find((c) => c.id === 'model');
+    if (modelOpt) {
+      const val = str(modelOpt.currentValue);
+      if (val) this.currentModel = splitGeminiModelId(val).model;
+    }
+    const effortOpt = items.find((c) => c.id === 'thought_level');
+    if (effortOpt) {
+      this.currentEffort = asEffort(effortOpt.currentValue);
+      const opts = Array.isArray(effortOpt.options) ? effortOpt.options : [];
+      this.supportedEfforts = opts
+        .map((o) => asEffort(obj(o)?.value))
+        .filter((e): e is EffortLevel => !!e);
+    } else if (items.length) {
+      // A model with no thought_level config option (such as Orchestrator).
+      this.currentEffort = undefined;
+      this.supportedEfforts = [];
+    }
+    return true;
   }
 
   async setMode(mode: SessionMeta['permissionMode']): Promise<void> {
@@ -333,16 +420,50 @@ export class GeminiRunner {
     this.sessionId = meta.geminiSessionId ?? null;
     const models = modelsOf(opened);
     if (models.length) this.host.models?.(models);
-    this.currentModel = str(obj(opened.models)?.currentModelId);
-    // Neither the model nor the mode survives a reopen: agy starts each on its default.
-    if (meta.geminiModel && meta.geminiModel !== this.currentModel) {
+    this.supportedEfforts = undefined;
+    if (!this.syncConfig(opened.configOptions)) {
+      const rawCurrent = str(obj(opened.models)?.currentModelId);
+      const split = rawCurrent ? splitGeminiModelId(rawCurrent) : undefined;
+      this.currentModel = split?.model;
+      this.currentEffort = split?.effort;
+    }
+    this.defaultModel = this.currentModel;
+    this.defaultEffort = this.currentEffort;
+    // Legacy persisted sessions may still hold a flat `model-effort` id; split it once.
+    let wantedModel = meta.geminiModel;
+    let wantedEffort = meta.geminiEffort;
+    if (wantedModel) {
+      const split = splitGeminiModelId(wantedModel);
+      if (split.effort) {
+        wantedModel = split.model;
+        meta.geminiModel = split.model;
+        if (!wantedEffort) {
+          wantedEffort = split.effort;
+          meta.geminiEffort = split.effort;
+        }
+        this.host.metaChanged();
+      }
+    }
+    // Neither the model, effort, nor mode survives a reopen: agy starts each on its default.
+    if (wantedModel && wantedModel !== this.currentModel) {
       try {
-        await this.setModel(meta.geminiModel);
+        await this.setModel(wantedModel);
       } catch (err) {
         this.host.append({
           type: 'status',
           status: 'running',
-          detail: `Could not switch Gemini to ${meta.geminiModel}: ${err instanceof Error ? err.message : String(err)}`,
+          detail: `Could not switch Gemini to ${wantedModel}: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    }
+    if (wantedEffort && wantedEffort !== this.currentEffort) {
+      try {
+        await this.setEffort(wantedEffort);
+      } catch (err) {
+        this.host.append({
+          type: 'status',
+          status: 'running',
+          detail: `Could not set Gemini effort to ${wantedEffort}: ${err instanceof Error ? err.message : String(err)}`,
         });
       }
     }
@@ -411,8 +532,11 @@ export class GeminiRunner {
         if (title) this.host.retitle(title);
         return;
       }
+      case 'config_option_update':
+        this.syncConfig(u.configOptions);
+        return;
       default:
-        // available_commands_update, config_option_update, current_mode_update, plan: nothing to show.
+        // available_commands_update, current_mode_update, plan: nothing to show.
         return;
     }
   }

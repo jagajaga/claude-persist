@@ -93,7 +93,48 @@ export interface TalkState {
   activity: ChatActivity;
 }
 
+/**
+ * What runs a chat's turns. 'claude' is the Agent SDK; 'gemini' is Google's
+ * Antigravity CLI (`agy acp`), signed in with a Google account. A chat can
+ * move between them; each keeps its own native session, and the one taking
+ * over is told what happened while it was away.
+ */
+export type Engine = 'claude' | 'gemini';
+
+/** One Gemini model as Antigravity lists it. */
+export interface EngineModel {
+  value: string;
+  displayName: string;
+}
+
+/** One line of `agy usage`: a quota and how much of it is left. */
+export interface GeminiQuota {
+  /** "Gemini Models", "Claude and GPT models". */
+  group: string;
+  /** "Weekly Limit", "Five Hour Limit". */
+  window: string;
+  /** Percent left, 0-100. */
+  remaining: number;
+  /** When it resets (epoch ms), when Antigravity says. */
+  resetsAt: number | null;
+}
+
+/** Antigravity's state on this server. */
+export interface GeminiStatus {
+  /** The `agy` binary was found. */
+  installed: boolean;
+  /** Signed in with a Google account. */
+  signedIn: boolean;
+  /** The account's email, when signed in. */
+  email?: string | null;
+  quotas: GeminiQuota[];
+  /** When `quotas` was read (epoch ms). */
+  at: number | null;
+}
+
 export interface SessionInfo {
+  /** What runs this chat's turns; absent means 'claude' (an older server). */
+  engine?: Engine;
   /** The account this chat runs on, by name. */
   account?: string;
   /** Its config dir; null for the default ~/.claude. */
@@ -218,7 +259,7 @@ export type ChatEvent =
        * and for an expired login it is homework the panel could have done,
        * since it already knows which account stopped working.
        */
-      action?: 'signin';
+      action?: 'signin' | 'gemini';
       /** The account the action applies to; null means the default one. */
       account?: string | null;
     }
@@ -453,7 +494,24 @@ export interface BoardAgent {
 export type Request =
   | { id: number; op: 'hello'; protocolVersion: number }
   | { id: number; op: 'listSessions' }
-  | { id: number; op: 'createSession'; cwd: string; title?: string }
+  | { id: number; op: 'createSession'; cwd: string; title?: string; engine?: Engine }
+  /**
+   * Move a chat to the other engine. Its next turn runs there, told what
+   * happened in the chat since that engine last ran it. Answers SessionInfo.
+   */
+  | { id: number; op: 'setSessionEngine'; sessionId: string; engine: Engine }
+  /** Gemini models (Antigravity's list). Answers EngineModel[]. */
+  | { id: number; op: 'listGeminiModels' }
+  /** Antigravity installed / signed in / quota. Answers GeminiStatus. */
+  | { id: number; op: 'geminiStatus' }
+  /**
+   * Start signing Antigravity in with Google. Answers `{ loginId, url }`:
+   * open the url, then send the code (or the address landed on) with
+   * `finishGeminiLogin`.
+   */
+  | { id: number; op: 'startGeminiLogin' }
+  /** Answers GeminiStatus once signed in; an error when the code is refused. */
+  | { id: number; op: 'finishGeminiLogin'; loginId: string; code: string }
   /**
    * A new chat carrying on from this one: same folder and settings, its
    * history shown, the conversation branched on its first message so the

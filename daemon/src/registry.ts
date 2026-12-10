@@ -24,6 +24,17 @@ export interface SessionMeta {
   account?: string | null;
   model?: string;
   effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+  /** What runs its turns; absent means 'claude'. */
+  engine?: 'claude' | 'gemini';
+  /** Antigravity's own session id for this chat, once known: resumed with session/load. */
+  geminiSessionId?: string;
+  /** The Gemini model chosen for this chat; absent is Antigravity's default. */
+  geminiModel?: string;
+  /**
+   * The seq of the first event each engine has not seen. When a chat moves,
+   * the engine taking over is told what happened from here on.
+   */
+  engineSeen?: { claude?: number; gemini?: number };
   createdAt: number;
   lastActivityAt: number;
   /**

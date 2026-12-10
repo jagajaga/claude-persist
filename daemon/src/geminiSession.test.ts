@@ -39,8 +39,15 @@ function harness(
     geminiModels?: Array<{ value: string; displayName: string; effortLevels?: Array<'low' | 'medium' | 'high' | 'xhigh' | 'max'> }>;
     geminiAvailable?: boolean;
     command?: null;
+    geminiCommand?: (sessionId?: string) => { cmd: string; args: string[] } | null;
     quotaBack?: number | null;
     claudeHasRoom?: boolean;
+    onGeminiLimited?: (
+      ownResetAt: number,
+      sessionId: string,
+      model?: string,
+    ) => { retryAt: number; switchedTo: string | null; why: string };
+    beforeGeminiRetry?: (sessionId: string, model?: string) => string | null;
   } = {},
 ): Harness {
   const id = `gem-${Date.now()}-${counter++}`;
@@ -72,14 +79,18 @@ function harness(
     },
     onAgents() {},
     // The fake reads its knobs from its environment, fixed when it starts.
-    geminiCommand: () =>
-      over.command === null
-        ? null
-        : { cmd: 'env', args: [...Object.entries(env).map(([k, v]) => `${k}=${v}`), process.execPath, fakeAgy] },
+    geminiCommand:
+      over.geminiCommand ??
+      (() =>
+        over.command === null
+          ? null
+          : { cmd: 'env', args: [...Object.entries(env).map(([k, v]) => `${k}=${v}`), process.execPath, fakeAgy] }),
     geminiAvailable: () => over.geminiAvailable ?? false,
     geminiModels: () => over.geminiModels ?? [],
     geminiQuotaBack: () => over.quotaBack ?? null,
     claudeHasRoom: () => over.claudeHasRoom ?? false,
+    onGeminiLimited: over.onGeminiLimited,
+    beforeGeminiRetry: over.beforeGeminiRetry,
   });
   return {
     session,
@@ -511,4 +522,86 @@ test('Continue on Claude carries the parked Gemini turn over', async (t) => {
   assert.equal(h.session.retryAt, null);
   assert.equal(h.session.engine, 'claude');
   assert.ok(h.events.some((e) => e.type === 'status' && /on Claude/.test(e.detail ?? '')));
+});
+
+// ---------- Gemini multi-account isolation and automatic rotation ------------
+
+test('geminiCommand receives sessionId and rotates cleanly to another Google account on quota', async (t) => {
+  const seenSessions: Array<string | undefined> = [];
+  let activeDir = '/g/default';
+  const settleAt = Date.now() + 5_000;
+  const h = harness({
+    claudeHasRoom: true,
+    geminiCommand: (sessionId) => {
+      seenSessions.push(sessionId);
+      const envArgs = [
+        `FAKE_AGY_LOG=${path.join(tmpHome, `${sessionId}-${seenSessions.length}.agy.jsonl`)}`,
+        ...(activeDir === '/g/default' ? ['FAKE_AGY_QUOTA=1'] : []),
+      ];
+      return { cmd: 'env', args: [...envArgs, process.execPath, fakeAgy] };
+    },
+    onGeminiLimited: (_ownResetAt, sessionId) => {
+      assert.equal(sessionId, h.session.meta.id);
+      activeDir = '/g/work';
+      // Simulate daemon tearing down the old Gemini process when moving this chat to the new account
+      h.session.disposeGemini();
+      return { retryAt: settleAt, switchedTo: 'work', why: 'switched' };
+    },
+    beforeGeminiRetry: (sessionId) => {
+      h.logs.push(`beforeGeminiRetry:${sessionId}`);
+      return null;
+    },
+  });
+  t.after(() => h.session.dispose());
+
+  h.session.sendMessage('run on quota');
+  await until('switched notice', () =>
+    h.events.some((e) => e.type === 'status' && /Switched to Google account/.test(e.detail ?? '')),
+  );
+  const notice = [...h.events].reverse().find((e) => e.type === 'status') as Extract<ChatEvent, { type: 'status' }>;
+  assert.equal(notice.action, undefined, 'do not offer Claude when another Google account took over');
+  assert.equal(h.session.retryAt, settleAt);
+
+  // Trigger retry (which calls beforeGeminiRetry and spawns fakeAgy on the non-quota account)
+  (h.session as unknown as { runPendingRetry(): void }).runPendingRetry();
+  await until('the turn on the second Google account asks permission', () => permissionOf(h) !== undefined);
+  h.session.resolvePermission(permissionOf(h)!.requestId, true);
+  await until('completed on second Google account', () => h.events.some((e) => e.type === 'result'));
+  assert.ok(h.logs.includes(`beforeGeminiRetry:${h.session.meta.id}`));
+  assert.deepEqual(seenSessions, [h.session.meta.id, h.session.meta.id]);
+});
+
+test('all Gemini accounts out of quota waits for earliest reset across accounts and offers Claude', async (t) => {
+  const earliest = Date.now() + 90_000;
+  const h = harness({
+    env: { FAKE_AGY_QUOTA: '1' },
+    claudeHasRoom: true,
+    onGeminiLimited: () => ({ retryAt: earliest, switchedTo: null, why: 'all-limited' }),
+  });
+  t.after(() => h.session.dispose());
+
+  h.session.sendMessage('blocked everywhere');
+  await until('all-limited status', () =>
+    h.events.some((e) => e.type === 'status' && /across all Google accounts/.test(e.detail ?? '')),
+  );
+  const notice = [...h.events].reverse().find((e) => e.type === 'status') as Extract<ChatEvent, { type: 'status' }>;
+  assert.equal(notice.action, 'claude');
+  assert.equal(h.session.retryAt, earliest);
+});
+
+test('parkForAccountSwitch handles Gemini account switches only when targeting gemini', (t) => {
+  const gem = harness();
+  t.after(() => gem.session.dispose());
+  (gem.session as unknown as { status: string }).status = 'running';
+
+  // Claude account switch leaves Gemini alone; Gemini account switch parks it
+  assert.equal(gem.session.parkForAccountSwitch(Date.now() + 5_000, 'other-claude', 'limit', 'claude'), false);
+  assert.equal(gem.session.parkForAccountSwitch(Date.now() + 5_000, '/g/work', 'switched', 'gemini'), true);
+  assert.ok(gem.session.retryAt);
+
+  // And a Gemini account switch leaves a busy Claude chat alone
+  const claude = harness({ meta: { engine: 'claude' } });
+  t.after(() => claude.session.dispose());
+  (claude.session as unknown as { status: string }).status = 'running';
+  assert.equal(claude.session.parkForAccountSwitch(Date.now() + 5_000, '/g/work', 'switched', 'gemini'), false);
 });

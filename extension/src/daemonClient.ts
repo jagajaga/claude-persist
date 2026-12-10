@@ -10,6 +10,7 @@ import type {
   EffortLevel,
   Engine,
   EngineModel,
+  GeminiAccountInfo,
   GeminiStatus,
   HelloResult,
   ModelDescriptor,
@@ -46,7 +47,7 @@ const socketPath =
 // package is ESM, so the constant can't be require()d from this CJS module).
 // protocolVersion.test.ts asserts the two stay equal — desyncing them makes
 // the extension kill every daemon it spawns.
-const EXPECTED_PROTOCOL = 32;
+const EXPECTED_PROTOCOL = 33;
 
 /** How long to wait for a reply before treating the daemon as wedged. */
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -205,6 +206,7 @@ type PushHandler = {
   onModels(models: ModelDescriptor[]): void;
   onRateLimits(usage: UsageSnapshot): void;
   onAccounts(accounts: AccountInfo[]): void;
+  onGeminiAccounts?(accounts: GeminiAccountInfo[]): void;
   onDisconnect(): void;
 };
 
@@ -490,6 +492,9 @@ export class DaemonClient {
       case 'accounts':
         this.handler.onAccounts(message.accounts);
         break;
+      case 'geminiAccounts':
+        this.handler.onGeminiAccounts?.(message.accounts);
+        break;
     }
   }
 
@@ -552,6 +557,30 @@ export class DaemonClient {
 
   geminiStatus(): Promise<GeminiStatus> {
     return this.request({ op: 'geminiStatus' });
+  }
+
+  listGeminiAccounts(): Promise<GeminiAccountInfo[]> {
+    return this.request({ op: 'listGeminiAccounts' });
+  }
+
+  setGeminiAccount(configDir: string | null): Promise<GeminiAccountInfo[]> {
+    return this.request({ op: 'setGeminiAccount', configDir });
+  }
+
+  setSessionGeminiAccount(sessionId: string, configDir: string | null): Promise<SessionInfo> {
+    return this.request({ op: 'setSessionGeminiAccount', sessionId, configDir });
+  }
+
+  startGeminiLogin(name?: string): Promise<LoginStarted> {
+    return this.request({ op: 'startGeminiLogin', ...(name ? { name } : {}) });
+  }
+
+  finishGeminiLogin(loginId: string, code: string): Promise<GeminiStatus> {
+    return this.request({ op: 'finishGeminiLogin', loginId, code }, 60_000);
+  }
+
+  cancelGeminiLogin(loginId: string): Promise<void> {
+    return this.request({ op: 'cancelGeminiLogin', loginId });
   }
 
   attach(sessionId: string, sinceSeq: number, limit?: number): Promise<AttachResult> {

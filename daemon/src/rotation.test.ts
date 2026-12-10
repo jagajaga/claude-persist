@@ -40,6 +40,17 @@ test('nextUsableAccount: moves to the next account in list order', () => {
   assert.equal(next?.name, 'senia00');
 });
 
+test('nextUsableAccount: skips an account with no login on disk', () => {
+  // A Google account folder half-made by a sign-in that was abandoned is
+  // listed (so it can be finished) but switching a chat onto it only buys an
+  // "Authentication required" one turn later.
+  const list = accounts(null);
+  list[1] = { ...list[1], signedIn: false };
+  assert.equal(nextUsableAccount(list, null, state(), NOW)?.name, 'serokell');
+  list[2] = { ...list[2], signedIn: false };
+  assert.equal(nextUsableAccount(list, null, state(), NOW), null);
+});
+
 test('nextUsableAccount: wraps around from the last account to the first', () => {
   const next = nextUsableAccount(accounts('/acc/serokell'), '/acc/serokell', state(), NOW);
   assert.equal(next?.name, 'default', 'the list is a loop');

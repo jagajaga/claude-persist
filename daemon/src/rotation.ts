@@ -44,9 +44,17 @@ export interface RotationState {
   lastSwitchAt: number;
 }
 
-export interface RotationPlan {
+export interface RotatableAccount {
+  name: string;
+  configDir: string | null;
+  active: boolean;
+  signedIn: boolean;
+  loginExpired?: boolean;
+}
+
+export interface RotationPlan<T extends RotatableAccount = AccountInfo> {
   /** The account to activate, or null to stay put. */
-  switchTo: AccountInfo | null;
+  switchTo: T | null;
   /** When the session should send "restart and continue". */
   retryAt: number;
   why:
@@ -60,21 +68,22 @@ export interface RotationPlan {
 }
 
 /**
- * How an account is identified for rotation purposes: the Claude account it logs
+ * How an account is identified for rotation purposes: the account it logs
  * into, so two directories sharing one login share one quota and count as one.
  * Falls back to the directory when identity is unknown, which keeps unknowns
  * distinct from each other rather than accidentally merging them.
  */
-export type IdentityOf = (account: AccountInfo) => string;
+export type IdentityOf<T extends RotatableAccount = AccountInfo> = (account: T) => string;
 
-export const byConfigDir: IdentityOf = (a) => accountKey(a.configDir);
+export const byConfigDir: IdentityOf<RotatableAccount> = (a) => accountKey(a.configDir);
 
-function usable(
-  account: AccountInfo,
+function usable<T extends RotatableAccount>(
+  account: T,
   state: RotationState,
   now: number,
-  identityOf: IdentityOf,
+  identityOf: IdentityOf<T>,
 ): boolean {
+  if (!account.signedIn) return false;
   if (state.unusable.has(identityOf(account))) return false;
   const until = state.limited.get(identityOf(account));
   return until === undefined || until <= now;
@@ -87,13 +96,13 @@ function usable(
  * rotation is predictable rather than dependent on which account happened to
  * fail. Returns null when every other account is limited too.
  */
-export function nextUsableAccount(
-  accounts: AccountInfo[],
+export function nextUsableAccount<T extends RotatableAccount>(
+  accounts: T[],
   current: string | null,
   state: RotationState,
   now: number,
-  identityOf: IdentityOf = byConfigDir,
-): AccountInfo | null {
+  identityOf: IdentityOf<T> = byConfigDir,
+): T | null {
   if (accounts.length < 2) return null;
   const currentKey = accountKey(current);
   const start = accounts.findIndex((a) => accountKey(a.configDir) === currentKey);
@@ -117,17 +126,17 @@ export function nextUsableAccount(
  * `ownResetAt` is when *this* account's limit ends — the fallback when there is
  * nowhere else to go.
  */
-export function planAfterLimit(opts: {
-  accounts: AccountInfo[];
+export function planAfterLimit<T extends RotatableAccount>(opts: {
+  accounts: T[];
   current: string | null;
   state: RotationState;
   now: number;
   ownResetAt: number;
   enabled: boolean;
-  identityOf?: IdentityOf;
-}): RotationPlan {
+  identityOf?: IdentityOf<T>;
+}): RotationPlan<T> {
   const { accounts, current, state, now, ownResetAt, enabled } = opts;
-  const identityOf = opts.identityOf ?? byConfigDir;
+  const identityOf: IdentityOf<T> = opts.identityOf ?? byConfigDir;
   if (!enabled) return { switchTo: null, retryAt: ownResetAt, why: 'disabled' };
   if (accounts.length < 2) return { switchTo: null, retryAt: ownResetAt, why: 'single-account' };
 
@@ -164,14 +173,14 @@ export function planAfterLimit(opts: {
  * and the account to use is the one that ended — not whichever account we
  * happened to stop on when everything was exhausted.
  */
-export function accountForRetry(
-  accounts: AccountInfo[],
+export function accountForRetry<T extends RotatableAccount>(
+  accounts: T[],
   current: string | null,
   state: RotationState,
   now: number,
   enabled: boolean,
-  identityOf: IdentityOf = byConfigDir,
-): AccountInfo | null {
+  identityOf: IdentityOf<T> = byConfigDir,
+): T | null {
   if (!enabled || accounts.length < 2) return null;
   const currentAccount = accounts.find((a) => accountKey(a.configDir) === accountKey(current));
   // Already on an account with room — nothing to do.
@@ -191,11 +200,11 @@ export function accountForRetry(
  * Accounts sharing a login share the verdict, since they share the credentials:
  * that is what identityOf groups.
  */
-export function withLoginExpiry(
-  accounts: AccountInfo[],
+export function withLoginExpiry<T extends RotatableAccount>(
+  accounts: T[],
   state: RotationState,
-  identityOf: IdentityOf = byConfigDir,
-): AccountInfo[] {
+  identityOf: IdentityOf<T> = byConfigDir,
+): T[] {
   return accounts.map((account) => ({
     ...account,
     loginExpired: state.unusable.has(identityOf(account)),

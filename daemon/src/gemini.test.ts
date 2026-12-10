@@ -19,7 +19,7 @@ import {
 } from './gemini.js';
 import { buildHandoff, handoffLines } from './handoff.js';
 import { toolSummary } from './geminiRunner.js';
-import { geminiWaitFrom, isGeminiQuota } from './session.js';
+import { geminiWaitFrom, isGeminiAuthError, isGeminiQuota } from './session.js';
 import type { ChatEvent, PersistedEvent } from '@claude-persist/shared';
 
 test('usage: each tab-separated line is a quota, with its reset when given', () => {
@@ -242,4 +242,16 @@ test('quota refusals are told from other failures, and their named wait is read'
   assert.equal(geminiWaitFrom('Your quota resets in 2h 5m.'), (2 * 60 + 5) * 60_000);
   assert.equal(geminiWaitFrom('retry in 30s'), 30_000);
   assert.equal(geminiWaitFrom('quota used up'), null);
+});
+
+test('a lost Google login is told from other failures', () => {
+  // What agy 1.5.28 answers session/new with when the --gemini-dir has no login.
+  assert.equal(isGeminiAuthError('Authentication required'), true);
+  assert.equal(isGeminiAuthError('UNAUTHENTICATED: Request had invalid authentication credentials.'), true);
+  assert.equal(isGeminiAuthError('Please sign in to view account usage.'), true);
+  assert.equal(isGeminiAuthError('oauth2: "invalid_grant" "Token has been expired or revoked."'), true);
+  // Not ours: these must not move a chat to another Google account.
+  assert.equal(isGeminiAuthError('MCP server "jira" failed to log in'), false);
+  assert.equal(isGeminiAuthError('Session not found'), false);
+  assert.equal(isGeminiAuthError('RESOURCE_EXHAUSTED: You have exhausted your Gemini quota.'), false);
 });

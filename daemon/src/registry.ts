@@ -28,6 +28,11 @@ export interface SessionMeta {
   engine?: 'claude' | 'gemini';
   /** Antigravity's own session id for this chat, once known: resumed with session/load. */
   geminiSessionId?: string;
+  /**
+   * The Gemini account this chat runs on, as a config dir (null: the default
+   * ~/.gemini). Absent: whichever Gemini account is the default for new chats.
+   */
+  geminiAccount?: string | null;
   /** The Gemini model chosen for this chat; absent is Antigravity's default. */
   geminiModel?: string;
   /** The Gemini thinking level chosen for this chat; absent is the model's default. */

@@ -813,3 +813,49 @@ test('an idle Gemini chat can move folders right after a turn', async (t) => {
   h.session.moveTo(os.tmpdir());
   assert.equal(h.session.meta.cwd, os.tmpdir());
 });
+
+test('a Gemini turn the stall watchdog parked can be stopped, and moved to Claude', async (t) => {
+  const h = harness({ env: { FAKE_AGY_HANG: '1' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('long job');
+  await until('the first words', () => h.deltas.length > 0);
+  internals(h.session).parkForLimit('', { stalled: true });
+  assert.notEqual(h.session.retryAt, null);
+  // "Continue on Claude" is not refused as "working": nothing is.
+  const moved = harness({ env: { FAKE_AGY_HANG: '1' } });
+  t.after(() => moved.session.dispose());
+  moved.session.sendMessage('long job');
+  await until('the first words', () => moved.deltas.length > 0);
+  internals(moved.session).parkForLimit('', { stalled: true });
+  moved.session.setEngine('claude');
+  assert.equal(moved.session.engine, 'claude');
+
+  await h.session.interrupt();
+  assert.equal(h.session.retryAt, null);
+  assert.equal(h.session.status, 'idle');
+});
+
+test('a stalled Gemini turn given up on ends in error, not running', async (t) => {
+  const h = harness({ env: { FAKE_AGY_HANG: '1' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('long job');
+  await until('the first words', () => h.deltas.length > 0);
+  internals(h.session).consecutiveRetries = 99;
+  internals(h.session).parkForLimit('', { stalled: true });
+  assert.equal(h.session.retryAt, null);
+  assert.equal(h.session.status, 'error');
+});
+
+test('a Gemini turn restored after a restart is not shown running, and can continue on Claude', async (t) => {
+  const h = harness({ env: { FAKE_AGY_QUOTA: '1' } });
+  h.session.sendMessage('go');
+  await until('parked', () => h.session.retryAt !== null);
+  await h.session.dispose();
+  const again = harness({ meta: { ...h.session.meta } });
+  t.after(() => again.session.dispose());
+  again.session.restorePending();
+  assert.notEqual(again.session.retryAt, null);
+  assert.notEqual(again.session.status, 'running');
+  again.session.setEngine('claude');
+  assert.equal(again.session.engine, 'claude');
+});

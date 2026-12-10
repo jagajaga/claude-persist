@@ -870,7 +870,11 @@ export class DaemonSession {
   setEngine(engine: Engine): void {
     const from = this.engine;
     if (engine === from) return;
-    if (this.status === 'running' || activeAgents(this.agents, Date.now()).length > 0 || this.gemini?.running) {
+    // A parked turn is waiting, not working, even where its status still says
+    // running (a stall, or a turn restored after a restart): moving it on is
+    // exactly what "Continue on Claude" and "Continue on Gemini" are for.
+    const turnRunning = this.status === 'running' && !this.pending;
+    if (turnRunning || activeAgents(this.agents, Date.now()).length > 0 || this.gemini?.running) {
       throw new Error('This chat is working. Stop it, or wait for it to finish, before moving it to another engine.');
     }
     // The engine being left has seen everything up to here.
@@ -1014,6 +1018,11 @@ export class DaemonSession {
       this.clearPersistedPending();
       this.stopStatusWatch();
       this.namedIncident = null;
+      if (this.engine === 'gemini') {
+        // Nothing runs a Gemini turn now: say so, or the chat reads as working for ever.
+        void this.gemini?.stop();
+        this.status = 'error';
+      }
       this.appendEvent({
         type: 'status',
         status: 'error',
@@ -1493,7 +1502,10 @@ export class DaemonSession {
       if (!raw || typeof raw.retryAt !== 'number') return;
       this.pending = raw;
       this.consecutiveRetries = typeof raw.attempts === 'number' ? raw.attempts : 0;
-      this.status = 'running';
+      // A Gemini turn has no query to come back to: nothing runs until the
+      // retry sends, which sets running itself. Shown running meanwhile, a
+      // quota wait of hours read as working and refused "Continue on Claude".
+      if (this.engine === 'claude') this.status = 'running';
       this.scheduleRetry();
       this.callbacks.log(
         `session ${this.meta.id} has a queued turn; retry at ${new Date(raw.retryAt).toISOString()}`,
@@ -1547,6 +1559,10 @@ export class DaemonSession {
     if (this.pending) this.cancelPendingRetry('interrupted');
     if (this.engine === 'gemini') {
       this.gemini?.cancel();
+      // A turn agy is answering ends through session/cancel. With none -- a
+      // parked turn, or a runner stopped by the stall watchdog -- nothing else
+      // would ever take the chat out of running.
+      if (!this.gemini?.running && this.status === 'running') this.setStatus('idle', 'Stopped.');
       return;
     }
     await this.activeQuery?.interrupt();

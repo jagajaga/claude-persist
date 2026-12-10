@@ -11,11 +11,13 @@ import {
   agyBinary,
   extractGoogleUrl,
   geminiEmail,
+  geminiQuotaBack,
   parseModels,
   parseUsage,
 } from './gemini.js';
 import { buildHandoff, handoffLines } from './handoff.js';
 import { toolSummary } from './geminiRunner.js';
+import { geminiWaitFrom, isGeminiQuota } from './session.js';
 import type { ChatEvent, PersistedEvent } from '@claude-persist/shared';
 
 test('usage: each tab-separated line is a quota, with its reset when given', () => {
@@ -189,4 +191,24 @@ test('handoff: over the limit, the newest is kept', () => {
   assert.doesNotMatch(text, /message 0 /);
   assert.match(text, /earlier messages omitted/);
   assert.match(text, /another assistant \(Gemini\)/);
+});
+
+test('Gemini comes back when every spent Gemini quota has reset', () => {
+  const now = Date.parse('2026-12-10T00:00:00Z');
+  const q = (group: string, window: string, remaining: number, at: string | null) => ({ group, window, remaining, resetsAt: at ? Date.parse(at) : null });
+  assert.equal(
+    geminiQuotaBack([q('Gemini Models', 'Five Hour Limit', 0, '2026-12-10T03:00:00Z'), q('Gemini Models', 'Weekly Limit', 0, '2026-12-14T00:00:00Z'), q('Claude and GPT models', 'Weekly Limit', 0, '2026-12-20T00:00:00Z')], now),
+    Date.parse('2026-12-14T00:00:00Z'),
+  );
+  assert.equal(geminiQuotaBack([q('Gemini Models', 'Five Hour Limit', 12, '2026-12-10T03:00:00Z')], now), null, 'nothing spent');
+  assert.equal(geminiQuotaBack([q('Gemini Models', 'Five Hour Limit', 0, null)], now), null, 'no time given');
+});
+
+test('quota refusals are told from other failures, and their named wait is read', () => {
+  assert.equal(isGeminiQuota('RESOURCE_EXHAUSTED: You have exhausted your Gemini quota.'), true);
+  assert.equal(isGeminiQuota('429 Too Many Requests'), true);
+  assert.equal(isGeminiQuota('Session not found'), false);
+  assert.equal(geminiWaitFrom('Your quota resets in 2h 5m.'), (2 * 60 + 5) * 60_000);
+  assert.equal(geminiWaitFrom('retry in 30s'), 30_000);
+  assert.equal(geminiWaitFrom('quota used up'), null);
 });

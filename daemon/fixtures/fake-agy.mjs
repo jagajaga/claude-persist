@@ -13,6 +13,7 @@
 //   FAKE_AGY_RESUME_FAIL  session/resume and session/load answer "Session not found"
 //   FAKE_AGY_HANG         a prompt streams one chunk, then waits to be cancelled
 //   FAKE_AGY_NO_RESUME    session/resume is unknown; session/load replays history first, as agy's does
+//   FAKE_AGY_QUOTA        a prompt is refused: the quota is used up (the text says when it resets)
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -113,6 +114,10 @@ process.stdin.on('data', (chunk) => {
         reply({ result: {} });
         break;
       case 'session/prompt':
+        if (process.env.FAKE_AGY_QUOTA) {
+          out({ jsonrpc: '2.0', id: msg.id, error: { code: 429, message: 'RESOURCE_EXHAUSTED: You have exhausted your Gemini quota. Your quota resets in 2h 5m.' } });
+          break;
+        }
         void playTurn(msg.id);
         break;
       case 'session/cancel':

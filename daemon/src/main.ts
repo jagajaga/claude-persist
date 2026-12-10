@@ -42,11 +42,11 @@ import { releaseLock } from './lock.js';
 import { claimOwnership } from './ownership.js';
 import { Registry } from './registry.js';
 import { DaemonSession } from './session.js';
-import { GEMINI_STATUS_TTL_MS, GeminiLogins, GeminiState, agyAcpCommand, agyBinary } from './gemini.js';
+import { GEMINI_STATUS_TTL_MS, GeminiLogins, GeminiState, agyAcpCommand, agyBinary, geminiQuotaBack } from './gemini.js';
 import { fetchOpenIncidents } from './statusPage.js';
 import type { StatusIncident } from './statusPage.js';
 import { importClaudeSession, listClaudeSessions } from './importer.js';
-import { accountEmail, accountIdentity, accountsStore, shareUserConfig } from './accounts.js';
+import { accountEmail, accountIdentity, accountSignedIn, accountsStore, shareUserConfig } from './accounts.js';
 import { LoginManager } from './login.js';
 import { applyRateLimitEvent, applyUsageResponse } from './usage.js';
 import { StatsSampler } from './serverStats.js';
@@ -502,6 +502,18 @@ const callbacks = {
   },
   geminiCommand: agyAcpCommand,
   geminiAvailable: (): boolean => gemini.available,
+  geminiQuotaBack(): number | null {
+    // Read again for next time: the cached report may predate running out.
+    void gemini.read(true).catch(() => undefined);
+    return geminiQuotaBack(gemini.cached?.quotas ?? [], Date.now());
+  },
+  claudeHasRoom(): boolean {
+    const now = Date.now();
+    return accountsStore.list().some((a) => {
+      if (!accountSignedIn(a.configDir, accountsStore.dirs.claudeDir) || rotation.unusable.has(identityOf(a))) return false;
+      return (rotation.limited.get(identityOf(a)) ?? 0) <= now;
+    });
+  },
   onGeminiModels(models: EngineModel[]): void {
     gemini.rememberModels(models);
   },

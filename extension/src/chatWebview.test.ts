@@ -2922,6 +2922,16 @@ test('out of Claude everywhere: the notice offers to continue on Gemini', () => 
   assert.equal(button.disabled, true);
 });
 
+test('out of Gemini quota with a Claude account free: the notice offers to continue on Claude', () => {
+  const h = createHarness('claude-fallback');
+  h.send(liveEvent({ type: 'status', status: 'error', detail: "Gemini's quota is used up. Waiting until 2026-12-10T03:00:00.000Z, then continuing automatically.", action: 'claude' }));
+  const button = h.document.querySelector('.notice-action');
+  assert.notEqual(button, null);
+  assert.equal(button.textContent, 'Continue on Claude');
+  button.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+  assert.deepEqual(plain(h.posted.filter((m) => m.type === 'setEngine')), [{ type: 'setEngine', engine: 'claude' }]);
+});
+
 test('a chat moving between engines says so in the thread', () => {
   const h = createHarness('engine-move-notice');
   h.send(liveEvent({ type: 'status', status: 'idle', detail: 'Now on Gemini.' }));

@@ -211,7 +211,35 @@ export interface SessionCallbacks {
   geminiAvailable?(): boolean;
   /** The Gemini models an Antigravity session listed. */
   onGeminiModels?(models: EngineModel[]): void;
+  /**
+   * When Gemini's used-up quota comes back (epoch ms), as Antigravity last
+   * reported it; null when it does not say.
+   */
+  geminiQuotaBack?(): number | null;
+  /** Some Claude account has room now: a Gemini chat out of quota may offer to go back. */
+  claudeHasRoom?(): boolean;
 }
+
+/** Antigravity refused a turn because the quota is used up. */
+export function isGeminiQuota(message: string): boolean {
+  return /quota|exhaust|rate.?limit|429|too many requests|limit (reached|exceeded)|capacity/i.test(message);
+}
+
+/** "resets in 2h 13m", "reset after 45m", "retry in 30s": the wait Antigravity names, in ms. */
+export function geminiWaitFrom(message: string): number | null {
+  const m = /(?:reset|retry|try again|available)[^0-9]{0,24}((?:\d+\s*[hms][a-z]*\s*)+)/i.exec(message);
+  if (!m) return null;
+  let ms = 0;
+  for (const [, n, unit] of m[1].matchAll(/(\d+)\s*([hms])/gi)) {
+    ms += Number(n) * (unit.toLowerCase() === 'h' ? 3_600_000 : unit.toLowerCase() === 'm' ? 60_000 : 1000);
+  }
+  return ms > 0 ? ms : null;
+}
+
+/** With nothing better to go on: 15 minutes, then longer, at most an hour. */
+const GEMINI_QUOTA_FALLBACK_MS = 15 * 60_000;
+const GEMINI_QUOTA_MAX_WAIT_MS = 60 * 60_000;
+
 
 /** "Rate limit reached ..." notices that may offer Gemini: a real limit with nowhere left on Claude. */
 function offersGemini(why: string): boolean {
@@ -703,7 +731,9 @@ export class DaemonSession {
       turnEnded: (end) => this.geminiTurnEnded(end),
       turnFailed: (message) => {
         this.callbacks.log(`session ${this.meta.id} Gemini turn failed: ${message}`);
-        this.setStatus('error', geminiErrorText(message));
+        // Out of quota is waited out and retried, as a Claude limit is.
+        if (isGeminiQuota(message)) this.parkForGeminiQuota(message);
+        else this.setStatus('error', geminiErrorText(message));
       },
       models: (models) => this.callbacks.onGeminiModels?.(models),
       log: (message) => this.callbacks.log(message),
@@ -974,6 +1004,57 @@ export class DaemonSession {
     });
     this.scheduleRetry();
     if (opts.overloaded) this.watchStatusPage();
+  }
+
+  /**
+   * Gemini's quota is used up: wait for it to come back, then carry on.
+   *
+   * The same promise a Claude chat makes at its limit -- the turn is kept (and
+   * survives a daemon restart), retried when the quota resets, and given up
+   * after MAX_ATTEMPTS. The reset comes from Antigravity's own quota report,
+   * else from the wait its error names, else a growing fallback. When a Claude
+   * account has room, going back to Claude is offered, never done for you.
+   */
+  private parkForGeminiQuota(message: string): void {
+    const attempts = this.consecutiveRetries + 1;
+    const offerClaude = this.callbacks.claudeHasRoom?.() === true;
+    if (this.status === 'running') this.status = 'idle';
+    if (attempts > MAX_ATTEMPTS) {
+      this.consecutiveRetries = 0;
+      this.pending = null;
+      this.clearPersistedPending();
+      this.callbacks.log(`session ${this.meta.id} giving up after ${MAX_ATTEMPTS} retries (Gemini quota)`);
+      this.appendEvent({
+        type: 'status',
+        status: 'error',
+        detail: `Gemini's quota was still used up after ${MAX_ATTEMPTS} automatic retries — giving up. Send the message again when you're ready.`,
+        ...(offerClaude ? { action: 'claude' as const } : {}),
+      });
+      return;
+    }
+    const now = Date.now();
+    const reported = this.callbacks.geminiQuotaBack?.() ?? null;
+    const named = geminiWaitFrom(message);
+    const retryAt =
+      reported !== null && reported > now
+        ? reported + 30_000
+        : named !== null
+          ? now + named + 30_000
+          : now + Math.min(GEMINI_QUOTA_FALLBACK_MS * attempts, GEMINI_QUOTA_MAX_WAIT_MS);
+    this.consecutiveRetries = attempts;
+    this.pending = { text: message, retryAt, attempts };
+    this.persistPending();
+    this.callbacks.log(
+      `session ${this.meta.id} Gemini quota used up; retry #${attempts} at ${new Date(retryAt).toISOString()} ` +
+        `(${reported !== null && reported > now ? 'quota report' : named !== null ? 'error message' : 'fallback'})`,
+    );
+    this.appendEvent({
+      type: 'status',
+      status: 'error',
+      detail: `Gemini's quota is used up. Waiting until ${new Date(retryAt).toISOString()}, then continuing automatically.`,
+      ...(offerClaude ? { action: 'claude' as const } : {}),
+    });
+    this.scheduleRetry();
   }
 
   /**

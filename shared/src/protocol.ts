@@ -264,7 +264,7 @@ export type ChatEvent =
        * and for an expired login it is homework the panel could have done,
        * since it already knows which account stopped working.
        */
-      action?: 'signin' | 'gemini';
+      action?: 'signin' | 'gemini' | 'claude';
       /** The account the action applies to; null means the default one. */
       account?: string | null;
     }

@@ -306,3 +306,13 @@ export class GeminiLogins {
     this.pending.delete(loginId);
   }
 }
+
+/**
+ * When Gemini's used-up quota comes back: the latest reset among its Gemini
+ * quotas at 0% left (all of them must be back before a turn can run), or null
+ * when none is at 0 or the report gives no time.
+ */
+export function geminiQuotaBack(quotas: GeminiQuota[], now: number): number | null {
+  const spent = quotas.filter((q) => /gemini/i.test(q.group) && q.remaining <= 0 && q.resetsAt !== null && q.resetsAt > now);
+  return spent.length ? Math.max(...spent.map((q) => q.resetsAt as number)) : null;
+}

@@ -1699,11 +1699,13 @@
               notice.appendChild(button);
             }
             // Out of Claude everywhere, with Antigravity signed in: offered, never done for you.
-            if (event.action === 'gemini') {
-              const button = el('button', 'notice-action', 'Continue on Gemini');
+            // Out of Claude everywhere (or of Gemini, with a Claude account free): offered, never done for you.
+            if (event.action === 'gemini' || event.action === 'claude') {
+              const target = event.action;
+              const button = el('button', 'notice-action', target === 'gemini' ? 'Continue on Gemini' : 'Continue on Claude');
               button.addEventListener('click', () => {
                 button.disabled = true;
-                vscode.postMessage({ type: 'setEngine', engine: 'gemini' });
+                vscode.postMessage({ type: 'setEngine', engine: target });
               });
               notice.appendChild(button);
             }

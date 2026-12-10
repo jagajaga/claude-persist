@@ -33,7 +33,14 @@ interface Harness {
 let counter = 0;
 
 function harness(
-  over: { meta?: Record<string, unknown>; env?: Record<string, string>; geminiAvailable?: boolean; command?: null } = {},
+  over: {
+    meta?: Record<string, unknown>;
+    env?: Record<string, string>;
+    geminiAvailable?: boolean;
+    command?: null;
+    quotaBack?: number | null;
+    claudeHasRoom?: boolean;
+  } = {},
 ): Harness {
   const id = `gem-${Date.now()}-${counter++}`;
   const logFile = path.join(tmpHome, `${id}.agy.jsonl`);
@@ -69,6 +76,8 @@ function harness(
         ? null
         : { cmd: 'env', args: [...Object.entries(env).map(([k, v]) => `${k}=${v}`), process.execPath, fakeAgy] },
     geminiAvailable: () => over.geminiAvailable ?? false,
+    geminiQuotaBack: () => over.quotaBack ?? null,
+    claudeHasRoom: () => over.claudeHasRoom ?? false,
   });
   return {
     session,
@@ -366,4 +375,66 @@ test('an account switch leaves a Gemini turn alone', () => {
   const h = harness();
   (h.session as unknown as { status: string }).status = 'running';
   assert.equal(h.session.parkForAccountSwitch(Date.now(), 'other', 'limit'), false);
+});
+
+// ---------- Gemini out of quota: waited out, as a Claude limit is ------------
+
+test('a Gemini turn refused for quota is kept and retried when the quota comes back', async (t) => {
+  const back = Date.now() + 3 * 3_600_000;
+  const h = harness({ env: { FAKE_AGY_QUOTA: '1' }, quotaBack: back });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('build the thing');
+  await until('the wait notice', () => h.events.some((e) => e.type === 'status' && /quota is used up/.test(e.detail ?? '')));
+  const notice = [...h.events].reverse().find((e) => e.type === 'status') as Extract<ChatEvent, { type: 'status' }>;
+  assert.match(notice.detail ?? '', /continuing automatically/);
+  assert.ok(h.session.retryAt, 'the turn must be parked, not dropped');
+  assert.ok(h.session.retryAt! >= back, 'and wait for the reset Antigravity reported');
+  assert.ok(!h.events.some((e) => e.type === 'status' && /^Gemini failed/.test(e.detail ?? '')), 'not shown as a plain failure');
+  assert.notEqual(h.session.status, 'running');
+});
+
+test('without a quota report, the wait named in the error is used', async (t) => {
+  const h = harness({ env: { FAKE_AGY_QUOTA: '1' } });
+  t.after(() => h.session.dispose());
+  const before = Date.now();
+  h.session.sendMessage('go');
+  await until('parked', () => h.session.retryAt !== null);
+  const wait = h.session.retryAt! - before;
+  assert.ok(wait >= 2 * 3_600_000 + 5 * 60_000 && wait < 2 * 3_600_000 + 7 * 60_000, `waited ${wait}ms for "resets in 2h 5m"`);
+});
+
+test('the retry runs on Gemini and never touches Claude account rotation', async (t) => {
+  const h = harness({ env: { FAKE_AGY_QUOTA: '1' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('go');
+  await until('parked', () => h.session.retryAt !== null);
+  const sent = h.received().filter((m) => m.method === 'session/prompt').length;
+  (h.session as unknown as { runPendingRetry(): void }).runPendingRetry();
+  await until('the retry reached agy', () => h.received().filter((m) => m.method === 'session/prompt').length > sent);
+  assert.ok(!h.logs.includes('beforeRetry'));
+});
+
+test('going back to Claude is offered only when a Claude account has room', async (t) => {
+  const room = harness({ env: { FAKE_AGY_QUOTA: '1' }, claudeHasRoom: true });
+  t.after(() => room.session.dispose());
+  room.session.sendMessage('go');
+  await until('parked', () => room.session.retryAt !== null);
+  assert.equal(([...room.events].reverse().find((e) => e.type === 'status') as Extract<ChatEvent, { type: 'status' }>).action, 'claude');
+
+  const none = harness({ env: { FAKE_AGY_QUOTA: '1' }, claudeHasRoom: false });
+  t.after(() => none.session.dispose());
+  none.session.sendMessage('go');
+  await until('parked', () => none.session.retryAt !== null);
+  assert.equal(([...none.events].reverse().find((e) => e.type === 'status') as Extract<ChatEvent, { type: 'status' }>).action, undefined);
+});
+
+test('Continue on Claude carries the parked Gemini turn over', async (t) => {
+  const h = harness({ env: { FAKE_AGY_QUOTA: '1' }, claudeHasRoom: true });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('go');
+  await until('parked', () => h.session.retryAt !== null);
+  h.session.setEngine('claude');
+  assert.equal(h.session.retryAt, null);
+  assert.equal(h.session.engine, 'claude');
+  assert.ok(h.events.some((e) => e.type === 'status' && /on Claude/.test(e.detail ?? '')));
 });

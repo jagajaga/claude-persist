@@ -781,3 +781,12 @@ test('where agy cannot fork, the fork starts afresh told the chat so far', async
   assert.equal(h.session.meta.geminiForkPending, undefined);
   assert.ok(!h.events.some((e) => e.type === 'status' && e.status === 'error'), 'a fork starting afresh is not an error');
 });
+
+test('agy runs with CLAUDE_PERSIST_SESSION, so the folders it works in are traced to this chat', async (t) => {
+  const envLog = path.join(tmpHome, `env-${counter}.json`);
+  const h = harness({ meta: { permissionMode: 'bypassPermissions' }, env: { FAKE_AGY_ENV_LOG: envLog } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('hi');
+  await until('the result', () => h.events.some((e) => e.type === 'result'));
+  assert.equal(JSON.parse(fs.readFileSync(envLog, 'utf8')).CLAUDE_PERSIST_SESSION, h.session.meta.id);
+});

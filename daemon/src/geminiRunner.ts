@@ -547,7 +547,7 @@ export class GeminiRunner {
         this.conn = null;
         this.sessionId = null;
       },
-    });
+    }, { CLAUDE_PERSIST_SESSION: meta.id });
     this.conn = conn;
     this.used = undefined;
     this.size = undefined;

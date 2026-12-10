@@ -397,6 +397,8 @@ export class GeminiRunner {
     this.inFlight = 0;
     this.clearIdle();
     this.clearActiveTools();
+    // Nobody is left to act on an answer: tell the clients showing the question.
+    this.host.cancelPermissions();
     const conn = this.conn;
     this.conn = null;
     this.sessionId = null;
@@ -544,6 +546,7 @@ export class GeminiRunner {
         if (this.conn !== conn) return;
         this.host.log(`session ${meta.id} Antigravity exited (code ${String(code)}, signal ${String(signal)})`);
         this.clearActiveTools();
+        this.host.cancelPermissions();
         this.conn = null;
         this.sessionId = null;
       },

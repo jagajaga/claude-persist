@@ -790,3 +790,17 @@ test('agy runs with CLAUDE_PERSIST_SESSION, so the folders it works in are trace
   await until('the result', () => h.events.some((e) => e.type === 'result'));
   assert.equal(JSON.parse(fs.readFileSync(envLog, 'utf8')).CLAUDE_PERSIST_SESSION, h.session.meta.id);
 });
+
+test('stopping agy answers the permission it was asking, and tells the clients', async (t) => {
+  const h = harness();
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('Create hello.txt and list the folder');
+  await until('the permission prompt', () => !!permissionOf(h));
+  const ask = permissionOf(h)!;
+  internals(h.session).parkForLimit('', { stalled: true });
+  await until('the answer', () => h.events.some((e) => e.type === 'permission_resolved'));
+  const resolved = h.events.find((e) => e.type === 'permission_resolved') as Extract<ChatEvent, { type: 'permission_resolved' }>;
+  assert.equal(resolved.requestId, ask.requestId);
+  assert.equal(resolved.allowed, false);
+  assert.equal(internals(h.session).pendingPermissions.size, 0);
+});

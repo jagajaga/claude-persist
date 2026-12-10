@@ -99,7 +99,7 @@ export class LiveAgents {
         if (msg.task_type !== 'local_agent' && !msg.subagent_type) {
           // A command or a watcher, not an agent.
           if (msg.parent_task_id === undefined && msg.is_backgrounded !== false) {
-            this.commands.set(id, { description: describe(msg.description, 'Background command'), ref: taskRef(msg.description), startedAt: now });
+            this.commands.set(id, { description: describeWork(msg.description, 'Background command'), ref: taskRef(msg.description), startedAt: now });
           }
           return;
         }
@@ -121,7 +121,7 @@ export class LiveAgents {
         }
         this.live.set(id, {
           id,
-          description: describe(msg.description),
+          description: describeWork(msg.description),
           startedAt: now,
           steps: 0,
           parent: typeof msg.parent_task_id === 'string' ? msg.parent_task_id : undefined,
@@ -164,6 +164,54 @@ export class LiveAgents {
       if (sender?.parent !== undefined && sender.parent === block.input?.to) continue;
       this.order(block.input);
     }
+  }
+
+  /**
+   * Register or update a live agent reported outside Claude's SDK messages
+   * (e.g. Antigravity's `invoke_subagent` / `swarm` tool calls).
+   * Returns true when the live entry was added or its label/task changed.
+   */
+  startExternalAgent(id: string, opts: { description?: unknown; ref?: TaskRef; now?: number } = {}): boolean {
+    const desc = describeWork(opts.description);
+    const current = this.live.get(id);
+    const prevRef = this.links.get(id);
+    const refChanged = !!opts.ref && (opts.ref.task !== prevRef?.task || opts.ref.stage !== prevRef?.stage);
+    if (opts.ref) this.link(id, opts.ref);
+    if (current && current.description === desc && !refChanged) return false;
+    this.live.set(id, {
+      id,
+      description: desc,
+      startedAt: current?.startedAt ?? opts.now ?? Date.now(),
+      steps: current?.steps ?? 0,
+      background: true,
+    });
+    return true;
+  }
+
+  /**
+   * Register or update a live command reported outside Claude's SDK messages
+   * (e.g. Antigravity's `run_command` tool calls).
+   * Returns true when the live command was added or its label/task changed.
+   */
+  startExternalCommand(id: string, opts: { description?: unknown; ref?: TaskRef; now?: number } = {}): boolean {
+    const desc = describeWork(opts.description, 'Command');
+    const current = this.commands.get(id);
+    const nextRef = opts.ref ?? current?.ref;
+    const sameRef = current?.ref?.task === nextRef?.task && current?.ref?.stage === nextRef?.stage;
+    if (current && current.description === desc && sameRef) return false;
+    this.commands.set(id, {
+      description: desc,
+      ...(nextRef ? { ref: nextRef } : {}),
+      startedAt: current?.startedAt ?? opts.now ?? Date.now(),
+    });
+    return true;
+  }
+
+  /** End a live agent or command previously registered via startExternal*. Returns true if present. */
+  endExternal(id: string): boolean {
+    if (!this.live.has(id) && !this.commands.has(id)) return false;
+    this.ended(id);
+    return true;
   }
 
   private ended(id: string): void {
@@ -257,7 +305,7 @@ export class LiveAgents {
   }
 }
 
-function describe(raw: unknown, otherwise = 'Agent'): string {
+export function describeWork(raw: unknown, otherwise = 'Agent'): string {
   const text = typeof raw === 'string' ? raw.replace(/\[task:[^\]]*\]/gi, '').replace(/\s+/g, ' ').trim() : '';
   return text ? text.slice(0, 100) : otherwise;
 }

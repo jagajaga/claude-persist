@@ -15,6 +15,10 @@ process.env.HOME = tmpHome;
 after(() => fs.rmSync(tmpHome, { recursive: true, force: true }));
 
 const { DaemonSession } = await import('./session.js');
+const { Boards } = await import('./board.js');
+const { BOARD_INSTRUCTIONS, BOARD_SERVER } = await import('./boardMcp.js');
+const { startGateway } = await import('./gateway.js');
+const { assignWork, differences, taskWork } = await import('./taskWork.js');
 type Session = InstanceType<typeof DaemonSession>;
 
 const fakeAgy = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'fixtures', 'fake-agy.mjs');
@@ -25,6 +29,8 @@ interface Harness {
   events: ChatEvent[];
   deltas: string[];
   thinking: string[];
+  agents: Array<Array<{ id: string; description: string }>>;
+  activityCalls: number;
   /** Everything the fake agy received, parsed. */
   received(): Array<Record<string, unknown>>;
   logs: string[];
@@ -41,6 +47,7 @@ function harness(
     command?: null;
     quotaBack?: number | null;
     claudeHasRoom?: boolean;
+    boardMcpUrl?: (id: string) => string | undefined;
   } = {},
 ): Harness {
   const id = `gem-${Date.now()}-${counter++}`;
@@ -48,7 +55,25 @@ function harness(
   const events: ChatEvent[] = [];
   const deltas: string[] = [];
   const thinking: string[] = [];
+  const agents: Array<Array<{ id: string; description: string }>> = [];
   const logs: string[] = [];
+  const h: Harness = {
+    session: null as unknown as Session,
+    events,
+    deltas,
+    thinking,
+    agents,
+    activityCalls: 0,
+    logs,
+    received: () =>
+      fs.existsSync(logFile)
+        ? fs
+            .readFileSync(logFile, 'utf8')
+            .split('\n')
+            .filter(Boolean)
+            .map((l) => JSON.parse(l) as Record<string, unknown>)
+        : [],
+  };
   const env = { FAKE_AGY_LOG: logFile, ...over.env };
   const meta = { id, title: 'Session 1', cwd: '/tmp', createdAt: 0, lastActivityAt: 0, engine: 'gemini' as const, ...over.meta };
   const session = new DaemonSession(meta as never, {
@@ -70,7 +95,13 @@ function harness(
       logs.push('beforeRetry');
       return null;
     },
-    onAgents() {},
+    onAgents(_id: string, list: Array<{ id: string; description: string }>) {
+      agents.push(list);
+    },
+    onActivity() {
+      h.activityCalls++;
+    },
+    boardMcpUrl: over.boardMcpUrl,
     // The fake reads its knobs from its environment, fixed when it starts.
     geminiCommand: () =>
       over.command === null
@@ -81,21 +112,8 @@ function harness(
     geminiQuotaBack: () => over.quotaBack ?? null,
     claudeHasRoom: () => over.claudeHasRoom ?? false,
   });
-  return {
-    session,
-    events,
-    deltas,
-    thinking,
-    logs,
-    received: () =>
-      fs.existsSync(logFile)
-        ? fs
-            .readFileSync(logFile, 'utf8')
-            .split('\n')
-            .filter(Boolean)
-            .map((l) => JSON.parse(l) as Record<string, unknown>)
-        : [],
-  };
+  h.session = session;
+  return h;
 }
 
 async function until(what: string, check: () => boolean, ms = 8000): Promise<void> {
@@ -511,4 +529,212 @@ test('Continue on Claude carries the parked Gemini turn over', async (t) => {
   assert.equal(h.session.retryAt, null);
   assert.equal(h.session.engine, 'claude');
   assert.ok(h.events.some((e) => e.type === 'status' && /on Claude/.test(e.detail ?? '')));
+});
+
+// ---------- Task board MCP & live subagent/command activity -----------------
+
+test('boardMcpUrl attaches taskboard HTTP MCP and systemPrompt.append on session/new, session/resume, and session/load', async (t) => {
+  const urlFor = (id: string) => `http://127.0.0.1:45555/mcp/taskboard/${id}`;
+
+  // session/new
+  const fresh = harness({ meta: { permissionMode: 'bypassPermissions' }, boardMcpUrl: urlFor });
+  t.after(() => fresh.session.dispose());
+  fresh.session.sendMessage('hi');
+  await until('new result', () => fresh.events.some((e) => e.type === 'result'));
+  const reqNew = fresh.received().find((m) => m.method === 'session/new')?.params as Record<string, unknown>;
+  assert.deepEqual(reqNew.mcpServers, [{ type: 'http', name: BOARD_SERVER, url: urlFor(fresh.session.meta.id), headers: [] }]);
+  assert.equal((reqNew._meta as { antigravity: { systemPrompt: { append: string } } }).antigravity.systemPrompt.append, BOARD_INSTRUCTIONS);
+
+  // session/resume + session/load fallback
+  const load = harness({
+    meta: { permissionMode: 'bypassPermissions', geminiSessionId: 'earlier-id' },
+    env: { FAKE_AGY_NO_RESUME: '1' },
+    boardMcpUrl: urlFor,
+  });
+  t.after(() => load.session.dispose());
+  load.session.sendMessage('carry on');
+  await until('load result', () => load.events.some((e) => e.type === 'result'));
+  for (const method of ['session/resume', 'session/load']) {
+    const p = load.received().find((m) => m.method === method)?.params as Record<string, unknown>;
+    assert.deepEqual(p.mcpServers, [{ type: 'http', name: BOARD_SERVER, url: urlFor(load.session.meta.id), headers: [] }]);
+    assert.equal((p._meta as { antigravity: { systemPrompt: { append: string } } }).antigravity.systemPrompt.append, BOARD_INSTRUCTIONS);
+  }
+});
+
+test('Gemini invoke_subagent, swarm, and run_command drive live activity, board placement, and clean completion', async (t) => {
+  const scriptFile = path.join(tmpHome, `script-${Date.now()}.json`);
+  fs.writeFileSync(
+    scriptFile,
+    JSON.stringify({
+      hold: true,
+      startUpdates: [
+        {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'board_1',
+          name: 'mcp_taskboard_update',
+          status: 'in_progress',
+          rawInput: { note: 'Working' },
+        },
+        {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'board_1',
+          name: 'mcp_taskboard_update',
+          status: 'completed',
+          rawOutput: { content: [{ type: 'text', text: 'Saved.' }] },
+        },
+        {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'sub_batch',
+          name: 'invoke_subagent',
+          status: 'in_progress',
+          rawInput: {
+            Subagents: [
+              { TypeName: 'coder', Prompt: '[task:auth/Build] Implement OAuth handler' },
+              { TypeName: 'tester', Prompt: 'Write auth integration checks' },
+            ],
+          },
+        },
+        {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'swarm_1',
+          name: 'swarm',
+          status: 'in_progress',
+          rawInput: { Description: '[task:docs/Draft] Sync README notes' },
+        },
+        {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'cmd_1',
+          name: 'run_command',
+          status: 'in_progress',
+          rawInput: { CommandLine: 'npm test', toolSummary: '[task:auth/Test] Run daemon test suite' },
+        },
+      ],
+      endUpdates: [
+        { sessionUpdate: 'tool_call_update', toolCallId: 'sub_batch', status: 'completed', rawOutput: { ok: true } },
+        { sessionUpdate: 'tool_call_update', toolCallId: 'swarm_1', status: 'completed', rawOutput: { ok: true } },
+        { sessionUpdate: 'tool_call_update', toolCallId: 'cmd_1', status: 'completed', rawOutput: { output: 'all passed' } },
+      ],
+    }),
+  );
+
+  const boards = new Boards((id) => path.join(tmpHome, `${id}.board.json`), { changed() {}, asked() {}, settled() {} });
+  const gw = await startGateway({
+    port: 0,
+    handlers: { open: () => ({}), request: () => null, close: () => {} },
+    boardMcp: (id) => ({
+      read: () => boards.get(id),
+      update: (u) => boards.update(id, u, h.session.eventCount),
+      differences: (b) => differences(b, h.session.running),
+      assign: (places) => assignWork(bForAssign(), h.session.liveAgents, places),
+    }),
+  });
+  t.after(() => gw.close());
+
+  const h = harness({
+    meta: { permissionMode: 'bypassPermissions' },
+    env: { FAKE_AGY_SCRIPT: scriptFile },
+    boardMcpUrl: (id) => `http://127.0.0.1:${gw.port}/mcp/taskboard/${id}`,
+  });
+  t.after(() => h.session.dispose());
+  const bForAssign = () => boards.get(h.session.meta.id);
+
+  // Create board tasks over the gateway HTTP MCP endpoint before starting work.
+  const mcpUrl = `http://127.0.0.1:${gw.port}/mcp/taskboard/${h.session.meta.id}`;
+  await fetch(mcpUrl, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'update',
+        arguments: {
+          tasks: [
+            { id: 'auth', title: 'Auth', status: 'working', stages: ['Build', 'Review', 'Test'] },
+            { id: 'docs', title: 'Docs', status: 'working', stages: ['Outline', 'Draft'] },
+          ],
+        },
+      },
+    }),
+  });
+
+  h.session.sendMessage('start work');
+  await until('subagents and command active', () => h.session.running.agents.length === 3 && h.session.running.commands.length === 1);
+
+  assert.deepEqual(h.session.activity, { running: true, agents: 3, background: 1 });
+  assert.ok(h.activityCalls > 0);
+  assert.equal(h.session.mainWork.lastTool, 'run_command');
+
+  // Verify [task:<id>/<stage>] extraction and taskWork placement.
+  const work = taskWork(boards.get(h.session.meta.id), h.session.running);
+  assert.deepEqual(work.auth, { agents: 1, commands: 1, main: false, stages: { Build: 1, Test: 1 } });
+  assert.deepEqual(work.docs, { agents: 1, commands: 0, main: false, stages: { Draft: 1 } });
+
+  // Untagged subagent (`sub_batch#1`) shows up in differences() and can be placed via HTTP MCP `agents`.
+  const placeRes = await fetch(mcpUrl, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'update',
+        arguments: {
+          agents: [{ id: 'sub_batch#1', task: 'auth', stage: 'Review' }],
+        },
+      },
+    }),
+  });
+  const placeJson = (await placeRes.json()) as { result: { content: Array<{ text: string }> } };
+  assert.match(placeJson.result.content[0].text, /It matches what is running\./);
+  assert.equal(taskWork(boards.get(h.session.meta.id), h.session.running).auth.stages.Review, 1);
+
+  // Task board tool calls were suppressed from chat transcript events; other tools were kept.
+  const toolNames = h.events.filter((e) => e.type === 'tool_use').map((e) => (e as Extract<ChatEvent, { type: 'tool_use' }>).toolName);
+  assert.deepEqual(toolNames, ['invoke_subagent', 'swarm', 'run_command']);
+
+  // Release the held turn and verify all live agents/commands clear cleanly.
+  h.session.sendMessage('release');
+  await until('turn finished and cleared', () => h.session.status === 'idle' && h.events.some((e) => e.type === 'result'));
+  assert.deepEqual(h.session.activity, { running: false, agents: 0, background: 0 });
+  assert.deepEqual(h.session.running, { agents: [], commands: [], inTurn: false });
+  assert.equal(h.session.mainWork.lastTool, undefined);
+  assert.deepEqual(h.agents.at(-1), []);
+});
+
+test('Gemini interrupt clears live tool activity without leaving stale agents or commands', async (t) => {
+  const scriptFile = path.join(tmpHome, `script-cancel-${Date.now()}.json`);
+  fs.writeFileSync(
+    scriptFile,
+    JSON.stringify({
+      hold: true,
+      startUpdates: [
+        {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'sub_1',
+          name: 'invoke_subagent',
+          status: 'pending',
+          rawInput: { Prompt: '[task:fix/Build] Investigate race' },
+        },
+        {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'cmd_1',
+          name: 'run_command',
+          status: 'in_progress',
+          rawInput: { CommandLine: 'sleep 30' },
+        },
+      ],
+    }),
+  );
+
+  const h = harness({ env: { FAKE_AGY_SCRIPT: scriptFile } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('go');
+  await until('active agent and command', () => h.session.activity.agents === 1 && h.session.activity.background === 1);
+  await h.session.interrupt();
+  await until('cancelled and cleared', () => h.session.status === 'idle' && h.events.some((e) => e.type === 'result'));
+  assert.deepEqual(h.session.activity, { running: false, agents: 0, background: 0 });
+  assert.deepEqual(h.session.running, { agents: [], commands: [], inTurn: false });
 });

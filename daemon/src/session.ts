@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { query, type Options } from '@anthropic-ai/claude-agent-sdk';
-import { LiveAgents } from './liveAgents.js';
+import { LiveAgents, describeWork, taskRef } from './liveAgents.js';
 import type {
   Attachment,
   AgentLog,
@@ -49,7 +49,8 @@ import {
 } from './titler.js';
 import { incidentNotice } from './statusPage.js';
 import type { AcpCommand } from './acp.js';
-import { GeminiRunner, type AcpBlock, type GeminiHost, type GeminiTurnEnd } from './geminiRunner.js';
+import { GeminiRunner, type AcpBlock, type GeminiHost, type GeminiToolActivity, type GeminiTurnEnd } from './geminiRunner.js';
+import { BOARD_SERVER } from './boardMcp.js';
 import { splitGeminiModelId } from './gemini.js';
 import { ENGINE_NAMES, buildHandoff } from './handoff.js';
 import type { StatusIncident } from './statusPage.js';
@@ -121,6 +122,11 @@ class InputQueue<T> implements AsyncIterable<T> {
   }
 }
 
+/** Task board MCP calls stay on the board, never as tool noise in the chat transcript. */
+function isBoardToolName(toolName: string): boolean {
+  return toolName.startsWith(`mcp__${BOARD_SERVER}__`) || toolName.startsWith(`mcp_${BOARD_SERVER}_`);
+}
+
 /** "Bash: docker rm -f x", short enough for one line in the chat. */
 export function autoApprovedLine(toolName: string, input: Record<string, unknown> | undefined): string {
   const o = input ?? {};
@@ -159,6 +165,8 @@ export interface SessionCallbacks {
    * when the board could not be loaded, and the chat then runs without one.
    */
   boardOptions?(sessionId: string): Pick<Options, 'mcpServers' | 'hooks'> | undefined;
+  /** Loopback HTTP MCP URL for this session's task board, when the gateway is listening. */
+  boardMcpUrl?(sessionId: string): string | undefined;
   /** What is running in the chat may have changed (see `activity`). */
   onActivity?(sessionId: string): void;
   onMetaChanged(): void;
@@ -486,6 +494,7 @@ export class DaemonSession {
    */
   private rotateIfNeeded(): void {
     if (this.activeCount < ROTATE_THRESHOLD) return;
+    this.clearToolTracking();
     if (this.logFd !== null) {
       fs.closeSync(this.logFd);
       this.logFd = null;
@@ -707,7 +716,8 @@ export class DaemonSession {
     return {
       meta: this.meta,
       workingDirectory: () => this.workingDirectory(),
-      append: (event) => this.appendEvent(event),
+      boardMcpUrl: () => this.callbacks.boardMcpUrl?.(this.meta.id),
+      append: (event) => this.appendGeminiEvent(event),
       delta: (text) => this.callbacks.onDelta(this.meta.id, text),
       thinkingDelta: (text) => this.callbacks.onThinkingDelta?.(this.meta.id, text),
       metaChanged: () => this.callbacks.onMetaChanged(),
@@ -721,6 +731,8 @@ export class DaemonSession {
       touch: () => {
         this.lastSdkActivityAt = Date.now();
       },
+      toolActivity: (update) => this.handleGeminiToolActivity(update),
+      toolsCleared: () => this.clearToolTracking(),
       contextLost: (previous) => {
         this.lostContext.add('gemini');
         this.appendEvent({
@@ -734,6 +746,7 @@ export class DaemonSession {
       turnEnded: (end) => this.geminiTurnEnded(end),
       turnFailed: (message) => {
         this.callbacks.log(`session ${this.meta.id} Gemini turn failed: ${message}`);
+        this.mainTool = undefined;
         // Out of quota is waited out and retried, as a Claude limit is.
         if (isGeminiQuota(message)) this.parkForGeminiQuota(message);
         else this.setStatus('error', geminiErrorText(message));
@@ -743,7 +756,54 @@ export class DaemonSession {
     };
   }
 
+  private appendGeminiEvent(event: ChatEvent): void {
+    if (event.type === 'tool_use') {
+      if (!isBoardToolName(event.toolName)) this.mainTool = event.toolName;
+      if (isBoardToolName(event.toolName)) {
+        if (event.toolUseId) this.boardCalls.add(event.toolUseId);
+        return;
+      }
+    } else if (event.type === 'tool_result' && event.toolUseId && this.boardCalls.delete(event.toolUseId)) {
+      return;
+    }
+    this.appendEvent(event);
+  }
+
+  private handleGeminiToolActivity(update: GeminiToolActivity): void {
+    this.hasLevelSignal = true;
+    let activityDirty = false;
+    let agentsDirty = false;
+    if (update.state === 'running') {
+      const now = Date.now();
+      for (const item of update.items) {
+        const ref = taskRef(item.prompt) ?? taskRef(item.description);
+        const label = describeWork(item.description, item.kind === 'command' ? 'Command' : 'Agent');
+        const kind = item.kind === 'command' ? 'local_bash' : 'local_agent';
+        const changed =
+          item.kind === 'command'
+            ? this.liveAgents.startExternalCommand(item.id, { description: item.description, ref, now })
+            : this.liveAgents.startExternalAgent(item.id, { description: item.description, ref, now });
+        if (changed) activityDirty = true;
+        const existing = this.agents.get(item.id);
+        if (!existing || existing.description !== label || existing.kind !== kind) {
+          this.agents.set(item.id, { id: item.id, kind, description: label, lastActivityAt: now });
+          agentsDirty = true;
+        } else {
+          existing.lastActivityAt = now;
+        }
+      }
+    } else {
+      for (const itemId of update.itemIds) {
+        if (this.liveAgents.endExternal(itemId)) activityDirty = true;
+        if (this.agents.delete(itemId)) agentsDirty = true;
+      }
+    }
+    if (agentsDirty) this.publishAgents();
+    if (activityDirty) this.callbacks.onActivity?.(this.meta.id);
+  }
+
   private geminiTurnEnded(end: GeminiTurnEnd): void {
+    this.mainTool = undefined;
     const summary = end.stopReason === 'cancelled' ? 'Stopped' : end.text.trim() || `Turn finished (${end.stopReason})`;
     this.appendEvent({
       type: 'result',
@@ -799,8 +859,12 @@ export class DaemonSession {
     }
     // The engine being left has seen everything up to here.
     this.markSeen(from, this.totalCount);
-    if (from === 'gemini') void this.gemini?.stop();
-    else this.disposeActiveQuery();
+    if (from === 'gemini') {
+      void this.gemini?.stop();
+      this.clearToolTracking();
+    } else {
+      this.disposeActiveQuery();
+    }
     const parked = this.pending !== null;
     if (parked) {
       this.stopStatusWatch();
@@ -1629,6 +1693,7 @@ export class DaemonSession {
     } catch {
       // already closed/gone
     }
+    this.clearToolTracking();
     if (this.logFd !== null) {
       try {
         fs.closeSync(this.logFd);
@@ -1670,6 +1735,19 @@ export class DaemonSession {
     }
   }
 
+  private clearToolTracking(): void {
+    if (this.agents.size > 0) {
+      this.agents.clear();
+      this.hasLevelSignal = false;
+      this.publishAgents();
+    } else {
+      this.hasLevelSignal = false;
+    }
+    this.liveAgents.clear();
+    this.boardCalls.clear();
+    this.callbacks.onActivity?.(this.meta.id);
+  }
+
   /**
    * Tear down the live query only — unlike dispose(), the session (its
    * transcript, log file, meta) stays fully alive. Used when the active
@@ -1679,14 +1757,7 @@ export class DaemonSession {
   disposeActiveQuery(): void {
     // The live-task signal is per-process and silent at startup, so a restarted
     // CLI must start from empty rather than inheriting a stale set.
-    if (this.agents.size > 0) {
-      this.agents.clear();
-      this.hasLevelSignal = false;
-      this.publishAgents();
-    }
-    this.liveAgents.clear();
-    this.boardCalls.clear();
-    this.callbacks.onActivity?.(this.meta.id);
+    this.clearToolTracking();
     this.input?.close();
     this.input = null;
     try {
@@ -2121,7 +2192,7 @@ export class DaemonSession {
             }
             if (!agent) this.mainTool = toolName;
             // The board is where this shows; in the chat it would be noise.
-            if (toolName.startsWith('mcp__taskboard__')) {
+            if (isBoardToolName(toolName)) {
               if (toolUseId) this.boardCalls.add(toolUseId);
               continue;
             }

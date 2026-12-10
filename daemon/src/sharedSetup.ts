@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 type Json = Record<string, unknown>;
-const isObj = (v: unknown): v is Json => !!v && typeof v === 'object' && !Array.isArray(v);
+export const isObj = (v: unknown): v is Json => !!v && typeof v === 'object' && !Array.isArray(v);
 
 function uniq<T>(items: T[]): T[] {
   const seen = new Set<string>();
@@ -83,7 +83,7 @@ export function unionByKey(maps: Array<Json | undefined>): Json {
   return out;
 }
 
-function readJson(file: string): Json | null {
+export function readJson(file: string): Json | null {
   try {
     const parsed: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
     return isObj(parsed) ? parsed : null;
@@ -92,17 +92,36 @@ function readJson(file: string): Json | null {
   }
 }
 
-function writeJson(file: string, value: Json, mode?: number): void {
+export function writeJson(file: string, value: Json, mode?: number): void {
   const tmp = `${file}.tmp-${process.pid}`;
   fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', mode !== undefined ? { mode } : undefined);
   fs.renameSync(tmp, file);
 }
 
 /** Write only when the content actually changes: nothing is touched on a run with nothing to do. */
-function writeIfChanged(file: string, before: Json | null, after: Json, mode?: number): boolean {
+export function writeIfChanged(file: string, before: Json | null, after: Json, mode?: number): boolean {
   if (before && JSON.stringify(before) === JSON.stringify(after)) return false;
   writeJson(file, after, mode);
   return true;
+}
+
+/** Named account directories under ~/.claude-accounts, sorted deterministically. */
+export function listAccountDirs(accountsDir: string): string[] {
+  try {
+    return fs
+      .readdirSync(accountsDir)
+      .sort()
+      .filter((n) => {
+        try {
+          return fs.statSync(path.join(accountsDir, n)).isDirectory();
+        } catch {
+          return false;
+        }
+      })
+      .map((n) => path.join(accountsDir, n));
+  } catch {
+    return [];
+  }
 }
 
 export interface SetupPaths {
@@ -115,19 +134,9 @@ export interface SetupPaths {
 }
 
 export function shareAccountSetup(p: SetupPaths, log: (m: string) => void = () => {}, now: () => number = Date.now): void {
-  let names: string[];
-  try {
-    names = fs.readdirSync(p.accountsDir).filter((n) => {
-      try {
-        return fs.statSync(path.join(p.accountsDir, n)).isDirectory();
-      } catch {
-        return false;
-      }
-    });
-  } catch {
-    return; // no named accounts: nothing to share with
-  }
-  const dirs = names.map((n) => path.join(p.accountsDir, n));
+  const dirs = listAccountDirs(p.accountsDir);
+  if (dirs.length === 0) return; // no named accounts: nothing to share with
+  const names = dirs.map((d) => path.basename(d));
   shareSettings(p, dirs, names, log, now);
   sharePlugins(p, dirs, log);
   shareMcp(p, dirs, log);

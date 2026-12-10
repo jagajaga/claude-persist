@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { PersistedEvent } from '@claude-persist/shared';
-import { FcmSender, PushTokens, createPush, noticeFor } from './push.js';
+import { FcmSender, PushTokens, createPush, noticeFor, toolDetail } from './push.js';
 
 const ev = (event: PersistedEvent['event']): PersistedEvent => ({ seq: 1, ts: 0, event });
 
@@ -141,4 +141,29 @@ test('a decision on the board is pushed, and taken down once settled', async () 
     ['wants', 'attention', 'board:colour'],
     ['wants', 'resolved', 'board:colour'],
   ]);
+});
+
+test('toolDetail and permission push notices handle Antigravity PascalCase inputs', () => {
+  assert.equal(toolDetail({ CommandLine: '  npm   test  ', WaitMsBeforeAsync: 5000 }), 'npm test');
+  assert.equal(toolDetail({ Path: '/repo/a.ts' }), '/repo/a.ts');
+  assert.equal(toolDetail({ AbsolutePath: '/repo/b.ts' }), '/repo/b.ts');
+  assert.equal(toolDetail({ TargetFile: '/repo/c.ts' }), '/repo/c.ts');
+  assert.equal(toolDetail({ Url: 'https://example.com/docs' }), 'https://example.com/docs');
+  assert.equal(toolDetail({ Query: 'needle', SearchPath: '/repo/src' }), 'needle');
+  assert.equal(toolDetail({ Pattern: '*.kt', SearchPath: '/repo/app' }), '*.kt');
+  assert.equal(toolDetail({ SearchPath: '/repo/only' }), '/repo/only');
+
+  const notice = noticeFor('g1', 'gem|app', ev({
+    type: 'permission_request',
+    requestId: 'r-gem',
+    toolName: 'run_command',
+    input: { CommandLine: 'rm -rf  build', WaitMsBeforeAsync: 5000 },
+  }));
+  assert.deepEqual(notice, {
+    kind: 'attention',
+    sessionId: 'g1',
+    title: 'gem|app',
+    text: 'Allow run_command? rm -rf build',
+    requestId: 'r-gem',
+  });
 });

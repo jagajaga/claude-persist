@@ -7,6 +7,8 @@ import {
   isUnread,
   isWorkspaceGroup,
   reconcileSeen,
+  sessionDescription,
+  sessionTooltip,
 } from './sessionsModel';
 import type { SeenMap, TreeNode, WorkspaceGroup } from './sessionsModel';
 import {
@@ -110,10 +112,8 @@ export class SessionsProvider implements vscode.TreeDataProvider<TreeNode> {
   private sessionItem(session: SessionInfo): vscode.TreeItem {
     const item = new vscode.TreeItem(session.title, vscode.TreeItemCollapsibleState.None);
     item.id = session.id;
-    item.description = session.status === 'running' ? 'running…' : session.status;
-    item.tooltip = new vscode.MarkdownString(
-      `**${session.title}**\n\n${session.cwd}\n\nLast activity: ${new Date(session.lastActivityAt).toLocaleString()}`,
-    );
+    item.description = sessionDescription(session);
+    item.tooltip = new vscode.MarkdownString(sessionTooltip(session));
     item.iconPath = new vscode.ThemeIcon(
       session.status === 'running' ? 'sync~spin' : 'comment-discussion',
     );

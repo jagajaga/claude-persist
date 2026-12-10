@@ -15,6 +15,11 @@ export interface Usage {
   output_tokens?: unknown;
   cache_read_input_tokens?: unknown;
   cache_creation_input_tokens?: unknown;
+  inputTokens?: unknown;
+  outputTokens?: unknown;
+  thoughtTokens?: unknown;
+  cachedReadTokens?: unknown;
+  cachedWriteTokens?: unknown;
 }
 
 export interface TokenCounts {
@@ -67,10 +72,10 @@ export class TokenMeter {
       if (this.seen.has(messageId)) return;
       this.seen.set(messageId, at);
     }
-    const input = num(usage.input_tokens);
-    const cacheWrite = num(usage.cache_creation_input_tokens);
-    const cacheRead = num(usage.cache_read_input_tokens);
-    const output = num(usage.output_tokens);
+    const input = num(usage.input_tokens) || num(usage.inputTokens);
+    const cacheWrite = num(usage.cache_creation_input_tokens) || num(usage.cachedWriteTokens);
+    const cacheRead = num(usage.cache_read_input_tokens) || num(usage.cachedReadTokens);
+    const output = (num(usage.output_tokens) || num(usage.outputTokens)) + num(usage.thoughtTokens);
     if (input + cacheWrite + cacheRead + output === 0) return;
     this.calls.push({ at, sessionId, counts: { input, cacheWrite, cacheRead, output, processed: input + cacheWrite + output } });
     this.prune(at);

@@ -22,6 +22,18 @@ export function isWorkspaceGroup(node: TreeNode): node is WorkspaceGroup {
 
 const normalize = (p: string): string => p.replace(/\/+$/, '') || '/';
 
+/** Sidebar tree item description: status, tagged "Gemini" for Gemini sessions. */
+export function sessionDescription(session: SessionInfo): string {
+  const status = session.status === 'running' ? 'running…' : session.status;
+  return session.engine === 'gemini' ? `Gemini · ${status}` : status;
+}
+
+/** Markdown tooltip source for a sidebar session tree item. */
+export function sessionTooltip(session: SessionInfo): string {
+  const engineLine = session.engine === 'gemini' ? '\n\nEngine: Gemini' : '';
+  return `**${session.title}**\n\n${session.cwd}${engineLine}\n\nLast activity: ${new Date(session.lastActivityAt).toLocaleString()}`;
+}
+
 /** A finished turn the user hasn't looked at. Running sessions never count. */
 export function isUnread(session: SessionInfo, seen: SeenMap): boolean {
   const seenAt = seen[session.id];

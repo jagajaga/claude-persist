@@ -42,8 +42,13 @@ export class AcpConnection {
   private stderrTail = '';
   private exited = false;
 
-  constructor(command: AcpCommand, cwd: string, private readonly handlers: AcpHandlers) {
-    this.child = spawn(command.cmd, command.args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: process.env });
+  constructor(
+    command: AcpCommand,
+    cwd: string,
+    private readonly handlers: AcpHandlers,
+    extraEnv: NodeJS.ProcessEnv = {},
+  ) {
+    this.child = spawn(command.cmd, command.args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...extraEnv } });
     this.child.stdout.setEncoding('utf8');
     this.child.stdout.on('data', (chunk: string) => this.onData(chunk));
     this.child.stderr.setEncoding('utf8');

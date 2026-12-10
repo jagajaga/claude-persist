@@ -55,3 +55,25 @@ test('empty or junk usage counts for nothing', () => {
   m.record('s1', call(0, 0, 0, 0), 'z');
   assert.equal(m.snapshot().calls.lastHour, 0);
 });
+
+test('ACP camelCase usage keys (including thoughtTokens) are counted alongside Claude snake_case', () => {
+  const { m } = meter();
+  m.record('gem', {
+    inputTokens: 120,
+    outputTokens: 45,
+    thoughtTokens: 30,
+    cachedReadTokens: 8000,
+    cachedWriteTokens: 200,
+  }, 'acp_1');
+  m.record('gem', { thoughtTokens: 15 }, 'acp_2');
+  const f = m.snapshot();
+  assert.deepEqual(f.lastMinute, {
+    input: 120,
+    cacheWrite: 200,
+    cacheRead: 8000,
+    output: 90,
+    processed: 410,
+  });
+  assert.equal(f.calls.lastMinute, 2);
+  assert.deepEqual(f.bySession, [{ sessionId: 'gem', processed: 410 }]);
+});

@@ -103,7 +103,7 @@ export function defaultTwin(
 }
 
 /** Two paths pointing at one directory, symlinks and trailing slashes aside. */
-function samePath(a: string, b: string): boolean {
+export function samePath(a: string, b: string): boolean {
   const resolve = (p: string): string => {
     try {
       return fs.realpathSync(p);
@@ -389,6 +389,52 @@ const SHARED_USER_CONFIG = ['CLAUDE.md', 'skills'];
  * account. Anything the user put there themselves is left alone — this only
  * fills in what is missing, and never replaces a real file.
  */
+/**
+ * Link `link` -> `source`, repairing broken links and falling back to a copy
+ * when symlinks aren't permitted (Windows without Developer Mode). Leaves any
+ * existing non-symlink file/dir untouched so user overrides win.
+ */
+export function linkSharedEntry(
+  source: string,
+  link: string,
+  linkedNote: string,
+  copiedNote: string,
+  log: (message: string) => void = () => undefined,
+): void {
+  if (!fs.existsSync(source)) return;
+  let current: fs.Stats | null = null;
+  try {
+    current = fs.lstatSync(link);
+  } catch {
+    // absent — that is what we are here to fix
+  }
+  if (current) {
+    if (!current.isSymbolicLink()) return; // the user's own file wins
+    try {
+      if (fs.realpathSync(link) === fs.realpathSync(source)) return; // already ours
+    } catch {
+      // broken link — replace it below
+    }
+    try {
+      fs.unlinkSync(link);
+    } catch {
+      return;
+    }
+  }
+  fs.mkdirSync(path.dirname(link), { recursive: true });
+  try {
+    fs.symlinkSync(source, link);
+    log(linkedNote);
+  } catch {
+    try {
+      fs.cpSync(source, link, { recursive: true });
+      log(copiedNote);
+    } catch {
+      // read-only home, or a race with another daemon — not worth failing over
+    }
+  }
+}
+
 export function shareUserConfig(
   claudeDir: string,
   accountsDir: string,
@@ -408,44 +454,13 @@ export function shareUserConfig(
       continue;
     }
     for (const item of SHARED_USER_CONFIG) {
-      const source = path.join(claudeDir, item);
-      const link = path.join(dir, item);
-      if (!fs.existsSync(source)) continue; // nothing to share yet
-      let current: fs.Stats | null = null;
-      try {
-        current = fs.lstatSync(link);
-      } catch {
-        // absent — that is what we are here to fix
-      }
-      if (current) {
-        if (!current.isSymbolicLink()) continue; // the user's own file wins
-        try {
-          if (fs.realpathSync(link) === fs.realpathSync(source)) continue; // already ours
-        } catch {
-          // broken link — replace it below
-        }
-        try {
-          fs.unlinkSync(link);
-        } catch {
-          continue;
-        }
-      }
-      try {
-        fs.symlinkSync(source, link);
-        log(`account ${name}: linked ${item} to the default account's`);
-      } catch {
-        // Windows refuses symlinks without Developer Mode or admin rights, and
-        // this failed silently there — every extra account quietly lost the
-        // user's CLAUDE.md and skills. A copy is not live (an edit to the
-        // original will not follow) but it is the difference between the rules
-        // applying and not applying at all.
-        try {
-          fs.cpSync(source, link, { recursive: true });
-          log(`account ${name}: copied ${item} from the default account (symlinks unavailable)`);
-        } catch {
-          // read-only home, or a race with another daemon — not worth failing over
-        }
-      }
+      linkSharedEntry(
+        path.join(claudeDir, item),
+        path.join(dir, item),
+        `account ${name}: linked ${item} to the default account's`,
+        `account ${name}: copied ${item} from the default account (symlinks unavailable)`,
+        log,
+      );
     }
   }
 }

@@ -137,6 +137,7 @@ async function doConnect(context: vscode.ExtensionContext): Promise<DaemonClient
       refreshRateLimitDisplay();
     },
     onAccounts: (accounts) => panels.handleAccounts(accounts),
+    onGeminiAccounts: (accounts) => panels.handleGeminiAccounts(accounts),
     onDisconnect: () => {
       client = null;
       statusItem.text = '$(debug-disconnect) Claude Persist';
@@ -213,10 +214,11 @@ async function applyDefaultModel(c: DaemonClient, info: SessionInfo): Promise<Se
  * when there is a choice: without Antigravity every chat is Claude, as before.
  */
 async function pickEngine(c: DaemonClient): Promise<Engine | undefined> {
-  const ready = await c
-    .geminiStatus()
-    .then((s) => s.installed && s.signedIn)
-    .catch(() => false); // an older server knows no Gemini
+  const [status, accounts] = await Promise.all([
+    c.geminiStatus().catch(() => null),
+    c.listGeminiAccounts().catch(() => null),
+  ]);
+  const ready = Boolean((status?.installed && status?.signedIn) || accounts?.some((a) => a.signedIn));
   if (!ready) return 'claude';
   const picked = await vscode.window.showQuickPick(
     [

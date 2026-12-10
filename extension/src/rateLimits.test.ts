@@ -3,13 +3,18 @@ import assert from 'node:assert/strict';
 import {
   formatAccountUsage,
   formatAge,
+  formatGeminiAccountUsage,
+  formatGeminiQuotaCompact,
   formatRelativeReset,
   formatStatusBarFallback,
   formatStatusBarText,
   formatTooltip,
+  geminiWindowLabel,
+  isGeminiQuotaExhausted,
   normalizeResetsAt,
   pickNextLimit,
   severityFor,
+  tightestGeminiQuota,
   windowLabel,
 } from './rateLimits';
 
@@ -382,4 +387,57 @@ test('formatAge: reads at the scale a person judges staleness on', () => {
   assert.equal(formatAge(NOW - 5 * 3600_000, NOW), '5h ago');
   assert.equal(formatAge(NOW - 3 * 86400_000, NOW), '3d ago');
   assert.equal(formatAge(NOW + 60_000, NOW), 'just now', 'a clock skew is not a negative age');
+});
+
+// ---------------------------------------------------------------------------
+// Gemini quota labels in the engine and account picker
+// ---------------------------------------------------------------------------
+
+const gQuota = (window: string, remaining: number, group = 'Gemini Models', resetsAt: number | null = null) => ({
+  group,
+  window,
+  remaining,
+  resetsAt,
+});
+
+test('geminiWindowLabel shortens Antigravity window labels uniformly', () => {
+  assert.equal(geminiWindowLabel('Five Hour Limit'), '5h');
+  assert.equal(geminiWindowLabel('Weekly Limit'), '7d');
+  assert.equal(geminiWindowLabel('Daily Limit'), '1d');
+  assert.equal(geminiWindowLabel('Monthly Cap'), 'Monthly Cap');
+});
+
+test('tightestGeminiQuota and formatGeminiQuotaCompact pick the lowest remaining quota', () => {
+  assert.equal(tightestGeminiQuota([]), null);
+  assert.equal(formatGeminiQuotaCompact(null), null);
+
+  const quotas = [
+    gQuota('Weekly Limit', 82),
+    gQuota('Five Hour Limit', 14.4),
+  ];
+  assert.equal(tightestGeminiQuota(quotas)?.window, 'Five Hour Limit');
+  assert.equal(formatGeminiQuotaCompact(quotas), '5h 14% left');
+});
+
+test('the Gemini label ignores the Claude-and-GPT bucket while a Gemini bucket is reported', () => {
+  const quotas = [gQuota('Weekly Limit', 80), gQuota('Weekly Limit', 0, 'Claude and GPT models')];
+  assert.equal(formatGeminiQuotaCompact(quotas), '7d 80% left');
+  assert.equal(isGeminiQuotaExhausted(quotas), false);
+  // With no Gemini bucket at all, whatever is reported is still shown.
+  assert.equal(formatGeminiQuotaCompact([gQuota('Weekly Limit', 0, 'Claude and GPT models')]), '7d 0% left');
+});
+
+test('isGeminiQuotaExhausted flags 0% remaining after rounding', () => {
+  assert.equal(isGeminiQuotaExhausted([]), false);
+  assert.equal(isGeminiQuotaExhausted([gQuota('Weekly Limit', 1)]), false);
+  assert.equal(isGeminiQuotaExhausted([gQuota('Weekly Limit', 0.4)]), true);
+  assert.equal(isGeminiQuotaExhausted([gQuota('Five Hour Limit', 0), gQuota('Weekly Limit', 80)]), true);
+});
+
+test('formatGeminiAccountUsage omits age for the active account and shows age when inactive', () => {
+  const reading = { quotas: [gQuota('Weekly Limit', 75)], at: NOW - 2 * 3600_000 };
+  assert.equal(formatGeminiAccountUsage(reading, NOW, true), '7d 75% left');
+  assert.equal(formatGeminiAccountUsage(reading, NOW, false), '7d 75% left · 2h ago');
+  assert.equal(formatGeminiAccountUsage(null, NOW, true), null);
+  assert.equal(formatGeminiAccountUsage({ quotas: [], at: NOW }, NOW, false), null);
 });

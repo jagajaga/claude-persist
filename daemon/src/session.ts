@@ -215,7 +215,7 @@ export interface SessionCallbacks {
   /** The set of subagents working for this session changed. */
   onAgents(sessionId: string, agents: Array<{ id: string; description: string }>): void;
   /** How to start Antigravity's ACP server (`agy acp`); null when it is not installed. */
-  geminiCommand?(): AcpCommand | null;
+  geminiCommand?(sessionId?: string): AcpCommand | null;
   /** Antigravity is installed and signed in: a Claude chat out of quota may offer to continue there. */
   geminiAvailable?(): boolean;
   /** The Gemini models an Antigravity session listed. */
@@ -226,7 +226,18 @@ export interface SessionCallbacks {
    * When Gemini's used-up quota comes back (epoch ms), as Antigravity last
    * reported it for [model]'s quota group; null when it does not say.
    */
-  geminiQuotaBack?(model?: string): number | null;
+  geminiQuotaBack?(model?: string, sessionId?: string): number | null;
+  /**
+   * This session's Gemini account hit quota at `ownResetAt`. Record it and
+   * rotate to another Gemini account with room if enabled and one exists.
+   */
+  onGeminiLimited?(ownResetAt: number, sessionId: string, model?: string): { retryAt: number; switchedTo: string | null; why: string };
+  /** A Gemini login stopped working: mark it unusable and move on if another account works. */
+  onGeminiAuthFailure?(sessionId: string, model?: string): { retryAt: number; switchedTo: string | null };
+  /** About to fire a queued Gemini retry; may switch to a Gemini account with room. */
+  beforeGeminiRetry?(sessionId: string, model?: string): string | null;
+  /** A Gemini turn completed; refresh that account's usage in background if due. */
+  onGeminiTurnFinished?(sessionId: string): void;
   /** Some Claude account has room now: a Gemini chat out of quota may offer to go back. */
   claudeHasRoom?(): boolean;
 }
@@ -234,6 +245,15 @@ export interface SessionCallbacks {
 /** Antigravity refused a turn because the quota is used up. */
 export function isGeminiQuota(message: string): boolean {
   return /quota|exhaust|rate.?limit|429|too many requests|limit (reached|exceeded)|capacity/i.test(message);
+}
+
+/** Antigravity refused a turn because the Google login is missing or expired. */
+export function isGeminiAuthError(message: string): boolean {
+  // Narrow on purpose: a match moves the chat to another Google account, and a
+  // tool or MCP server failing to "log in" somewhere is not Antigravity's login.
+  return /authentication required|unauthenticated|\bnot (?:signed|logged) in\b|please (?:sign|log) ?in|invalid_grant|token (?:has )?expired/i.test(
+    message,
+  );
 }
 
 /** "resets in 2h 13m", "reset after 45m", "retry in 30s": the wait Antigravity names, in ms. */
@@ -712,7 +732,7 @@ export class DaemonSession {
       return;
     }
     if (!this.gemini) {
-      const command = this.callbacks.geminiCommand?.() ?? null;
+      const command = this.callbacks.geminiCommand?.(this.meta.id) ?? null;
       if (!command) {
         this.appendEvent({
           type: 'status',
@@ -803,20 +823,44 @@ export class DaemonSession {
               },
         );
       },
-      turnEnded: (end) => this.geminiTurnEnded(end),
+      turnEnded: (end) => {
+        this.geminiTurnEnded(end);
+        this.callbacks.onGeminiTurnFinished?.(this.meta.id);
+      },
       turnFailed: (message, opts) => {
         this.callbacks.log(`session ${this.meta.id} Gemini turn failed: ${message}`);
         this.mainTool = undefined;
-        // No login is not momentary: asking again would fail the same way.
-        if (isGeminiSignIn(message)) this.setStatus('error', geminiErrorText(message));
+        // Out of quota is waited out and retried (or rotated), as a Claude limit is.
+        if (isGeminiQuota(message)) {
+          this.parkForGeminiQuota(message);
+          return;
+        }
+        if (isGeminiAuthError(message) || isGeminiSignIn(message)) {
+          const moved = this.callbacks.onGeminiAuthFailure?.(this.meta.id, this.gemini?.currentModel ?? (this.meta.geminiModel ? splitGeminiModelId(this.meta.geminiModel).model : undefined));
+          if (moved?.switchedTo) {
+            if (this.status === 'running') this.status = 'idle';
+            this.appendEvent({
+              type: 'status',
+              status: 'error',
+              detail:
+                `The Google login for this Gemini account has expired. Switched to ` +
+                `"${moved.switchedTo}" and continuing — you don't need to come back.`,
+            });
+            this.consecutiveRetries += 1;
+            this.pending = { text: message, retryAt: moved.retryAt, attempts: this.consecutiveRetries };
+            this.persistPending();
+            this.scheduleRetry();
+            return;
+          }
+          // No login is not momentary: asking again would fail the same way.
+          this.setStatus('error', geminiErrorText(message));
+          return;
+        }
         // Google's servers busy, or agy would not start: asked again, as Claude's are.
-        else if (isGeminiOverload(message)) {
+        if (isGeminiOverload(message)) {
           this.status = 'error';
           this.parkForLimit(message, { overloaded: true });
-        }
-        // Out of quota is waited out and retried, as a Claude limit is.
-        else if (isGeminiQuota(message)) this.parkForGeminiQuota(message);
-        else if (opts?.opening) {
+        } else if (opts?.opening) {
           this.status = 'error';
           this.parkForLimit(message, { launchFailed: true });
         } else this.setStatus('error', geminiErrorText(message));
@@ -1186,26 +1230,41 @@ export class DaemonSession {
     }
     const now = Date.now();
     const activeGeminiModel = this.gemini?.currentModel ?? (this.meta.geminiModel ? splitGeminiModelId(this.meta.geminiModel).model : undefined);
-    const reported = this.callbacks.geminiQuotaBack?.(activeGeminiModel) ?? null;
+    const reported = this.callbacks.geminiQuotaBack?.(activeGeminiModel, this.meta.id) ?? null;
     const named = geminiWaitFrom(message);
-    const retryAt =
+    const ownResetAt =
       reported !== null && reported > now
         ? reported + 30_000
         : named !== null
           ? now + named + 30_000
           : now + Math.min(GEMINI_QUOTA_FALLBACK_MS * attempts, GEMINI_QUOTA_MAX_WAIT_MS);
+    // Mark pending before rotating so setOwnAccount -> parkForAccountSwitch tears
+    // down the old agy process without emitting a duplicate switch notice.
+    this.pending = { text: message, retryAt: ownResetAt, attempts };
+    const decision = this.callbacks.onGeminiLimited?.(ownResetAt, this.meta.id, activeGeminiModel)
+      ?? { retryAt: ownResetAt, switchedTo: null, why: 'single-account' };
     this.consecutiveRetries = attempts;
-    this.pending = { text: message, retryAt, attempts };
+    this.pending = { text: message, retryAt: decision.retryAt, attempts };
     this.persistPending();
     this.callbacks.log(
-      `session ${this.meta.id} Gemini quota used up; retry #${attempts} at ${new Date(retryAt).toISOString()} ` +
-        `(${reported !== null && reported > now ? 'quota report' : named !== null ? 'error message' : 'fallback'})`,
+      `session ${this.meta.id} Gemini quota used up; retry #${attempts} at ${new Date(decision.retryAt).toISOString()} ` +
+        `(${reported !== null && reported > now ? 'quota report' : named !== null ? 'error message' : 'fallback'}` +
+        `${decision.switchedTo ? `, switched to ${decision.switchedTo}` : ''})`,
     );
+    const detail = decision.switchedTo
+      ? `Gemini's quota is used up. Switched to Google account "${decision.switchedTo}" and continuing — you don't need to come back.`
+      : decision.why === 'all-limited'
+        ? `Gemini's quota is used up across all Google accounts. Waiting until ${new Date(decision.retryAt).toISOString()}, then continuing automatically.`
+        : decision.why === 'cooldown'
+          ? `Gemini's quota is used up. Another switch just happened, retrying at ${new Date(decision.retryAt).toISOString()}.`
+          : decision.why === 'cooldown-limited'
+            ? `Gemini's quota is used up on this Google account too. Waiting for the switch to settle, then trying another at ${new Date(decision.retryAt).toISOString()}.`
+            : `Gemini's quota is used up. Waiting until ${new Date(decision.retryAt).toISOString()}, then continuing automatically.`;
     this.appendEvent({
       type: 'status',
       status: 'error',
-      detail: `Gemini's quota is used up. Waiting until ${new Date(retryAt).toISOString()}, then continuing automatically.`,
-      ...(offerClaude ? { action: 'claude' as const } : {}),
+      detail,
+      ...(!decision.switchedTo && offerClaude ? { action: 'claude' as const } : {}),
     });
     this.scheduleRetry();
   }
@@ -1437,7 +1496,11 @@ export class DaemonSession {
     // Whatever the outcome, nothing is parked after this: stop asking.
     this.stopStatusWatch();
     this.namedIncident = null;
-    const switched = this.engine === 'claude' ? this.callbacks.beforeRetry(this.meta.id) : null;
+    const activeGeminiModel = this.gemini?.currentModel ?? (this.meta.geminiModel ? splitGeminiModelId(this.meta.geminiModel).model : undefined);
+    const switched =
+      this.engine === 'gemini'
+        ? (this.callbacks.beforeGeminiRetry?.(this.meta.id, activeGeminiModel) ?? null)
+        : this.callbacks.beforeRetry(this.meta.id);
     this.callbacks.log(
       `session ${this.meta.id} sending "${RESUME_MESSAGE}" (attempt ${pending.attempts}` +
         `${switched ? `, on account ${switched}` : ''})`,
@@ -1513,9 +1576,8 @@ export class DaemonSession {
    *
    * @returns true when a turn was queued.
    */
-  parkForAccountSwitch(retryAt: number, account: string | null, reason: string): boolean {
-    // A Claude account change does not touch a turn running on Gemini.
-    if (this.engine === 'gemini') return false;
+  parkForAccountSwitch(retryAt: number, account: string | null, reason: string, forEngine: Engine = 'claude'): boolean {
+    if (this.engine !== forEngine) return false;
     if (!this.busy) return false;
     if (this.pending) return true; // the session that was refused, already queued
     this.pending = { text: 'account switch', retryAt, attempts: 0 };
@@ -1838,6 +1900,16 @@ export class DaemonSession {
     this.liveAgents.clear();
     this.boardCalls.clear();
     this.callbacks.onActivity?.(this.meta.id);
+  }
+
+  /**
+   * Tear down the live Antigravity process only — the session stays alive so the
+   * next turn spawns a fresh `agy acp` under the new Gemini account.
+   */
+  disposeGemini(): void {
+    const g = this.gemini;
+    this.gemini = null;
+    void g?.stop();
   }
 
   /**

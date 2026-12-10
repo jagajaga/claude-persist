@@ -1,4 +1,4 @@
-import type { AccountInfo } from '@claude-persist/shared';
+import type { RotatableAccount } from './rotation.js';
 
 /**
  * After a sign-in: make the account just signed in the active one, or leave
@@ -12,9 +12,9 @@ import type { AccountInfo } from '@claude-persist/shared';
  * failing. A spare account repaired in the background is simply usable again,
  * for rotation to pick up when it needs it.
  */
-export function shouldActivateAfterSignIn(accounts: AccountInfo[], signedIn: string | null): boolean {
+export function shouldActivateAfterSignIn(accounts: RotatableAccount[], signedIn: string | null): boolean {
   const active = accounts.find((a) => a.active);
   if (!active) return true;
   if (active.configDir === signedIn) return false;
-  return !active.signedIn || active.loginExpired;
+  return !active.signedIn || active.loginExpired === true;
 }

@@ -2954,3 +2954,172 @@ test('a chat moving between engines says so in the thread', () => {
   const notes = [...h.document.querySelectorAll('.engine-move')].map((n: DomNode) => n.textContent);
   assert.deepEqual(notes, ['Now on Gemini.']);
 });
+
+// ---------- Gemini accounts, quota labels, and inline sign-in card -----------
+
+function findMenuRow(h: Harness, substring: string): DomNode {
+  return [...h.document.querySelectorAll('.model-menu .menu-item')].find((el: DomNode) =>
+    (el.textContent ?? '').includes(substring),
+  );
+}
+
+test('Engine section shows Gemini quota when ready and inline Sign in when installed but unsigned', () => {
+  const unsigned = createHarness('gemini-engine-unsigned');
+  unsigned.send({ type: 'gemini', ready: false, installed: true, models: [] });
+  sendInfo(unsigned, { engine: 'claude' });
+  openModelMenu(unsigned);
+  const signInRow = findMenuRow(unsigned, 'Gemini — not signed in');
+  assert.ok(signInRow, 'installed unsigned Gemini offers direct sign-in in Engine menu');
+  signInRow.dispatchEvent(new unsigned.window.MouseEvent('click', { bubbles: true }));
+  assert.deepEqual(plain(unsigned.posted.find((m) => m.type === 'addGeminiAccount')), { type: 'addGeminiAccount' });
+
+  const signed = createHarness('gemini-engine-signed');
+  signed.send({
+    type: 'gemini',
+    ready: true,
+    installed: true,
+    models: GEMINI_MODELS,
+    quotaLabel: '7d 100% left',
+    exhausted: false,
+  });
+  sendInfo(signed, { engine: 'gemini' });
+  openModelMenu(signed);
+  const readyRow = findMenuRow(signed, 'Gemini · 7d 100% left');
+  assert.ok(readyRow, 'ready Gemini displays tightest quota beside Engine entry');
+});
+
+test('Gemini account section lists Google accounts, per-chat vs global switching, and add action', () => {
+  const h = createHarness('gemini-accounts-menu');
+  h.send({
+    type: 'gemini',
+    ready: true,
+    installed: true,
+    models: GEMINI_MODELS,
+    quotaLabel: '7d 90% left',
+  });
+  h.send({
+    type: 'geminiAccounts',
+    accounts: [
+      {
+        name: 'default',
+        configDir: null,
+        active: true,
+        signedIn: true,
+        email: 'one@example.com',
+        usageLabel: '7d 90% left',
+        exhausted: false,
+      },
+      {
+        name: 'work',
+        configDir: '/home/u/.gemini-accounts/work',
+        active: false,
+        signedIn: true,
+        email: 'work@example.com',
+        usageLabel: '7d 50% left · 1h ago',
+        exhausted: false,
+      },
+    ],
+  });
+  sendInfo(h, {
+    engine: 'gemini',
+    geminiAccount: 'default',
+    geminiAccountDir: null,
+  });
+
+  openModelMenu(h);
+  assert.ok(menuTitles(h).includes('Account for this chat'));
+  const defaultRow = findMenuRow(h, 'defaultone@example.com');
+  const workRow = findMenuRow(h, 'workwork@example.com');
+  const everyChatRow = findMenuRow(h, 'Every chat on default');
+  const addRow = findMenuRow(h, 'Log in to another Google account');
+  assert.ok(defaultRow && workRow && everyChatRow && addRow);
+  assert.equal(ticked(h).some((t) => t.includes('defaultone@example.com')), true);
+
+  // Switch only this chat to work
+  workRow.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+  assert.deepEqual(
+    plain(h.posted.find((m) => m.type === 'setSessionGeminiAccount')),
+    { type: 'setSessionGeminiAccount', configDir: '/home/u/.gemini-accounts/work' },
+  );
+
+  // Push update reflects new chatGeminiAccount in menu tick
+  h.send({
+    type: 'chatGeminiAccount',
+    account: 'work',
+    accountDir: '/home/u/.gemini-accounts/work',
+  });
+  openModelMenu(h);
+  assert.ok(ticked(h).some((t) => t.includes('workwork@example.com')));
+
+  // Make work the global default for every chat
+  const everyWork = findMenuRow(h, 'Every chat on work');
+  assert.ok(everyWork);
+  everyWork.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+  assert.deepEqual(
+    plain(h.posted.find((m) => m.type === 'setGeminiAccount')),
+    { type: 'setGeminiAccount', configDir: '/home/u/.gemini-accounts/work' },
+  );
+
+  // Add another Google account triggers addGeminiAccount
+  openModelMenu(h);
+  findMenuRow(h, 'Log in to another Google account').dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+  assert.ok(h.posted.some((m) => m.type === 'addGeminiAccount'));
+});
+
+test('inline Gemini login card submits and cancels with engine: gemini', () => {
+  const h = createHarness('gemini-inline-login');
+  h.send({
+    type: 'loginPrompt',
+    engine: 'gemini',
+    loginId: 'gem-login-1',
+    name: 'work',
+    url: 'https://accounts.google.com/o/oauth2/v2/auth?x=1',
+  });
+
+  const title = h.document.querySelector('.login-title')?.textContent ?? '';
+  assert.match(title, /Gemini "work"/);
+  const input = h.document.querySelector('.login-input');
+  const submit = h.document.querySelector('.login-submit');
+  input.value = 'http://localhost:9999/callback?code=abc';
+  submit.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+  assert.deepEqual(
+    plain(h.posted.find((m) => m.type === 'loginCode')),
+    { type: 'loginCode', loginId: 'gem-login-1', code: 'http://localhost:9999/callback?code=abc', engine: 'gemini' },
+  );
+
+  // Opening a fresh prompt and clicking Cancel posts loginCancel with engine: gemini
+  h.send({
+    type: 'loginPrompt',
+    engine: 'gemini',
+    loginId: 'gem-login-2',
+    name: 'default',
+    url: 'https://accounts.google.com/o/oauth2/v2/auth?x=2',
+  });
+  const cancel = h.document.querySelector('.login-cancel');
+  cancel.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+  assert.deepEqual(
+    plain(h.posted.find((m) => m.type === 'loginCancel')),
+    { type: 'loginCancel', loginId: 'gem-login-2', engine: 'gemini' },
+  );
+  assert.equal(h.document.querySelector('.login-card'), null);
+});
+
+test('a chat on Gemini never shows its Claude account ticked among the Google accounts', () => {
+  // An older server sends `account` (Claude) and no `geminiAccount`: the Google
+  // list must fall back to the server-wide active tick, not borrow the Claude name.
+  const h = createHarness('gemini-accounts-no-claude-borrow');
+  h.send({ type: 'gemini', ready: true, installed: true, models: GEMINI_MODELS });
+  h.send({
+    type: 'geminiAccounts',
+    accounts: [
+      { name: 'default', configDir: null, active: false, signedIn: true, email: 'one@example.com' },
+      { name: 'work', configDir: '/home/u/.gemini-accounts/work', active: true, signedIn: true, email: 'two@example.com' },
+    ],
+  });
+  sendInfo(h, { engine: 'gemini', account: 'default', accountDir: null });
+  openModelMenu(h);
+  assert.ok(menuTitles(h).includes('Account'), 'no per-chat Google account known: the server-wide list');
+  const tickedRows = ticked(h);
+  assert.ok(tickedRows.some((t) => t.includes('worktwo@example.com')));
+  assert.ok(!tickedRows.some((t) => t.includes('defaultone@example.com')));
+});

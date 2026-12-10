@@ -1,4 +1,4 @@
-import type { RateLimitWindowKind } from '@claude-persist/shared';
+import type { GeminiQuota, RateLimitWindowKind } from '@claude-persist/shared';
 
 /**
  * No `vscode` import here — this module is unit tested directly (see
@@ -256,4 +256,69 @@ export function formatAge(at: number, now: number): string {
   const hours = Math.round(minutes / 60);
   if (hours < 24) return `${hours}h ago`;
   return `${Math.round(hours / 24)}d ago`;
+}
+
+/** "Five Hour Limit" -> "5h", "Weekly Limit" -> "7d", mirroring Claude's window labels. */
+export function geminiWindowLabel(window: string): string {
+  const w = window.trim().toLowerCase().replace(/\s+limit$/, '').trim();
+  switch (w) {
+    case 'five hour':
+    case '5 hour':
+    case '5h':
+      return '5h';
+    case 'weekly':
+    case 'seven day':
+    case '7 day':
+    case '7d':
+      return '7d';
+    case 'daily':
+    case 'day':
+      return '1d';
+    default:
+      return window.trim() || 'quota';
+  }
+}
+
+/**
+ * The Gemini-models quota nearest running out, or null when none are reported.
+ *
+ * Antigravity also reports a "Claude and GPT models" bucket. A label beside
+ * "Gemini" that read 0% because that other bucket ran dry would say Gemini is
+ * out when it is not, so the other buckets count only when no Gemini bucket is
+ * reported at all.
+ */
+export function tightestGeminiQuota(quotas: ReadonlyArray<GeminiQuota> | null | undefined): GeminiQuota | null {
+  if (!quotas || quotas.length === 0) return null;
+  const gemini = quotas.filter((q) => /gemini/i.test(q.group));
+  const pool = gemini.length ? gemini : quotas;
+  let best = pool[0];
+  for (let i = 1; i < pool.length; i++) {
+    if (pool[i].remaining < best.remaining) best = pool[i];
+  }
+  return best;
+}
+
+/** Short label like "7d 100% left" or "5h 49% left" for the tightest Gemini quota. */
+export function formatGeminiQuotaCompact(quotas: ReadonlyArray<GeminiQuota> | null | undefined): string | null {
+  const q = tightestGeminiQuota(quotas);
+  if (!q) return null;
+  const left = Math.round(Math.max(0, Math.min(100, q.remaining)));
+  return `${geminiWindowLabel(q.window)} ${left}% left`;
+}
+
+/** True when any reported Gemini quota is at 0% left. */
+export function isGeminiQuotaExhausted(quotas: ReadonlyArray<GeminiQuota> | null | undefined): boolean {
+  const q = tightestGeminiQuota(quotas);
+  return !!q && Math.round(Math.max(0, Math.min(100, q.remaining))) <= 0;
+}
+
+/** Short quota label beside a Gemini account in the picker, carrying age when inactive. */
+export function formatGeminiAccountUsage(
+  reading: { quotas: GeminiQuota[]; at: number } | null | undefined,
+  now: number,
+  isActive: boolean,
+): string | null {
+  const label = formatGeminiQuotaCompact(reading?.quotas);
+  if (!label || !reading) return null;
+  return isActive ? label : `${label} · ${formatAge(reading.at, now)}`;
 }

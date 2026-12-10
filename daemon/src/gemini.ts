@@ -11,6 +11,9 @@ import { randomUUID } from 'node:crypto';
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import type { EffortLevel, EngineModel, GeminiQuota, GeminiStatus } from '@claude-persist/shared';
 import type { AcpCommand } from './acp.js';
+import { DEFAULT_ACCOUNT_NAME } from './accounts.js';
+import { geminiAccountEmail, shareGeminiConfig } from './geminiAccounts.js';
+import { accountKey } from './rotation.js';
 
 /** How long `agy usage` is believed. It is a network call to Google. */
 export const GEMINI_STATUS_TTL_MS = 5 * 60_000;
@@ -41,10 +44,21 @@ export function agyBinary(env: NodeJS.ProcessEnv = process.env, home = os.homedi
   return null;
 }
 
-/** `agy acp`, ready to spawn; null when agy is not installed. */
-export function agyAcpCommand(): AcpCommand | null {
-  const bin = agyBinary();
-  return bin ? { cmd: bin, args: ['acp'] } : null;
+/** `agy acp` (optionally isolated to `--gemini-dir`), ready to spawn; null when agy is not installed. */
+export function agyAcpCommand(configDir: string | null = null, bin: string | null = agyBinary()): AcpCommand | null {
+  if (!bin) return null;
+  return { cmd: bin, args: ['acp', ...geminiDirArgs(configDir)] };
+}
+
+/**
+ * How a named Google account is kept apart: `--gemini-dir <dir>` moves all of
+ * agy's state, `antigravity-cli/` and its OAuth token included, under that
+ * folder (checked against agy 1.5.28: an empty dir answers session/new with
+ * "Authentication required" even while ~/.gemini is signed in). The default
+ * account passes nothing, so agy uses ~/.gemini as it always has.
+ */
+export function geminiDirArgs(configDir: string | null): string[] {
+  return configDir ? ['--gemini-dir', configDir] : [];
 }
 
 /**
@@ -135,21 +149,34 @@ export function parseModels(text: string): EngineModel[] {
 
 /** The signed-in Google account, from the file Antigravity keeps it in. */
 export function geminiEmail(home = os.homedir()): string | null {
-  try {
-    const raw = JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'google_accounts.json'), 'utf8')) as { active?: unknown };
-    return typeof raw.active === 'string' && raw.active ? raw.active : null;
-  } catch {
-    return null;
-  }
+  return geminiAccountEmail(null, path.join(home, '.gemini'));
 }
 
 /** Run agy with these arguments; its output and whether it succeeded. */
-export type AgyRunner = (args: string[]) => Promise<{ ok: boolean; stdout: string }>;
+export type AgyRunner = (args: string[], opts?: { configDir?: string | null }) => Promise<{ ok: boolean; stdout: string }>;
 
+/**
+ * Run `agy` subcommands (`usage`, `models`) with a thin wrapper HOME containing
+ * only `.gemini -> configDir` when `configDir` is non-null, because those
+ * subcommands have no `--gemini-dir` flag while `agy acp` does.
+ */
 export function runAgy(bin: string): AgyRunner {
-  return (args) =>
+  return (args, opts) =>
     new Promise((resolve) => {
-      execFile(bin, args, { timeout: CLI_TIMEOUT_MS, cwd: os.homedir(), maxBuffer: 1 << 20 }, (err, stdout) => {
+      let wrapperHome: string | null = null;
+      let env = process.env;
+      if (opts?.configDir) {
+        try {
+          wrapperHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cp-agy-home-'));
+          fs.symlinkSync(opts.configDir, path.join(wrapperHome, '.gemini'), 'dir');
+          env = { ...process.env, HOME: wrapperHome };
+        } catch {
+          if (wrapperHome) fs.rmSync(wrapperHome, { recursive: true, force: true });
+          wrapperHome = null;
+        }
+      }
+      execFile(bin, args, { timeout: CLI_TIMEOUT_MS, cwd: os.homedir(), maxBuffer: 1 << 20, env }, (err, stdout) => {
+        if (wrapperHome) fs.rmSync(wrapperHome, { recursive: true, force: true });
         resolve({ ok: !err, stdout: String(stdout ?? '') });
       });
     });
@@ -158,54 +185,71 @@ export function runAgy(bin: string): AgyRunner {
 /**
  * Antigravity's state, read through agy itself and believed for a few
  * minutes. `agy usage` doubles as the sign-in check: it refuses ("Please sign
- * in") when there is no login.
+ * in") when there is no login. Tracks state per Gemini account (`configDir`).
  */
 export class GeminiState {
-  private status: GeminiStatus | null = null;
-  private reading: Promise<GeminiStatus> | null = null;
+  private readonly byAccount = new Map<string, GeminiStatus>();
+  private readonly readingByAccount = new Map<string, Promise<GeminiStatus>>();
   private models: EngineModel[] | null = null;
 
   constructor(
     private readonly bin: () => string | null,
     private readonly run: (bin: string) => AgyRunner = runAgy,
-    private readonly email: () => string | null = () => geminiEmail(),
+    private readonly email: (configDir: string | null) => string | null = (configDir) => geminiAccountEmail(configDir),
     private readonly now: () => number = Date.now,
   ) {}
 
-  /** What is known now, without asking: for decisions that cannot wait. */
+  /** What is known now for the default account (or `configDir`), without asking. */
   get cached(): GeminiStatus | null {
-    return this.status;
+    return this.cachedFor(null);
   }
 
-  /** Installed and signed in, as last read. */
+  cachedFor(configDir: string | null): GeminiStatus | null {
+    return this.byAccount.get(accountKey(configDir)) ?? null;
+  }
+
+  /** Installed and signed in on any known (or default) account, as last read. */
   get available(): boolean {
-    return !!this.status?.installed && this.status.signedIn;
+    for (const st of this.byAccount.values()) {
+      if (st.installed && st.signedIn) return true;
+    }
+    return false;
   }
 
-  forget(): void {
-    this.status = null;
+  forget(configDir?: string | null): void {
+    if (configDir === undefined) this.byAccount.clear();
+    else this.byAccount.delete(accountKey(configDir));
   }
 
   read(force = false): Promise<GeminiStatus> {
-    if (!force && this.status && this.status.at !== null && this.now() - this.status.at < GEMINI_STATUS_TTL_MS) {
-      return Promise.resolve(this.status);
+    return this.readFor(null, force);
+  }
+
+  readFor(configDir: string | null, force = false): Promise<GeminiStatus> {
+    const key = accountKey(configDir);
+    const cached = this.byAccount.get(key);
+    if (!force && cached && cached.at !== null && this.now() - cached.at < GEMINI_STATUS_TTL_MS) {
+      return Promise.resolve(cached);
     }
-    if (this.reading) return this.reading;
-    this.reading = (async () => {
+    const inflight = this.readingByAccount.get(key);
+    if (inflight) return inflight;
+    const p = (async () => {
       const bin = this.bin();
       let status: GeminiStatus;
       if (!bin) status = { installed: false, signedIn: false, email: null, quotas: [], at: this.now() };
       else {
-        const { ok, stdout } = await this.run(bin)(['usage']);
+        const runner = this.run(bin);
+        const { ok, stdout } = configDir ? await runner(['usage'], { configDir }) : await runner(['usage']);
         const quotas = ok ? parseUsage(stdout) : [];
-        status = { installed: true, signedIn: ok, email: ok ? this.email() : null, quotas, at: this.now() };
+        status = { installed: true, signedIn: ok, email: ok ? this.email(configDir) : null, quotas, at: this.now() };
       }
-      this.status = status;
+      this.byAccount.set(key, status);
       return status;
     })().finally(() => {
-      this.reading = null;
+      this.readingByAccount.delete(key);
     });
-    return this.reading;
+    this.readingByAccount.set(key, p);
+    return p;
   }
 
   /** The last model list read or heard from a session, without running `agy`. */
@@ -221,11 +265,12 @@ export class GeminiState {
     return changed;
   }
 
-  async listModels(): Promise<EngineModel[]> {
+  async listModels(configDir: string | null = null): Promise<EngineModel[]> {
     if (this.models) return this.models;
     const bin = this.bin();
     if (!bin) throw new Error('Antigravity (agy) is not installed on this server.');
-    const { ok, stdout } = await this.run(bin)(['models']);
+    const runner = this.run(bin);
+    const { ok, stdout } = configDir ? await runner(['models'], { configDir }) : await runner(['models']);
     if (!ok) throw new Error('Antigravity is not signed in. Sign in to Google first.');
     const models = parseModels(stdout);
     if (models.length) this.models = models;
@@ -247,6 +292,8 @@ export function extractGoogleUrl(output: string): string | null {
 }
 
 interface PendingLogin {
+  name: string;
+  configDir: string | null;
   child: ChildProcessWithoutNullStreams;
   output: string;
   exited: boolean;
@@ -255,7 +302,7 @@ interface PendingLogin {
 }
 
 /**
- * `agy acp --login`, driven over pipes.
+ * `agy acp --login`, driven over pipes (optionally isolated to `--gemini-dir`).
  *
  * No terminal needed: agy prints the link and reads the code (or the address
  * the browser landed on) from stdin whether or not stdin is a TTY -- checked
@@ -269,16 +316,31 @@ export class GeminiLogins {
   constructor(
     private readonly bin: () => string | null,
     private readonly log: (message: string) => void,
-    private readonly spawnLogin: (bin: string) => ChildProcessWithoutNullStreams = (bin) =>
-      spawn(bin, ['acp', '--login'], { cwd: os.homedir(), stdio: ['pipe', 'pipe', 'pipe'] }),
+    private readonly spawnLogin: (bin: string, configDir: string | null) => ChildProcessWithoutNullStreams = (bin, configDir) =>
+      spawn(bin, ['acp', '--login', ...geminiDirArgs(configDir)], {
+        cwd: os.homedir(),
+        stdio: ['pipe', 'pipe', 'pipe'],
+      }),
+    private readonly dirs: { geminiDir: string; accountsDir: string } = {
+      geminiDir: path.join(os.homedir(), '.gemini'),
+      accountsDir: path.join(os.homedir(), '.gemini-accounts'),
+    },
   ) {}
 
-  start(): Promise<{ loginId: string; url: string }> {
+  start(name: string = DEFAULT_ACCOUNT_NAME): Promise<{ loginId: string; url: string }> {
     const bin = this.bin();
     if (!bin) return Promise.reject(new Error('Antigravity (agy) is not installed on this server.'));
+    if (!/^[a-z0-9-]+$/.test(name)) {
+      return Promise.reject(new Error('Account name may use lowercase letters, digits and hyphens only'));
+    }
+    const configDir = name === DEFAULT_ACCOUNT_NAME ? null : path.join(this.dirs.accountsDir, name);
+    fs.mkdirSync(configDir ?? this.dirs.geminiDir, { recursive: true });
+    if (configDir) shareGeminiConfig(this.dirs.geminiDir, this.dirs.accountsDir, this.log);
     const loginId = randomUUID();
-    const child = this.spawnLogin(bin);
+    const child = this.spawnLogin(bin, configDir);
     const entry: PendingLogin = {
+      name,
+      configDir,
       child,
       output: '',
       exited: false,
@@ -300,7 +362,7 @@ export class GeminiLogins {
     child.on('error', () => {
       entry.exited = true;
     });
-    this.log(`gemini login ${loginId} started`);
+    this.log(`gemini login ${loginId} (${name}) started`);
     return new Promise((resolve, reject) => {
       const started = Date.now();
       const poll = setInterval(() => {
@@ -317,8 +379,8 @@ export class GeminiLogins {
     });
   }
 
-  /** Send the code; resolves once agy says it is signed in, rejects when it refuses. */
-  finish(loginId: string, code: string): Promise<void> {
+  /** Send the code; resolves with `{ name, configDir }` once agy says it is signed in, rejects when it refuses. */
+  finish(loginId: string, code: string): Promise<{ name: string; configDir: string | null }> {
     const entry = this.pending.get(loginId);
     if (!entry) return Promise.reject(new Error('This sign-in has expired. Start again.'));
     const answer = code.replace(/\s+/g, '');
@@ -332,12 +394,13 @@ export class GeminiLogins {
         if (/Logged in as/i.test(said) || (entry.exited && entry.code === 0)) {
           clearInterval(poll);
           this.done(loginId);
-          this.log(`gemini login ${loginId} signed in`);
-          resolve();
+          if (entry.configDir) shareGeminiConfig(this.dirs.geminiDir, this.dirs.accountsDir, this.log);
+          this.log(`gemini login ${loginId} (${entry.name}) signed in`);
+          resolve({ name: entry.name, configDir: entry.configDir });
         } else if (/couldn't log in|login cancelled|error/i.test(said) || entry.exited || Date.now() - started > EXCHANGE_TIMEOUT_MS) {
           clearInterval(poll);
           this.cancel(loginId);
-          this.log(`gemini login ${loginId} refused`);
+          this.log(`gemini login ${loginId} (${entry.name}) refused`);
           reject(new Error('Google refused that code. Start the sign-in again and paste the new code.'));
         }
       }, 100);
@@ -365,6 +428,33 @@ export class GeminiLogins {
   }
 }
 
+/** Which Antigravity quota bucket a model draws from. */
+export function geminiQuotaBucket(model?: string): 'claude' | 'gemini' {
+  return model && isAntigravityClaudeModel(model) ? 'claude' : 'gemini';
+}
+
+/** Quotas in [quotas] belonging to [model]'s bucket. */
+export function relevantGeminiQuotas(quotas: GeminiQuota[], model?: string): GeminiQuota[] {
+  const match = geminiQuotaBucket(model) === 'claude' ? /claude/i : /gemini/i;
+  return quotas.filter((q) => match.test(q.group));
+}
+
+/**
+ * Whether an account's cached quotas show room (> 0% remaining, or a 0% limit
+ * whose reset time has already passed) for [model]'s quota bucket. Unknown /
+ * unread quotas are treated as having room until proven otherwise.
+ */
+export function geminiAccountHasRoom(
+  quotas: GeminiQuota[] | null | undefined,
+  now: number,
+  model?: string,
+): boolean {
+  if (!quotas || quotas.length === 0) return true;
+  const rel = relevantGeminiQuotas(quotas, model);
+  if (rel.length === 0) return true;
+  return !rel.some((q) => q.remaining <= 0 && (q.resetsAt === null || q.resetsAt > now));
+}
+
 /**
  * When Antigravity's used-up quota comes back: the latest reset among the
  * quotas for this model's bucket at 0% left (Claude models on Antigravity use
@@ -372,7 +462,8 @@ export class GeminiLogins {
  * or null when none is at 0 or the report gives no time.
  */
 export function geminiQuotaBack(quotas: GeminiQuota[], now: number, model?: string): number | null {
-  const match = model && isAntigravityClaudeModel(model) ? /claude/i : /gemini/i;
-  const spent = quotas.filter((q) => match.test(q.group) && q.remaining <= 0 && q.resetsAt !== null && q.resetsAt > now);
+  const spent = relevantGeminiQuotas(quotas, model).filter(
+    (q) => q.remaining <= 0 && q.resetsAt !== null && q.resetsAt > now,
+  );
   return spent.length ? Math.max(...spent.map((q) => q.resetsAt as number)) : null;
 }

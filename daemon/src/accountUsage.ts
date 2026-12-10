@@ -9,7 +9,7 @@
 // attached is useful; a stale number pretending to be current is not.
 import fs from 'node:fs';
 import path from 'node:path';
-import type { RateLimits } from '@claude-persist/shared';
+import type { GeminiQuota, RateLimits } from '@claude-persist/shared';
 import { baseDir } from './paths.js';
 
 export interface AccountReading {
@@ -18,18 +18,29 @@ export interface AccountReading {
   at: number;
 }
 
+export interface GeminiUsageReading {
+  quotas: GeminiQuota[];
+  /** Epoch ms this reading was taken. */
+  at: number;
+}
+
 const FILE = path.join(baseDir, 'account-usage.json');
+const GEMINI_FILE = path.join(baseDir, 'gemini-usage.json');
 
-export class AccountUsageStore {
-  private readings = new Map<string, AccountReading>();
+/** Persisted per-account reading cache keyed by accountKey(configDir). */
+export class UsageCache<R extends { at: number }> {
+  private readings = new Map<string, R>();
 
-  constructor(private readonly file: string = FILE) {
+  constructor(
+    private readonly file: string,
+    private readonly payloadOf: (reading: R) => unknown,
+  ) {
     this.load();
   }
 
   private load(): void {
     try {
-      const raw = JSON.parse(fs.readFileSync(this.file, 'utf8')) as Record<string, AccountReading>;
+      const raw = JSON.parse(fs.readFileSync(this.file, 'utf8')) as Record<string, R>;
       for (const [key, reading] of Object.entries(raw ?? {})) {
         if (reading && typeof reading.at === 'number') this.readings.set(key, reading);
       }
@@ -47,21 +58,36 @@ export class AccountUsageStore {
     }
   }
 
-  get(key: string): AccountReading | undefined {
+  get(key: string): R | undefined {
     return this.readings.get(key);
   }
 
-  /**
-   * Record a reading for an account.
-   *
-   * @returns true when this actually changed what we would show, so the caller
-   * can avoid broadcasting an identical account list after every turn.
-   */
-  record(key: string, windows: RateLimits, now = Date.now()): boolean {
+  /** Record a reading; returns true when the payload actually changed. */
+  recordReading(key: string, reading: R): boolean {
     const previous = this.readings.get(key);
-    this.readings.set(key, { windows, at: now });
-    const changed = JSON.stringify(previous?.windows ?? null) !== JSON.stringify(windows);
+    this.readings.set(key, reading);
+    const changed = JSON.stringify(previous ? this.payloadOf(previous) : null) !== JSON.stringify(this.payloadOf(reading));
     if (changed) this.persist();
     return changed;
+  }
+}
+
+export class AccountUsageStore extends UsageCache<AccountReading> {
+  constructor(file: string = FILE) {
+    super(file, (r) => r.windows);
+  }
+
+  record(key: string, windows: RateLimits, now = Date.now()): boolean {
+    return this.recordReading(key, { windows, at: now });
+  }
+}
+
+export class GeminiUsageStore extends UsageCache<GeminiUsageReading> {
+  constructor(file: string = GEMINI_FILE) {
+    super(file, (r) => r.quotas);
+  }
+
+  record(key: string, quotas: GeminiQuota[], now = Date.now()): boolean {
+    return this.recordReading(key, { quotas, at: now });
   }
 }

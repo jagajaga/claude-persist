@@ -1094,6 +1094,21 @@ button.secondary {
   color: var(--vscode-descriptionForeground);
   white-space: nowrap;
 }
+/* The Google login beside a Gemini account's name. It shrinks first, with an
+   ellipsis, so a long address never pushes the quota reading out of the menu. */
+.account-email {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 0.9em;
+  color: var(--vscode-descriptionForeground);
+}
+.menu-item:has(.account-email) .account-usage { flex: none; }
+.model-menu { max-width: calc(100vw - 36px); }
+/* A quota at 0% left: the reading that explains why this account is skipped. */
+.menu-item.quota-exhausted,
+.account-usage.quota-exhausted { color: var(--vscode-errorForeground, #f14c4c); }
 
 /* The one-click fix offered inside an error notice. Sits under the text rather
    than beside it: the message is usually two lines on a phone. */

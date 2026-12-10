@@ -1294,8 +1294,9 @@
    */
   function renderEmptyState() {
     if (threadEl.childElementCount) return;
+    const isGemini = chatEngine === 'gemini';
     const box = el('div', 'empty-state');
-    box.appendChild(el('div', 'empty-title', 'Ask Claude anything about this folder.'));
+    box.appendChild(el('div', 'empty-title', `Ask ${isGemini ? 'Gemini' : 'Claude'} anything about this folder.`));
     box.appendChild(
       el(
         'div',
@@ -1304,8 +1305,14 @@
           'or lose the connection and the turn keeps going.',
       ),
     );
-    const signIn = el('button', 'empty-action', 'Not signed in to Claude? Add an account');
-    signIn.addEventListener('click', () => vscode.postMessage({ type: 'addAccount' }));
+    const signIn = el(
+      'button',
+      'empty-action',
+      isGemini ? 'Not signed in to Gemini? Add a Google account' : 'Not signed in to Claude? Add an account',
+    );
+    signIn.addEventListener('click', () =>
+      vscode.postMessage({ type: isGemini ? 'addGeminiAccount' : 'addAccount' }),
+    );
     box.appendChild(signIn);
     threadEl.appendChild(box);
   }
@@ -1753,6 +1760,11 @@
   let chatEngine = 'claude';
   /** Antigravity is signed in on the server, so a chat may move to Gemini. */
   let geminiReady = false;
+  /** Antigravity binary is installed on the server (even if not signed in yet). */
+  let geminiInstalled = false;
+  /** Tightest quota summary for the active Gemini account (e.g. "7d 100% left"). */
+  let geminiQuotaLabel = '';
+  let geminiExhausted = false;
   /** Gemini models as Antigravity lists them: [{ value, displayName }]. */
   let geminiModels = [];
   let currentModel = '';
@@ -1760,15 +1772,24 @@
   let activeModel = '';
   let currentEffort = '';
   let accountInfos = [];
+  /** Gemini accounts from server, or null when older server lacks listGeminiAccounts. */
+  let geminiAccountInfos = null;
   /**
    * The account this chat runs on, as the server says: `{ name, dir }`, dir
    * null for the default. Null when the server does not say (older than
    * per-chat accounts), and the menu then keeps the server-wide switch.
    */
   let chatAccount = null;
+  let chatGeminiAccount = null;
   function setChatAccount(info) {
     chatAccount = info && typeof info.account === 'string'
       ? { name: info.account, dir: info.accountDir ?? null }
+      : null;
+  }
+  /** The Google account this chat runs on, from session info (`geminiAccount`); null when the server does not say. */
+  function setChatGeminiAccount(info) {
+    chatGeminiAccount = info && typeof info.geminiAccount === 'string'
+      ? { name: info.geminiAccount, dir: info.geminiAccountDir ?? null }
       : null;
   }
 
@@ -1856,21 +1877,36 @@
     return btn;
   }
 
-  /** Engine choice, offered once Antigravity is signed in (or the chat is already on it). */
+  /** Engine choice, offered once Antigravity is installed/signed in (or the chat is already on it). */
   function renderEngineSection() {
-    if (!geminiReady && chatEngine !== 'gemini') return;
+    if (!geminiReady && !geminiInstalled && chatEngine !== 'gemini') return;
     modelMenu.appendChild(el('div', 'menu-title', 'Engine'));
-    for (const [engine, label] of [['claude', 'Claude'], ['gemini', 'Gemini']]) {
-      modelMenu.appendChild(
-        menuChoice(label, chatEngine === engine, () => {
-          modelMenu.hidden = true;
-          if (engine !== chatEngine) vscode.postMessage({ type: 'setEngine', engine });
-        }),
-      );
+    modelMenu.appendChild(
+      menuChoice('Claude', chatEngine === 'claude', () => {
+        modelMenu.hidden = true;
+        if (chatEngine !== 'claude') vscode.postMessage({ type: 'setEngine', engine: 'claude' });
+      }),
+    );
+    if (!geminiReady && chatEngine !== 'gemini') {
+      const item = menuChoice('Gemini — not signed in', false, () => {
+        modelMenu.hidden = true;
+        vscode.postMessage({ type: 'addGeminiAccount' });
+      });
+      item.classList.add('account-unauthed');
+      item.appendChild(el('span', 'account-usage', 'Sign in…'));
+      modelMenu.appendChild(item);
+      return;
     }
+    const geminiLabel = geminiQuotaLabel ? `Gemini · ${geminiQuotaLabel}` : 'Gemini';
+    const geminiItem = menuChoice(geminiLabel, chatEngine === 'gemini', () => {
+      modelMenu.hidden = true;
+      if (chatEngine !== 'gemini') vscode.postMessage({ type: 'setEngine', engine: 'gemini' });
+    });
+    if (geminiExhausted) geminiItem.classList.add('quota-exhausted');
+    modelMenu.appendChild(geminiItem);
   }
 
-  /** On Gemini: base models and their thinking levels (when the model supports them); no Claude account. */
+  /** On Gemini: base models, their thinking levels (when supported), and Gemini accounts. */
   function renderGeminiModels() {
     modelMenu.appendChild(el('div', 'menu-title', 'Model'));
     const activeLabel = activeModel ? (geminiModels.find((m) => m.value === activeModel)?.displayName || activeModel) : '';
@@ -1911,6 +1947,77 @@
         );
       }
     }
+    if (geminiAccountInfos !== null) {
+      renderAccountSection({
+        accounts: geminiAccountInfos,
+        chatAcc: chatGeminiAccount,
+        showEmail: true,
+        onSetSession: (account) => {
+          vscode.postMessage({ type: 'setSessionGeminiAccount', configDir: account.configDir });
+          chatGeminiAccount = { name: account.name, dir: account.configDir ?? null };
+        },
+        onSetAll: (configDir) => vscode.postMessage({ type: 'setGeminiAccount', configDir }),
+        onAdd: (name) => vscode.postMessage({ type: 'addGeminiAccount', ...(name ? { account: name } : {}) }),
+        addAnotherLabel: 'Log in to another Google account…',
+        addFirstLabel: 'Sign in to Gemini…',
+      });
+    }
+  }
+
+  /** Shared Account section renderer for both Claude and Gemini accounts. */
+  function renderAccountSection(cfg) {
+    const { accounts, chatAcc, showEmail, onSetSession, onSetAll, onAdd, addAnotherLabel, addFirstLabel } = cfg;
+    modelMenu.appendChild(el('div', 'menu-title', chatAcc ? 'Account for this chat' : 'Account'));
+    for (const account of accounts) {
+      const baseName = account.name;
+      const label = account.signedIn === false
+        ? `${baseName} — not signed in`
+        : account.loginExpired
+          ? `${baseName} — login expired`
+          : baseName;
+      const onIt = chatAcc
+        ? (account.configDir ?? null) === chatAcc.dir
+        : account.active;
+      const item = menuChoice(label, onIt, () => {
+        if (chatAcc) onSetSession(account);
+        else onSetAll(account.configDir);
+        modelMenu.hidden = true;
+        if (account.loginExpired) offerRelogin(account, onAdd);
+      });
+      if (account.signedIn === false || account.loginExpired) {
+        item.classList.add('account-unauthed');
+      }
+      // Which Google login a folder holds is the thing you choose by; the
+      // folder name alone ("work") may not say. Dimmed, and the part that gives
+      // way on a narrow panel, so the reading beside it stays whole.
+      if (showEmail && account.email && account.email !== account.name) {
+        const email = el('span', 'account-email', account.email);
+        email.title = account.email;
+        item.appendChild(email);
+      }
+      if (account.usageLabel) {
+        const usageEl = el('span', 'account-usage', account.usageLabel);
+        if (account.exhausted) usageEl.classList.add('quota-exhausted');
+        item.appendChild(usageEl);
+      }
+      modelMenu.appendChild(item);
+    }
+    if (chatAcc && accounts.length > 1) {
+      const everyDir = chatAcc.dir;
+      modelMenu.appendChild(
+        menuChoice(`Every chat on ${chatAcc.name}`, false, () => {
+          onSetAll(everyDir);
+          modelMenu.hidden = true;
+        }),
+      );
+    }
+    const signedInAlready = accounts.some((a) => a.signedIn !== false);
+    modelMenu.appendChild(
+      menuChoice(signedInAlready ? addAnotherLabel : addFirstLabel, false, () => {
+        onAdd();
+        modelMenu.hidden = true;
+      }),
+    );
   }
 
   function renderModelMenu() {
@@ -1965,72 +2072,19 @@
         }),
       );
     }
-    modelMenu.appendChild(el('div', 'menu-title', chatAccount ? 'Account for this chat' : 'Account'));
-    for (const account of accountInfos) {
-      // The default account is always listed, credentials or not: it is the
-      // normal already-logged-in case. On a machine that has never run Claude
-      // Code it was therefore shown ticked and active while every message
-      // failed, with nothing anywhere saying why. Say it here.
-      // An expired login is a third state, and the one that used to be
-      // invisible: the credentials are still on disk, so the row looked
-      // healthy, and picking it switched in silence. You found out from the
-      // next turn failing.
-      const label = account.signedIn === false
-        ? `${account.name} — not signed in`
-        : account.loginExpired
-          ? `${account.name} — login expired`
-          : account.name;
-      // Each chat runs on its own account: tick that one and move only this
-      // chat. The server-wide default is what new chats start on, and ticking
-      // it showed a chat moved elsewhere as still on the default.
-      const onIt = chatAccount
-        ? (account.configDir ?? null) === chatAccount.dir
-        : account.active;
-      const item = menuChoice(label, onIt, () => {
-        if (chatAccount) {
-          vscode.postMessage({ type: 'setSessionAccount', configDir: account.configDir });
-          chatAccount = { name: account.name, dir: account.configDir ?? null };
-        } else {
-          vscode.postMessage({ type: 'setAccount', configDir: account.configDir });
-        }
-        modelMenu.hidden = true;
-        // Switch, because it is what was asked for -- but say so now and offer
-        // the one thing that fixes it, rather than letting the next message
-        // discover it.
-        if (account.loginExpired) offerRelogin(account);
-      });
-      if (account.signedIn === false || account.loginExpired) {
-        item.classList.add('account-unauthed');
-      }
-      // Which window bites first and how full it is, so "which of these has
-      // room" is answerable without switching to find out. Only the active
-      // account's reading is current; the rest carry their age.
-      if (account.usageLabel) {
-        item.appendChild(el('span', 'account-usage', account.usageLabel));
-      }
-      modelMenu.appendChild(item);
-    }
-    // Moving every chat at once is still sometimes what you want: all onto
-    // the account this one is on, which also becomes where new chats start.
-    if (chatAccount && accountInfos.length > 1) {
-      const everyDir = chatAccount.dir;
-      modelMenu.appendChild(
-        menuChoice(`Every chat on ${chatAccount.name}`, false, () => {
-          vscode.postMessage({ type: 'setAccount', configDir: everyDir });
-          modelMenu.hidden = true;
-        }),
-      );
-    }
-    // "another" is wrong when you have none, which is exactly when someone is
-    // hunting for this item: a new user reads it, concludes it is not what they
-    // want, and goes looking for a sign-in that does not exist.
-    const signedInAlready = accountInfos.some((a) => a.signedIn !== false);
-    modelMenu.appendChild(
-      menuChoice(signedInAlready ? 'Log in to another account…' : 'Sign in to Claude…', false, () => {
-        vscode.postMessage({ type: 'addAccount' });
-        modelMenu.hidden = true;
-      }),
-    );
+    renderAccountSection({
+      accounts: accountInfos,
+      chatAcc: chatAccount,
+      showEmail: false,
+      onSetSession: (account) => {
+        vscode.postMessage({ type: 'setSessionAccount', configDir: account.configDir });
+        chatAccount = { name: account.name, dir: account.configDir ?? null };
+      },
+      onSetAll: (configDir) => vscode.postMessage({ type: 'setAccount', configDir }),
+      onAdd: (name) => vscode.postMessage({ type: 'addAccount', ...(name ? { account: name } : {}) }),
+      addAnotherLabel: 'Log in to another account…',
+      addFirstLabel: 'Sign in to Claude…',
+    });
   }
 
   /**
@@ -2040,7 +2094,7 @@
    * find out: rotation already knew this login was dead, so making you send a
    * message to be told is a fact withheld rather than a fact discovered.
    */
-  function offerRelogin(account) {
+  function offerRelogin(account, startAdd) {
     const notice = el(
       'div',
       'meta error relogin',
@@ -2049,7 +2103,8 @@
     const button = el('button', 'notice-action', `Sign in to "${account.name}"`);
     button.addEventListener('click', () => {
       button.disabled = true;
-      vscode.postMessage({ type: 'addAccount', account: account.name });
+      if (startAdd) startAdd(account.name);
+      else vscode.postMessage({ type: 'addAccount', account: account.name });
     });
     notice.appendChild(button);
     threadEl.appendChild(notice);
@@ -2252,10 +2307,17 @@
   let loginCard = null;
   function showLoginPrompt(msg) {
     dismissLoginPrompt();
+    const isGemini = msg.engine === 'gemini';
     const card = el('div', 'login-card');
-    card.appendChild(el('div', 'login-title', `Finish signing in to "${msg.name}"`));
+    card.appendChild(el('div', 'login-title', `Finish signing in to ${isGemini ? 'Gemini ' : ''}"${msg.name}"`));
     const hint = el('div', 'login-hint');
-    hint.appendChild(document.createTextNode('Approve the sign-in in your browser, then paste the code below. '));
+    hint.appendChild(
+      document.createTextNode(
+        isGemini
+          ? 'Approve the Google sign-in in your browser, then paste the code or callback URL below. '
+          : 'Approve the sign-in in your browser, then paste the code below. ',
+      ),
+    );
     const again = el('a', null, 'Open the link again');
     again.href = '#';
     again.addEventListener('click', (ev) => {
@@ -2268,7 +2330,7 @@
     const row = el('div', 'login-row');
     const input = el('input', 'login-input');
     input.type = 'password';
-    input.placeholder = 'Paste the authorization code';
+    input.placeholder = isGemini ? 'Paste the code or callback URL' : 'Paste the authorization code';
     input.autocomplete = 'off';
     const submit = el('button', 'login-submit', 'Sign in');
     const cancel = el('button', 'login-cancel', 'Cancel');
@@ -2288,14 +2350,23 @@
       submit.disabled = true;
       input.disabled = true;
       status.textContent = 'Signing in…';
-      vscode.postMessage({ type: 'loginCode', loginId: msg.loginId, code });
+      vscode.postMessage({
+        type: 'loginCode',
+        loginId: msg.loginId,
+        code,
+        ...(isGemini ? { engine: 'gemini' } : {}),
+      });
     };
     submit.addEventListener('click', send);
     input.addEventListener('keydown', (ev) => {
       if (ev.key === 'Enter') send();
     });
     cancel.addEventListener('click', () => {
-      vscode.postMessage({ type: 'loginCancel', loginId: msg.loginId });
+      vscode.postMessage({
+        type: 'loginCancel',
+        loginId: msg.loginId,
+        ...(isGemini ? { engine: 'gemini' } : {}),
+      });
       dismissLoginPrompt();
     });
 
@@ -2439,6 +2510,7 @@
           chatEngine = msg.info.engine === 'gemini' ? 'gemini' : 'claude';
           if (typeof msg.info.imageCount === 'number') conversationImages = msg.info.imageCount;
           setChatAccount(msg.info);
+          setChatGeminiAccount(msg.info);
           renderPill();
         }
         // Nothing at all in this session: say something rather than showing a
@@ -2516,8 +2588,15 @@
         accountInfos = msg.accounts ?? [];
         if (!modelMenu.hidden) renderModelMenu();
         break;
+      case 'geminiAccounts':
+        geminiAccountInfos = Array.isArray(msg.accounts) ? msg.accounts : [];
+        if (!modelMenu.hidden) renderModelMenu();
+        break;
       case 'gemini':
         geminiReady = msg.ready === true;
+        geminiInstalled = msg.installed === true || geminiReady;
+        geminiQuotaLabel = typeof msg.quotaLabel === 'string' ? msg.quotaLabel : '';
+        geminiExhausted = msg.exhausted === true;
         geminiModels = Array.isArray(msg.models) ? msg.models : [];
         renderPill();
         if (!modelMenu.hidden) renderModelMenu();
@@ -2541,6 +2620,10 @@
       case 'chatAccount':
         // Moved from elsewhere: the phone, another window, or a limit.
         setChatAccount(msg);
+        if (!modelMenu.hidden) renderModelMenu();
+        break;
+      case 'chatGeminiAccount':
+        setChatGeminiAccount({ geminiAccount: msg.account, geminiAccountDir: msg.accountDir });
         if (!modelMenu.hidden) renderModelMenu();
         break;
       case 'branch':

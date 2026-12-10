@@ -25,6 +25,8 @@ import type {
   BoardAgent,
   EngineModel,
   ChatActivity,
+  GeminiAccountInfo,
+  GeminiStatus,
   ModelDescriptor,
   PersistedEvent,
   RateLimits,
@@ -38,13 +40,14 @@ import type {
 import type { HelloResult } from '@claude-persist/shared';
 import { PROTOCOL_VERSION } from '@claude-persist/shared';
 import { NO_CLAUDE_MESSAGE, claudeExecutable } from './claudeExecutable.js';
-import { AccountUsageStore } from './accountUsage.js';
+import { AccountUsageStore, GeminiUsageStore } from './accountUsage.js';
 import { baseDir, boardPath, talkPath, ensureDirs, gatewayPort, gatewayProtect, socketPath, socketIsFile, lockPath, sessionLogPath, logPath, pendingTurnSessionIds, pendingTurnPath } from './paths.js';
 import { releaseLock } from './lock.js';
 import { claimOwnership } from './ownership.js';
 import { Registry } from './registry.js';
 import { DaemonSession } from './session.js';
 import { GEMINI_STATUS_TTL_MS, GeminiLogins, GeminiState, agyAcpCommand, agyBinary, geminiQuotaBack, splitGeminiModelId } from './gemini.js';
+import { GeminiAccountsStore, GeminiRotation, geminiAccountEmail, geminiAccountIdentity, shareGeminiConfig } from './geminiAccounts.js';
 import { fetchOpenIncidents } from './statusPage.js';
 import type { StatusIncident } from './statusPage.js';
 import { importClaudeSession, listClaudeSessions } from './importer.js';
@@ -512,8 +515,132 @@ async function fetchUsageFrom(activeQuery: unknown): Promise<void> {
 
 // ---------- Gemini (Antigravity) -------------------------------------------
 
-const gemini = new GeminiState(() => agyBinary());
-const geminiLogins = new GeminiLogins(() => agyBinary(), logLine);
+const geminiAccountsStore = new GeminiAccountsStore();
+const geminiUsage = new GeminiUsageStore();
+const gemini = new GeminiState(
+  () => agyBinary(),
+  undefined,
+  (configDir) => geminiAccountEmail(configDir, geminiAccountsStore.dirs.geminiDir),
+);
+const geminiLogins = new GeminiLogins(() => agyBinary(), logLine, undefined, geminiAccountsStore.dirs);
+
+const geminiIdentityOf: IdentityOf<GeminiAccountInfo> = (account) =>
+  geminiAccountIdentity(account.configDir, geminiAccountsStore.dirs.geminiDir) ?? accountKey(account.configDir);
+
+let lastGeminiAccountsJson = '';
+
+function geminiAccountsWithUsage(accounts: GeminiAccountInfo[] = geminiAccountsStore.list()): GeminiAccountInfo[] {
+  return withLoginExpiry(accounts, { limited: new Map(), unusable: geminiRotation.unusable, lastSwitchAt: 0 }, geminiIdentityOf).map(
+    (account) => ({
+      ...account,
+      lastUsage: geminiUsage.get(accountKey(account.configDir)) ?? null,
+    }),
+  );
+}
+
+function broadcastGeminiAccounts(accounts: GeminiAccountInfo[] = geminiAccountsStore.list()): void {
+  const withUsage = geminiAccountsWithUsage(accounts);
+  lastGeminiAccountsJson = JSON.stringify(withUsage);
+  broadcastAll({ kind: 'geminiAccounts', accounts: withUsage });
+}
+
+const geminiRotation = new GeminiRotation({
+  accounts: () => geminiAccountsWithUsage(),
+  defaultAccount: () => geminiAccountsStore.active,
+  ownAccount: (id) => registry.get(id)?.geminiAccount,
+  setOwnAccount(sessionId, configDir, name, reason) {
+    const meta = registry.get(sessionId);
+    if (!meta) return;
+    meta.geminiAccount = configDir;
+    registry.save();
+    const session = sessions.get(sessionId);
+    session?.parkForAccountSwitch(Date.now() + SWITCH_SETTLE_MS, name, reason, 'gemini');
+    session?.disposeGemini();
+    broadcastAll({ kind: 'sessions_changed' });
+    logLine(`session ${sessionId} moved to Gemini account ${name} (${reason})`);
+  },
+  identityOf: geminiIdentityOf,
+  switchOnLimit: () => options.switchAccountOnLimit,
+  settleMs: SWITCH_SETTLE_MS,
+});
+const geminiAccountOf = (sessionId: string): string | null => geminiRotation.of(sessionId);
+
+function activateGeminiAccount(configDir: string | null, reason: string): GeminiAccountInfo[] {
+  const accounts = geminiAccountsStore.setActive(configDir);
+  for (const meta of registry.list()) delete meta.geminiAccount;
+  registry.save();
+  geminiRotation.noteGlobalSwitch();
+  const name = accounts.find((a) => a.active)?.name ?? String(configDir);
+  const resumeAt = Date.now() + SWITCH_SETTLE_MS;
+  let carried = 0;
+  for (const session of sessions.values()) {
+    if (session.parkForAccountSwitch(resumeAt, name, reason, 'gemini')) carried++;
+    session.disposeGemini();
+  }
+  if (carried > 0) logLine(`carrying ${carried} running Gemini turn(s) across the switch to ${name}`);
+  const enriched = geminiAccountsWithUsage(accounts);
+  lastGeminiAccountsJson = JSON.stringify(enriched);
+  broadcastAll({ kind: 'geminiAccounts', accounts: enriched });
+  broadcastAll({ kind: 'sessions_changed' });
+  logLine(`switched Gemini to account ${name} (${reason})`);
+  return enriched;
+}
+
+async function readGeminiAccountUsage(configDir: string | null, force = false): Promise<GeminiStatus> {
+  const status = await gemini.readFor(configDir, force);
+  if (status.installed && status.signedIn) {
+    const at = status.at ?? Date.now();
+    geminiUsage.record(accountKey(configDir), status.quotas, at);
+    const id = geminiAccountIdentity(configDir, geminiAccountsStore.dirs.geminiDir) ?? accountKey(configDir);
+    geminiRotation.noteFreshUsage(id, status.quotas, at);
+  }
+  return status;
+}
+
+const GEMINI_TURN_REFRESH_MIN_MS = 60_000;
+
+async function readAllGeminiUsage(force = false): Promise<void> {
+  const accounts = geminiAccountsStore.list().filter((a) => a.signedIn);
+  if (accounts.length === 0) {
+    // Still probe the default directory once so `geminiStatus` knows whether `agy` is installed.
+    await gemini.readFor(geminiAccountsStore.active, force);
+    return;
+  }
+  // Active account first, then the rest (skipping duplicate Google emails).
+  const ordered = [...accounts.filter((a) => a.active), ...accounts.filter((a) => !a.active)];
+  const seen = new Set<string>();
+  let changed = false;
+  for (const account of ordered) {
+    const id = geminiIdentityOf(account);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const status = await gemini.readFor(account.configDir, force);
+    if (status.installed && status.signedIn) {
+      const at = status.at ?? Date.now();
+      if (geminiUsage.record(accountKey(account.configDir), status.quotas, at)) changed = true;
+      geminiRotation.noteFreshUsage(id, status.quotas, at);
+    }
+  }
+  if (changed) broadcastGeminiAccounts();
+}
+
+function pollGeminiAccounts(): void {
+  const { geminiDir, accountsDir } = geminiAccountsStore.dirs;
+  shareGeminiConfig(geminiDir, accountsDir, logLine);
+  const accounts = geminiAccountsWithUsage();
+  if (JSON.stringify(accounts) === lastGeminiAccountsJson) return;
+  lastGeminiAccountsJson = JSON.stringify(accounts);
+  broadcastAll({ kind: 'geminiAccounts', accounts });
+  if (accounts.some((a) => a.signedIn && !a.lastUsage)) void readAllGeminiUsage();
+}
+
+function activeGeminiStatusAccount(): string | null {
+  const list = geminiAccountsStore.list();
+  const active = list.find((a) => a.active);
+  if (active?.signedIn) return active.configDir;
+  return list.find((a) => a.signedIn)?.configDir ?? geminiAccountsStore.active;
+}
+
 let boardMcpPort: number | null = null;
 
 function boardAccess(sessionId: string): BoardAccess {
@@ -532,12 +659,43 @@ const callbacks = {
   onModels(models: unknown[]): void {
     cacheModels(models);
   },
-  geminiCommand: agyAcpCommand,
-  geminiAvailable: (): boolean => gemini.available,
-  geminiQuotaBack(model?: string): number | null {
-    // Read again for next time: the cached report may predate running out.
-    void gemini.read(true).catch(() => undefined);
-    return geminiQuotaBack(gemini.cached?.quotas ?? [], Date.now(), model);
+  geminiCommand: (sessionId?: string) => agyAcpCommand(sessionId ? geminiAccountOf(sessionId) : geminiAccountsStore.active),
+  geminiAvailable: (): boolean => geminiAccountsStore.list().some((a) => a.signedIn) || gemini.available,
+  geminiQuotaBack(model?: string, sessionId?: string): number | null {
+    const dir = sessionId ? geminiAccountOf(sessionId) : geminiAccountsStore.active;
+    void readGeminiAccountUsage(dir, true)
+      .then((st) => {
+        if (st.signedIn) broadcastGeminiAccounts();
+      })
+      .catch(() => undefined);
+    const quotas = gemini.cachedFor(dir)?.quotas ?? geminiUsage.get(accountKey(dir))?.quotas ?? [];
+    return geminiQuotaBack(quotas, Date.now(), model);
+  },
+  onGeminiLimited(ownResetAt: number, sessionId: string, model?: string) {
+    const plan = geminiRotation.limited(sessionId, ownResetAt, model);
+    if (!plan.switchedTo) {
+      logLine(`Gemini limit handling for session ${sessionId}: ${plan.why}; retry at ${new Date(plan.retryAt).toISOString()}`);
+    }
+    return plan;
+  },
+  onGeminiAuthFailure(sessionId: string, model?: string) {
+    const moved = geminiRotation.loginFailed(sessionId, model);
+    if (!moved.switchedTo) logLine(`no Gemini account left with a working login for session ${sessionId}`);
+    broadcastGeminiAccounts();
+    return moved;
+  },
+  beforeGeminiRetry(sessionId: string, model?: string): string | null {
+    return geminiRotation.beforeRetry(sessionId, model);
+  },
+  onGeminiTurnFinished(sessionId: string): void {
+    const dir = geminiAccountOf(sessionId);
+    const cached = geminiUsage.get(accountKey(dir));
+    if (cached && Date.now() - cached.at < GEMINI_TURN_REFRESH_MIN_MS) return;
+    void readGeminiAccountUsage(dir, true)
+      .then((st) => {
+        if (st.signedIn) broadcastGeminiAccounts();
+      })
+      .catch(() => undefined);
   },
   geminiModels: (): EngineModel[] => gemini.cachedModels,
   claudeHasRoom(): boolean {
@@ -748,6 +906,8 @@ function sessionInfo(id: string): SessionInfo {
   const live = sessions.get(id);
   const dir = accountOf(id);
   const account = accountsStore.list().find((a) => accountKey(a.configDir) === accountKey(dir));
+  const geminiDir = geminiAccountOf(id);
+  const geminiAccount = geminiAccountsStore.list().find((a) => accountKey(a.configDir) === accountKey(geminiDir));
   const onGemini = meta.engine === 'gemini';
   // On Gemini, `model`, `activeModel` and `effort` are Gemini's: legacy flat ids split cleanly.
   const splitGemini = onGemini && meta.geminiModel ? splitGeminiModelId(meta.geminiModel) : undefined;
@@ -760,6 +920,7 @@ function sessionInfo(id: string): SessionInfo {
     cwd: meta.cwd,
     engine: meta.engine ?? 'claude',
     ...(account ? { account: account.name, accountDir: account.configDir } : {}),
+    ...(geminiAccount ? { geminiAccount: geminiAccount.name, geminiAccountDir: geminiAccount.configDir } : {}),
     status: live?.status ?? 'idle',
     permissionMode: meta.permissionMode ?? 'default',
     ...(meta.autoApprove ? { autoApprove: true } : {}),
@@ -840,13 +1001,47 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
       return sessionInfo(req.sessionId);
     }
     case 'listGeminiModels':
-      return gemini.listModels();
+      return gemini.listModels(activeGeminiStatusAccount());
     case 'geminiStatus':
-      return gemini.read();
+      return readGeminiAccountUsage(activeGeminiStatusAccount());
+    case 'listGeminiAccounts':
+      return geminiAccountsWithUsage();
+    case 'setGeminiAccount': {
+      if (!geminiAccountsStore.list().some((a) => accountKey(a.configDir) === accountKey(req.configDir))) {
+        throw new Error('No such Gemini account');
+      }
+      return activateGeminiAccount(req.configDir, 'chosen');
+    }
+    case 'setSessionGeminiAccount': {
+      if (!registry.get(req.sessionId)) throw new Error(`Unknown session: ${req.sessionId}`);
+      if (!geminiAccountsStore.list().some((a) => accountKey(a.configDir) === accountKey(req.configDir))) {
+        throw new Error('No such Gemini account');
+      }
+      geminiRotation.move(req.sessionId, req.configDir, 'chosen');
+      return sessionInfo(req.sessionId);
+    }
     case 'startGeminiLogin':
-      return geminiLogins.start();
+      return geminiLogins.start(req.name);
     case 'finishGeminiLogin':
-      return geminiLogins.finish(req.loginId, req.code).then(() => gemini.read(true));
+      return geminiLogins.finish(req.loginId, req.code).then(async (result) => {
+        pollGeminiAccounts();
+        const signedIn = result.configDir;
+        const repaired = geminiAccountsStore.list().find((a) => accountKey(a.configDir) === accountKey(signedIn));
+        geminiRotation.clearAccountFailure(repaired ? geminiIdentityOf(repaired) : accountKey(signedIn));
+        const status = await readGeminiAccountUsage(signedIn, true);
+        if (shouldActivateAfterSignIn(geminiAccountsWithUsage(), signedIn)) {
+          activateGeminiAccount(signedIn, 'signed in');
+        } else {
+          broadcastGeminiAccounts();
+        }
+        if (!gemini.cachedModels.length && status.signedIn) {
+          void gemini.listModels(signedIn).catch(() => undefined);
+        }
+        return status;
+      });
+    case 'cancelGeminiLogin':
+      geminiLogins.cancel(req.loginId);
+      return null;
     case 'forkSession': {
       const meta = registry.fork(req.sessionId, (from, to) => {
         try {
@@ -1389,9 +1584,14 @@ async function start(): Promise<void> {
   const limitsTimer = setInterval(() => void readAllLimits(), LIMITS_POLL_MS);
   limitsTimer.unref();
   // Whether Gemini can be offered when Claude runs out has to be known then,
-  // not asked for: read it now and keep it fresh.
-  void gemini.read();
-  const geminiTimer = setInterval(() => void gemini.read(), GEMINI_STATUS_TTL_MS);
+  // not asked for: read every signed-in Google account now and keep them fresh.
+  const geminiDirs = geminiAccountsStore.dirs;
+  shareGeminiConfig(geminiDirs.geminiDir, geminiDirs.accountsDir, logLine);
+  lastGeminiAccountsJson = JSON.stringify(geminiAccountsWithUsage());
+  const geminiAccountsTimer = setInterval(pollGeminiAccounts, ACCOUNTS_POLL_MS);
+  geminiAccountsTimer.unref();
+  void readAllGeminiUsage();
+  const geminiTimer = setInterval(() => void readAllGeminiUsage(true), GEMINI_STATUS_TTL_MS);
   geminiTimer.unref();
 
   let finished = false;
@@ -1406,6 +1606,9 @@ async function start(): Promise<void> {
     shuttingDown = true;
     clearInterval(socketWatch);
     clearInterval(accountsTimer);
+    clearInterval(limitsTimer);
+    clearInterval(geminiAccountsTimer);
+    clearInterval(geminiTimer);
     logLine(`daemon shutting down (${signal})`);
     for (const server of servers) server.close();
     // Only remove the socket if it is still the one we bound. Unconditional

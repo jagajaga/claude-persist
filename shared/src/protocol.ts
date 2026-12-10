@@ -6,7 +6,7 @@
 // reconnects sends `attach` with the last seq it has seen and receives a
 // replay of everything it missed, then live pushes.
 
-export const PROTOCOL_VERSION = 32;
+export const PROTOCOL_VERSION = 33;
 
 /**
  * Reply to `hello`. `entry` is the module path the daemon was launched from;
@@ -138,6 +138,21 @@ export interface GeminiStatus {
   at: number | null;
 }
 
+/**
+ * A Google/Antigravity config directory the daemon can pass via `--gemini-dir`.
+ * `configDir: null` is the default account (`~/.gemini`); named ones live under
+ * `~/.gemini-accounts/<name>`.
+ */
+export interface GeminiAccountInfo {
+  name: string;
+  configDir: string | null;
+  active: boolean;
+  signedIn: boolean;
+  loginExpired?: boolean;
+  email?: string;
+  lastUsage?: { quotas: GeminiQuota[]; at: number } | null;
+}
+
 export interface SessionInfo {
   /** What runs this chat's turns; absent means 'claude' (an older server). */
   engine?: Engine;
@@ -145,6 +160,10 @@ export interface SessionInfo {
   account?: string;
   /** Its config dir; null for the default ~/.claude. */
   accountDir?: string | null;
+  /** The Gemini account this chat runs on, by name. */
+  geminiAccount?: string;
+  /** Its config dir; null for the default ~/.gemini. */
+  geminiAccountDir?: string | null;
   /**
    * Working, whatever `status` says: a turn in flight, live subagents, or the
    * SDK still producing. A session that dispatched async subagents reports
@@ -520,9 +539,15 @@ export type Request =
    * open the url, then send the code (or the address landed on) with
    * `finishGeminiLogin`.
    */
-  | { id: number; op: 'startGeminiLogin' }
+  | { id: number; op: 'startGeminiLogin'; name?: string }
   /** Answers GeminiStatus once signed in; an error when the code is refused. */
   | { id: number; op: 'finishGeminiLogin'; loginId: string; code: string }
+  | { id: number; op: 'cancelGeminiLogin'; loginId: string }
+  | { id: number; op: 'listGeminiAccounts' }
+  /** `configDir: null` switches back to the default Gemini account (`~/.gemini`). */
+  | { id: number; op: 'setGeminiAccount'; configDir: string | null }
+  /** Move one chat to a Gemini account; every other chat stays where it is. */
+  | { id: number; op: 'setSessionGeminiAccount'; sessionId: string; configDir: string | null }
   /**
    * A new chat carrying on from this one: same folder and settings, its
    * history shown, the conversation branched on its first message so the
@@ -684,7 +709,9 @@ export type Push =
   | { kind: 'talk'; sessionId: string; reply?: TalkReply; asked: TalkMessage[]; activity: ChatActivity }
   | { kind: 'sessions_changed' }
   /** Broadcast whenever the active account or the set of known accounts changes. */
-  | { kind: 'accounts'; accounts: AccountInfo[] };
+  | { kind: 'accounts'; accounts: AccountInfo[] }
+  /** Broadcast whenever the active Gemini account or the set of known Gemini accounts changes. */
+  | { kind: 'geminiAccounts'; accounts: GeminiAccountInfo[] };
 
 export type ServerMessage =
   | { kind: 'response'; id: number; ok: true; result?: unknown }

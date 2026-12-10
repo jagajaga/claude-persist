@@ -9,10 +9,10 @@
  * on the default, the account chosen for every chat.
  */
 import type { AccountInfo } from '@claude-persist/shared';
-import { accountForRetry, accountKey, nextUsableAccount, planAfterLimit, type RotationState } from './rotation.js';
+import { accountForRetry, accountKey, nextUsableAccount, planAfterLimit, type RotatableAccount, type RotationState } from './rotation.js';
 
-export interface ChatAccountsDeps {
-  accounts(): AccountInfo[];
+export interface ChatAccountsDeps<T extends RotatableAccount = AccountInfo> {
+  accounts(): T[];
   /** The default account's config dir. */
   defaultAccount(): string | null;
   /** The account a chat was given; undefined when it follows the default. */
@@ -20,17 +20,17 @@ export interface ChatAccountsDeps {
   /** Give a chat its own account, and stop its live query so the next turn starts there. */
   setOwnAccount(sessionId: string, configDir: string | null, name: string, reason: string): void;
   rotation: RotationState;
-  identityOf(account: AccountInfo): string;
+  identityOf(account: T): string;
   switchOnLimit(): boolean;
   settleMs: number;
   now?(): number;
 }
 
-export class ChatAccounts {
+export class ChatAccounts<T extends RotatableAccount = AccountInfo> {
   /** When each chat last moved: one move is let settle before another. */
   private readonly movedAt = new Map<string, number>();
 
-  constructor(private readonly deps: ChatAccountsDeps) {}
+  constructor(private readonly deps: ChatAccountsDeps<T>) {}
 
   /** The config dir a chat runs on: its own while that account exists, else the default. */
   of(sessionId: string): string | null {
@@ -88,7 +88,7 @@ export class ChatAccounts {
     return { ...this.deps.rotation, lastSwitchAt: this.movedAt.get(sessionId) ?? 0 };
   }
 
-  private find(configDir: string | null): AccountInfo | undefined {
+  private find(configDir: string | null): T | undefined {
     return this.deps.accounts().find((a) => accountKey(a.configDir) === accountKey(configDir));
   }
 

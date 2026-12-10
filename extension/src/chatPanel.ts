@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { formatAccountUsage } from './rateLimits';
+import { formatAccountUsage, formatGeminiAccountUsage, formatGeminiQuotaCompact, isGeminiQuotaExhausted } from './rateLimits';
 import { resourceRootPaths } from './resourceRoots';
 import { DownloadServer } from './downloadServer';
 import * as fs from 'fs';
@@ -8,6 +8,8 @@ import * as path from 'path';
 import type {
   AccountInfo,
   Attachment,
+  EngineModel,
+  GeminiAccountInfo,
   ModelDescriptor,
   PersistedEvent,
   SessionInfo,
@@ -245,6 +247,10 @@ export class ChatPanelManager {
 
   /** Last SDK-probed model list, before extraModels merging. */
   private lastModels: ModelDescriptor[] = [];
+  /** Last known Gemini models, installed flag, and accounts. */
+  private lastGeminiModels: EngineModel[] = [];
+  private lastGeminiInstalled = false;
+  private lastGeminiAccounts: GeminiAccountInfo[] = [];
   /** Serves a granted file to the browser; binds a port only once one is asked for. */
   private readonly downloads = new DownloadServer(() => resourceRootPaths(uploadsDir, (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath)));
 
@@ -260,6 +266,55 @@ export class ChatPanelManager {
     }));
     for (const entry of this.panels.values()) {
       this.post(entry, { type: 'accounts', accounts: withUsage });
+    }
+  }
+
+  /** Broadcast from the daemon whenever the active/known Gemini accounts change. */
+  handleGeminiAccounts(accounts: GeminiAccountInfo[]): void {
+    this.lastGeminiAccounts = accounts;
+    const now = Date.now();
+    const withUsage = accounts.map((account) => ({
+      ...account,
+      usageLabel: formatGeminiAccountUsage(account.lastUsage ?? null, now, account.active),
+      exhausted: isGeminiQuotaExhausted(account.lastUsage?.quotas),
+    }));
+    const ready = accounts.some((a) => a.signedIn);
+    const activeAcc = accounts.find((a) => a.active && a.signedIn) ?? accounts.find((a) => a.signedIn);
+    const quotaLabel = formatGeminiQuotaCompact(activeAcc?.lastUsage?.quotas);
+    const exhausted = isGeminiQuotaExhausted(activeAcc?.lastUsage?.quotas);
+    const installed = this.lastGeminiInstalled || ready;
+    for (const entry of this.panels.values()) {
+      this.post(entry, { type: 'geminiAccounts', accounts: withUsage });
+      this.post(entry, {
+        type: 'gemini',
+        ready,
+        installed,
+        models: this.lastGeminiModels,
+        ...(quotaLabel ? { quotaLabel } : {}),
+        exhausted,
+      });
+    }
+    if (ready && this.lastGeminiModels.length === 0) {
+      const client = this.client();
+      if (client?.connected) {
+        void client
+          .listGeminiModels()
+          .then((models) => {
+            if (!models.length) return;
+            this.lastGeminiModels = models;
+            for (const entry of this.panels.values()) {
+              this.post(entry, {
+                type: 'gemini',
+                ready: true,
+                installed,
+                models,
+                ...(quotaLabel ? { quotaLabel } : {}),
+                exhausted,
+              });
+            }
+          })
+          .catch(() => undefined);
+      }
     }
   }
 
@@ -438,14 +493,32 @@ export class ChatPanelManager {
       if (msg.type === 'addAccount') {
         // A name means "this account's login has lapsed, renew it": there is
         // nothing to choose and nothing to name, so skip straight to the code.
-        await this.addAccountInteractively(entry, typeof msg.account === 'string' ? msg.account : undefined);
+        await this.addAccountInteractively(entry, typeof msg.account === 'string' ? msg.account : undefined, 'claude');
+        return;
+      }
+      if (msg.type === 'addGeminiAccount') {
+        await this.addAccountInteractively(entry, typeof msg.account === 'string' ? msg.account : undefined, 'gemini');
         return;
       }
       if (msg.type === 'loginCode') {
         const client = await this.requireClient();
         if (!client) return;
+        const loginId = String(msg.loginId ?? '');
+        const code = String(msg.code ?? '');
+        if (msg.engine === 'gemini') {
+          const result = await client
+            .finishGeminiLogin(loginId, code)
+            .then((status) => ({ ok: status.signedIn, ...(status.signedIn ? {} : { error: 'Sign-in did not complete.' }) }))
+            .catch((err: unknown) => ({
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            }));
+          this.post(entry, { type: 'loginResult', engine: 'gemini', ...result });
+          if (result.ok) this.sendGemini(entry, client);
+          return;
+        }
         const result = await client
-          .submitLoginCode(String(msg.loginId ?? ''), String(msg.code ?? ''))
+          .submitLoginCode(loginId, code)
           .catch((err: unknown) => ({
             ok: false,
             error: err instanceof Error ? err.message : String(err),
@@ -474,7 +547,9 @@ export class ChatPanelManager {
       }
       if (msg.type === 'loginCancel') {
         const client = await this.requireClient();
-        void client?.cancelLogin(String(msg.loginId ?? '')).catch(() => undefined);
+        const loginId = String(msg.loginId ?? '');
+        if (msg.engine === 'gemini') void client?.cancelGeminiLogin(loginId).catch(() => undefined);
+        else void client?.cancelLogin(loginId).catch(() => undefined);
         return;
       }
       if (msg.type === 'switchTab') {
@@ -651,6 +726,17 @@ export class ChatPanelManager {
             this.setChatAccount(await client.setSessionAccount(sessionId, configDir));
             break;
           }
+          case 'setGeminiAccount': {
+            const configDir = typeof msg.configDir === 'string' ? msg.configDir : null;
+            const accounts = await client.setGeminiAccount(configDir);
+            this.handleGeminiAccounts(accounts);
+            break;
+          }
+          case 'setSessionGeminiAccount': {
+            const configDir = typeof msg.configDir === 'string' ? msg.configDir : null;
+            this.setChatAccount(await client.setSessionGeminiAccount(sessionId, configDir));
+            break;
+          }
           case 'setEngine': {
             if (msg.engine !== 'claude' && msg.engine !== 'gemini') break;
             this.setChatAccount(await client.setSessionEngine(sessionId, msg.engine));
@@ -689,20 +775,51 @@ export class ChatPanelManager {
       activeModel: info.activeModel ?? '',
       effort: info.effort ?? '',
     });
-    if (typeof info.account !== 'string') return;
-    this.post(entry, { type: 'chatAccount', account: info.account, accountDir: info.accountDir ?? null });
+    if (typeof info.account === 'string') {
+      this.post(entry, { type: 'chatAccount', account: info.account, accountDir: info.accountDir ?? null });
+    }
+    if (typeof info.geminiAccount === 'string') {
+      this.post(entry, { type: 'chatGeminiAccount', account: info.geminiAccount, accountDir: info.geminiAccountDir ?? null });
+    }
   }
 
-  /** Whether Antigravity is signed in here, and its models, for the engine and model menus. */
+  /** Whether Antigravity is signed in here, its quotas/accounts, and its models, for the engine and model menus. */
   private sendGemini(entry: PanelEntry, client: DaemonClient): void {
-    void client
-      .geminiStatus()
-      .then(async (status) => {
-        const ready = status.installed && status.signedIn;
-        const models = ready ? await client.listGeminiModels().catch(() => []) : [];
-        this.post(entry, { type: 'gemini', ready, models });
-      })
-      .catch(() => undefined); // an older server: no Gemini
+    void Promise.all([
+      client.geminiStatus().catch(() => null),
+      client.listGeminiAccounts().catch(() => null),
+    ]).then(async ([status, accounts]) => {
+      if (!status && !accounts) return; // an older server: no Gemini
+      const installed = status?.installed ?? (Array.isArray(accounts) && accounts.length > 0);
+      this.lastGeminiInstalled = installed;
+      const ready = Boolean((status?.installed && status?.signedIn) || accounts?.some((a) => a.signedIn));
+      const models = ready ? await client.listGeminiModels().catch(() => []) : [];
+      if (models.length) this.lastGeminiModels = models;
+      const activeAcc = accounts?.find((a) => a.active && a.signedIn) ?? accounts?.find((a) => a.signedIn);
+      const quotas = activeAcc?.lastUsage?.quotas ?? status?.quotas;
+      const quotaLabel = formatGeminiQuotaCompact(quotas);
+      const exhausted = isGeminiQuotaExhausted(quotas);
+      this.post(entry, {
+        type: 'gemini',
+        ready,
+        installed,
+        models,
+        ...(quotaLabel ? { quotaLabel } : {}),
+        exhausted,
+      });
+      if (accounts) {
+        const now = Date.now();
+        this.lastGeminiAccounts = accounts;
+        this.post(entry, {
+          type: 'geminiAccounts',
+          accounts: accounts.map((account) => ({
+            ...account,
+            usageLabel: formatGeminiAccountUsage(account.lastUsage ?? null, now, account.active),
+            exhausted: isGeminiQuotaExhausted(account.lastUsage?.quotas),
+          })),
+        });
+      }
+    });
   }
 
   /** Update an open panel's tab title after a rename. */
@@ -736,7 +853,11 @@ export class ChatPanelManager {
    * Shared by adding an account and renewing one whose login has lapsed: both
    * are the same exchange, and the second has nothing left to ask.
    */
-  private async startLoginFor(entry: PanelEntry, name: string): Promise<void> {
+  private async startLoginFor(
+    entry: PanelEntry,
+    name: string,
+    engine: 'claude' | 'gemini' = 'claude',
+  ): Promise<void> {
     const client = await this.requireClient();
     if (!client) {
       void vscode.window.showWarningMessage('Claude Persist: daemon not reachable — try again in a moment.');
@@ -746,7 +867,7 @@ export class ChatPanelManager {
     try {
       login = await vscode.window.withProgress(
         { location: vscode.ProgressLocation.Notification, title: `Preparing sign-in for "${name}"…` },
-        () => client.startLogin(name),
+        () => (engine === 'gemini' ? client.startGeminiLogin(name) : client.startLogin(name)),
       );
     } catch (err) {
       void vscode.window.showErrorMessage(
@@ -764,34 +885,44 @@ export class ChatPanelManager {
     // Ctrl+Shift+V (the browser's native paste) worked. Inside a webview the
     // keystroke is handled by the browser, exactly as it already is for pasting
     // images into the composer.
-    this.post(entry, { type: 'loginPrompt', loginId: login.loginId, name, url: login.url });
+    this.post(entry, { type: 'loginPrompt', engine, loginId: login.loginId, name, url: login.url });
   }
 
-  private async addAccountInteractively(entry: PanelEntry, renew?: string): Promise<void> {
-    // A pick, not a name prompt. Sign-in could only ever create a *named*
-    // account, so on a machine with no Claude Code login the one account the UI
-    // lists first — "default" — could never be filled in, and the user had to
-    // invent a name for what was really their only login.
-    // Renewing a known account asks nothing: the account is already named, and
-    // signing back into it writes to the same directory it always used.
+  private async addAccountInteractively(
+    entry: PanelEntry,
+    renew?: string,
+    engine: 'claude' | 'gemini' = 'claude',
+  ): Promise<void> {
     if (renew) {
-      await this.startLoginFor(entry, renew);
+      await this.startLoginFor(entry, renew, engine);
       return;
     }
-    const DEFAULT_CHOICE = 'Default account  (~/.claude)';
+    const isGemini = engine === 'gemini';
+    const title = isGemini ? 'Sign in to Gemini' : 'Sign in to Claude';
+    const DEFAULT_CHOICE = isGemini ? 'Default account  (~/.gemini)' : 'Default account  (~/.claude)';
     const choice = await vscode.window.showQuickPick(
       [
-        { label: DEFAULT_CHOICE, detail: 'The account Claude Code itself uses on this machine' },
-        { label: 'New named account…', detail: 'A separate login, kept under ~/.claude-accounts' },
+        {
+          label: DEFAULT_CHOICE,
+          detail: isGemini
+            ? 'The Google account Antigravity itself uses on this machine'
+            : 'The account Claude Code itself uses on this machine',
+        },
+        {
+          label: 'New named account…',
+          detail: isGemini
+            ? 'A separate Google login, kept under ~/.gemini-accounts'
+            : 'A separate login, kept under ~/.claude-accounts',
+        },
       ],
-      { title: 'Sign in to Claude', placeHolder: 'Which account?' },
+      { title, placeHolder: 'Which account?' },
     );
     if (!choice) return;
 
     let name = 'default';
     if (choice.label !== DEFAULT_CHOICE) {
       const typed = await vscode.window.showInputBox({
-        title: 'Sign in to Claude',
+        title,
         prompt: 'Name for this account (used as its config folder name)',
         placeHolder: 'work',
         validateInput: (value) =>
@@ -805,7 +936,7 @@ export class ChatPanelManager {
       name = typed;
     }
 
-    await this.startLoginFor(entry, name);
+    await this.startLoginFor(entry, name, engine);
   }
 
   private postChips(entry: PanelEntry): void {

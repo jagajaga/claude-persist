@@ -34,6 +34,11 @@ export interface SessionMeta {
    * cannot, starts afresh told the chat so far) so the original is untouched.
    */
   geminiForkPending?: boolean;
+  /**
+   * The Gemini account this chat runs on, as a config dir (null: the default
+   * ~/.gemini). Absent: whichever Gemini account is the default for new chats.
+   */
+  geminiAccount?: string | null;
   /** The Gemini model chosen for this chat; absent is Antigravity's default. */
   geminiModel?: string;
   /** The Gemini thinking level chosen for this chat; absent is the model's default. */
@@ -215,6 +220,8 @@ export class Registry {
     if (source.engine) meta.engine = source.engine;
     if (source.geminiModel) meta.geminiModel = source.geminiModel;
     if (source.geminiEffort) meta.geminiEffort = source.geminiEffort;
+    // agy keeps its conversations per account: the fork branches it where it lives.
+    if (source.geminiAccount !== undefined) meta.geminiAccount = source.geminiAccount;
     // The log is copied as is, so its positions mean the same in the fork.
     if (source.engineSeen) meta.engineSeen = { ...source.engineSeen };
     if (source.clearedAt !== undefined) meta.clearedAt = source.clearedAt;

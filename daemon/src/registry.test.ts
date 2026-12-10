@@ -136,11 +136,13 @@ test('fork: a Gemini chat forks, keeping its engine, Gemini model and effort, an
   gem.geminiSessionId = 'agy-orig';
   gem.geminiModel = 'gemini-4-carbon';
   gem.geminiEffort = 'low';
+  gem.geminiAccount = '/home/me/.gemini-accounts/work';
   const pure = registry.fork(gem.id, () => {});
   assert.equal(pure.engine, 'gemini');
   assert.equal(pure.geminiSessionId, 'agy-orig');
   assert.equal(pure.geminiForkPending, true);
   assert.deepEqual([pure.geminiModel, pure.geminiEffort], ['gemini-4-carbon', 'low']);
+  assert.equal(pure.geminiAccount, '/home/me/.gemini-accounts/work');
   assert.equal(pure.sdkSessionId, undefined);
   assert.equal(pure.forkPending, undefined);
   assert.equal(gem.geminiForkPending, undefined);

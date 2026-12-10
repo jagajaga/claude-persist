@@ -264,6 +264,38 @@ test('stop cancels the Gemini turn', async (t) => {
   assert.equal(h.session.status, 'idle');
 });
 
+test('a mid-turn message on Gemini is sent to agy right away instead of queueing', async (t) => {
+  const h = harness({ env: { FAKE_AGY_HANG: '1' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('long job');
+  await until('the first chunk', () => h.deltas.length > 0);
+
+  // Second message arrives while the first prompt is still in flight.
+  h.session.sendMessage('use subagents so you can answer');
+  await until(
+    'the second prompt reaches agy immediately',
+    () => h.received().filter((m) => m.method === 'session/prompt').length === 2,
+  );
+  await until('the steered reaction streams back', () => h.deltas.join('').includes('Steered: use subagents so you can answer'));
+  assert.equal(h.session.status, 'running');
+  assert.equal(h.events.some((e) => e.type === 'result'), false);
+});
+
+test('interrupt while mid-turn messages are in flight cancels all of them cleanly', async (t) => {
+  const h = harness({ env: { FAKE_AGY_HANG: '1' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('first turn');
+  await until('the first chunk', () => h.deltas.length > 0);
+  h.session.sendMessage('second mid-turn');
+  await until('both prompts received', () => h.received().filter((m) => m.method === 'session/prompt').length === 2);
+
+  await h.session.interrupt();
+  await until('single Stopped result and idle', () => h.session.status === 'idle' && h.events.some((e) => e.type === 'result'));
+  const results = h.events.filter((e) => e.type === 'result') as Array<Extract<ChatEvent, { type: 'result' }>>;
+  assert.equal(results.length, 1);
+  assert.equal(results[0].summary, 'Stopped');
+});
+
 test('images go to Gemini as ACP image blocks', async (t) => {
   const h = harness({ meta: { permissionMode: 'bypassPermissions' } });
   t.after(() => h.session.dispose());

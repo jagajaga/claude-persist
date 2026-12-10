@@ -43,7 +43,8 @@ const out = (m) => process.stdout.write(`${JSON.stringify(m)}\n`);
 let waitingForAnswer = null;
 /** Answers that came before the replay got round to waiting for them. */
 let earlyAnswers = 0;
-let currentPrompt = null;
+const activePrompts = new Set();
+let firstTurnDone = null;
 
 let currentModel = 'gemini-4-neon';
 let currentThought = 'high';
@@ -78,25 +79,48 @@ function reopened(params) {
   return { result: { ...newResult, sessionId: params.sessionId } };
 }
 
-async function playTurn(id) {
-  currentPrompt = id;
+function promptTextOf(params) {
+  return (Array.isArray(params?.prompt) ? params.prompt.map((b) => b?.text ?? '').join(' ') : '').trim();
+}
+
+async function playTurn(id, params) {
+  const first = activePrompts.size === 0;
+  activePrompts.add(id);
   if (process.env.FAKE_AGY_HANG) {
-    out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: newResult.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Working on it' } } } });
+    const text = first ? 'Working on it' : `Steered: ${promptTextOf(params)}`;
+    out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: newResult.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
     return; // until session/cancel
   }
-  for (const l of turn) {
-    if (currentPrompt !== id) return;
-    if (l.dir === '>>') {
-      // Our answer to the permission prompt: wait for it.
-      if (earlyAnswers > 0) earlyAnswers--;
-      else await new Promise((resolve) => (waitingForAnswer = resolve));
-      continue;
-    }
-    if (l.msg.id === promptId && !l.msg.method) out({ ...l.msg, id });
-    else out(l.msg);
-    await new Promise((r) => setTimeout(r, 2));
+  if (!first && firstTurnDone) {
+    out({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: newResult.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `Steered: ${promptTextOf(params)}` } } },
+    });
+    await firstTurnDone;
+    if (activePrompts.delete(id)) out({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+    return;
   }
-  currentPrompt = null;
+  let resolveFirst;
+  firstTurnDone = new Promise((r) => (resolveFirst = r));
+  try {
+    for (const l of turn) {
+      if (!activePrompts.has(id)) return;
+      if (l.dir === '>>') {
+        // Our answer to the permission prompt: wait for it.
+        if (earlyAnswers > 0) earlyAnswers--;
+        else await new Promise((resolve) => (waitingForAnswer = resolve));
+        continue;
+      }
+      if (l.msg.id === promptId && !l.msg.method) out({ ...l.msg, id });
+      else out(l.msg);
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    activePrompts.delete(id);
+  } finally {
+    resolveFirst();
+    firstTurnDone = null;
+  }
 }
 
 let buffer = '';
@@ -166,14 +190,11 @@ process.stdin.on('data', (chunk) => {
           out({ jsonrpc: '2.0', id: msg.id, error: { code: 429, message: 'RESOURCE_EXHAUSTED: You have exhausted your Gemini quota. Your quota resets in 2h 5m.' } });
           break;
         }
-        void playTurn(msg.id);
+        void playTurn(msg.id, msg.params);
         break;
       case 'session/cancel':
-        if (currentPrompt !== null) {
-          const id = currentPrompt;
-          currentPrompt = null;
-          out({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } });
-        }
+        for (const id of activePrompts) out({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } });
+        activePrompts.clear();
         break;
       default:
         if (msg.id !== undefined) reply({ error: { code: -32601, message: `Method not found: ${msg.method}` } });

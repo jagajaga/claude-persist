@@ -147,8 +147,14 @@ export class GeminiRunner {
   private opening: Promise<AcpConnection> | null = null;
   /** Bumped by stop(), so a turn cut off on purpose is not reported as a failure. */
   private generation = 0;
-  private readonly queue: Array<() => AcpBlock[]> = [];
-  private inFlight = false;
+  /** Prompts sent while `agy` is still opening; drained once the session is ready. */
+  private readonly openingQueue: Array<() => AcpBlock[]> = [];
+  /** Number of `session/prompt` calls currently in flight on `agy`. */
+  private inFlight = 0;
+  private draining = false;
+  private burstError: string | null = null;
+  private burstStopReason = 'end_turn';
+  private burstTurnTokens = 0;
   private turn = new Turn();
   /** True while session/load replays history we already have. */
   private replaying = false;
@@ -174,12 +180,12 @@ export class GeminiRunner {
 
   /** A turn is being sent or answered. */
   get running(): boolean {
-    return this.inFlight || this.queue.length > 0;
+    return this.inFlight > 0 || this.openingQueue.length > 0;
   }
 
-  /** Prompts waiting behind the one in flight. */
+  /** Prompts waiting while `agy` is still opening. */
   get queued(): number {
-    return this.queue.length;
+    return this.openingQueue.length;
   }
 
   /** Is an agy process up for this chat? */
@@ -188,20 +194,28 @@ export class GeminiRunner {
   }
 
   /**
-   * Queue a prompt. `build` runs only once agy's session is open, right before
-   * it is sent, so a conversation found lost on reopening can still be told
-   * what it missed.
+   * Send a prompt immediately if `agy` is already open (Antigravity injects
+   * concurrent `session/prompt` calls straight into a live turn instead of
+   * dropping them behind a client-side queue), or hold it only while opening
+   * so a conversation found lost on reopening can still be told what it missed.
    */
   send(build: () => AcpBlock[]): void {
-    this.queue.push(build);
-    void this.pump();
+    this.clearIdle();
+    if (this.conn?.alive && this.sessionId && !this.opening && !this.openingQueue.length) {
+      this.dispatchPrompt(this.conn, build);
+      return;
+    }
+    this.openingQueue.push(build);
+    void this.openAndDrain();
   }
 
-  /** Stop the turn under way (session/cancel); queued prompts are dropped. */
+  /** Stop the turn under way (session/cancel); pending startup prompts are dropped. */
   cancel(): void {
-    this.queue.length = 0;
+    this.openingQueue.length = 0;
     this.host.cancelPermissions();
-    if (this.inFlight && this.conn && this.sessionId) this.conn.notify('session/cancel', { sessionId: this.sessionId });
+    if (this.inFlight > 0 && this.conn && this.sessionId) {
+      this.conn.notify('session/cancel', { sessionId: this.sessionId });
+    }
   }
 
   async setModel(model: string | undefined): Promise<void> {
@@ -278,7 +292,8 @@ export class GeminiRunner {
   /** Stop the agy process. The conversation stays in agy's store; the next send resumes it. */
   async stop(): Promise<void> {
     this.generation++;
-    this.queue.length = 0;
+    this.openingQueue.length = 0;
+    this.inFlight = 0;
     this.clearIdle();
     const conn = this.conn;
     this.conn = null;
@@ -306,41 +321,87 @@ export class GeminiRunner {
     this.idleTimer.unref();
   }
 
-  private async pump(): Promise<void> {
-    if (this.inFlight) return;
-    const build = this.queue.shift();
-    if (!build) return;
-    this.inFlight = true;
+  private async openAndDrain(): Promise<void> {
+    if (this.draining) return;
+    this.draining = true;
     this.clearIdle();
     const gen = this.generation;
+    let dispatched = 0;
     try {
       const conn = await this.ensureSession();
       if (gen !== this.generation) return;
-      this.turn = new Turn();
-      const result = await conn.request('session/prompt', { sessionId: this.sessionId, prompt: build() });
-      if (gen !== this.generation) return;
-      this.flush();
-      const usage = obj(result.usage);
-      const num = (v: unknown): number => (typeof v === 'number' ? v : 0);
-      const turnTokens = usage ? num(usage.inputTokens) + num(usage.outputTokens) + num(usage.thoughtTokens) : 0;
-      this.host.turnEnded({
-        stopReason: str(result.stopReason) ?? 'end_turn',
-        text: this.turn.lastText,
-        ...(this.used !== undefined ? { contextTokens: this.used } : {}),
-        ...(this.size !== undefined ? { contextWindow: this.size } : {}),
-        ...(turnTokens ? { turnTokens } : {}),
-      });
+      while (this.openingQueue.length && this.conn?.alive && this.sessionId && gen === this.generation) {
+        const build = this.openingQueue.shift();
+        if (build) {
+          dispatched++;
+          this.dispatchPrompt(conn, build);
+        }
+      }
+      if (dispatched === 0 && this.inFlight === 0 && !this.openingQueue.length && gen === this.generation) {
+        this.host.turnEnded({ stopReason: 'cancelled', text: this.turn.lastText });
+        this.armIdle();
+      }
     } catch (err) {
       if (gen !== this.generation) return;
+      this.openingQueue.length = 0;
       this.flush();
-      this.host.turnFailed(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (gen === this.generation) {
-        this.inFlight = false;
-        if (this.queue.length) void this.pump();
-        else this.armIdle();
+      if (this.inFlight === 0) {
+        this.host.turnFailed(err instanceof Error ? err.message : String(err));
+        this.armIdle();
+      } else if (!this.burstError) {
+        this.burstError = err instanceof Error ? err.message : String(err);
       }
+    } finally {
+      this.draining = false;
+      if (this.openingQueue.length && gen === this.generation) void this.openAndDrain();
     }
+  }
+
+  private dispatchPrompt(conn: AcpConnection, build: () => AcpBlock[]): void {
+    if (this.inFlight === 0) {
+      this.turn = new Turn();
+      this.burstError = null;
+      this.burstStopReason = 'end_turn';
+      this.burstTurnTokens = 0;
+    }
+    this.inFlight++;
+    const gen = this.generation;
+    void conn
+      .request('session/prompt', { sessionId: this.sessionId, prompt: build() })
+      .then((result) => {
+        if (gen !== this.generation) return;
+        const usage = obj(result.usage);
+        const num = (v: unknown): number => (typeof v === 'number' ? v : 0);
+        if (usage) {
+          this.burstTurnTokens += num(usage.inputTokens) + num(usage.outputTokens) + num(usage.thoughtTokens);
+        }
+        const reason = str(result.stopReason) ?? 'end_turn';
+        if (reason === 'cancelled' || this.burstStopReason !== 'cancelled') {
+          this.burstStopReason = reason;
+        }
+      })
+      .catch((err) => {
+        if (gen !== this.generation) return;
+        if (!this.burstError) this.burstError = err instanceof Error ? err.message : String(err);
+      })
+      .finally(() => {
+        if (gen !== this.generation) return;
+        this.inFlight--;
+        if (this.inFlight > 0 || this.openingQueue.length > 0) return;
+        this.flush();
+        if (this.burstError) {
+          this.host.turnFailed(this.burstError);
+        } else {
+          this.host.turnEnded({
+            stopReason: this.burstStopReason,
+            text: this.turn.lastText,
+            ...(this.used !== undefined ? { contextTokens: this.used } : {}),
+            ...(this.size !== undefined ? { contextWindow: this.size } : {}),
+            ...(this.burstTurnTokens ? { turnTokens: this.burstTurnTokens } : {}),
+          });
+        }
+        this.armIdle();
+      });
   }
 
   private async ensureSession(): Promise<AcpConnection> {

@@ -167,7 +167,12 @@ export interface SessionInfo {
    * itself. Questions Claude asks still wait for you.
    */
   autoApprove?: boolean;
-  /** Model alias/id override; undefined = account default. */
+  /**
+   * Model alias/id override; undefined = account default. On a Gemini chat
+   * this is its Gemini model (undefined = Antigravity's default) and `effort`
+   * is absent: each engine keeps its own choice, and setSessionOptions.model
+   * sets the one for the engine the chat is on.
+   */
   model?: string;
   /**
    * The model the SDK reports this session is running, which is not always the

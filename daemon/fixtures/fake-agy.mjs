@@ -1,0 +1,130 @@
+#!/usr/bin/env node
+// A stand-in for `agy acp` in tests: replays agy-acp-recording.jsonl so no test
+// ever reaches Google.
+//
+// initialize and session/new answer as recorded; session/prompt replays the
+// recorded turn (its updates, its permission prompt, waiting for our answer,
+// and its result). Methods the recording does not cover answer the way agy
+// 1.5.27 was seen to: session/resume and session/load reopen the session,
+// set_model / set_mode answer {}, session/cancel ends the turn "cancelled".
+//
+// Knobs, by environment:
+//   FAKE_AGY_LOG          append every message we receive, one JSON per line
+//   FAKE_AGY_RESUME_FAIL  session/resume and session/load answer "Session not found"
+//   FAKE_AGY_HANG         a prompt streams one chunk, then waits to be cancelled
+//   FAKE_AGY_NO_RESUME    session/resume is unknown; session/load replays history first, as agy's does
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const lines = fs
+  .readFileSync(path.join(here, 'agy-acp-recording.jsonl'), 'utf8')
+  .split('\n')
+  .filter((l) => l.trim())
+  .map((l) => ({ dir: l.slice(0, 2), msg: JSON.parse(l.slice(3)) }));
+
+const sent = (method) => lines.findIndex((l) => l.dir === '>>' && l.msg.method === method);
+const answerTo = (i) => lines.slice(i + 1).find((l) => l.dir === '<<' && l.msg.id === lines[i].msg.id).msg;
+const initResult = answerTo(sent('initialize')).result;
+const newResult = answerTo(sent('session/new')).result;
+const promptAt = sent('session/prompt');
+const promptId = lines[promptAt].msg.id;
+/** The recorded turn: everything agy sent after the prompt, up to and including its result. */
+const turn = [];
+for (const l of lines.slice(promptAt + 1)) {
+  turn.push(l);
+  if (l.dir === '<<' && l.msg.id === promptId && !l.msg.method) break;
+}
+
+const log = process.env.FAKE_AGY_LOG;
+const out = (m) => process.stdout.write(`${JSON.stringify(m)}\n`);
+let waitingForAnswer = null;
+/** Answers that came before the replay got round to waiting for them. */
+let earlyAnswers = 0;
+let currentPrompt = null;
+
+function reopened(params) {
+  if (process.env.FAKE_AGY_RESUME_FAIL) return { error: { code: -32002, message: `Session not found: ${params.sessionId}` } };
+  return { result: { ...newResult, sessionId: params.sessionId } };
+}
+
+async function playTurn(id) {
+  currentPrompt = id;
+  if (process.env.FAKE_AGY_HANG) {
+    out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: newResult.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Working on it' } } } });
+    return; // until session/cancel
+  }
+  for (const l of turn) {
+    if (currentPrompt !== id) return;
+    if (l.dir === '>>') {
+      // Our answer to the permission prompt: wait for it.
+      if (earlyAnswers > 0) earlyAnswers--;
+      else await new Promise((resolve) => (waitingForAnswer = resolve));
+      continue;
+    }
+    if (l.msg.id === promptId && !l.msg.method) out({ ...l.msg, id });
+    else out(l.msg);
+    await new Promise((r) => setTimeout(r, 2));
+  }
+  currentPrompt = null;
+}
+
+let buffer = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buffer += chunk;
+  let i;
+  while ((i = buffer.indexOf('\n')) >= 0) {
+    const line = buffer.slice(0, i).trim();
+    buffer = buffer.slice(i + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (log) fs.appendFileSync(log, `${line}\n`);
+    if (!msg.method) {
+      const resolve = waitingForAnswer;
+      waitingForAnswer = null;
+      if (resolve) resolve();
+      else earlyAnswers++;
+      continue;
+    }
+    const reply = (body) => out({ jsonrpc: '2.0', id: msg.id, ...body });
+    switch (msg.method) {
+      case 'initialize':
+        reply({ result: initResult });
+        break;
+      case 'session/new':
+        reply({ result: newResult });
+        break;
+      case 'session/resume':
+        if (process.env.FAKE_AGY_NO_RESUME) reply({ error: { code: -32601, message: 'Method not found: session/resume' } });
+        else reply(reopened(msg.params));
+        break;
+      case 'session/load':
+        if (!process.env.FAKE_AGY_RESUME_FAIL) {
+          const update = (u) => out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: u } });
+          update({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'an old question' } });
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'an old answer' } });
+        }
+        reply(reopened(msg.params));
+        break;
+      case 'session/set_model':
+      case 'session/set_mode':
+        reply({ result: {} });
+        break;
+      case 'session/prompt':
+        void playTurn(msg.id);
+        break;
+      case 'session/cancel':
+        if (currentPrompt !== null) {
+          const id = currentPrompt;
+          currentPrompt = null;
+          out({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } });
+        }
+        break;
+      default:
+        if (msg.id !== undefined) reply({ error: { code: -32601, message: `Method not found: ${msg.method}` } });
+    }
+  }
+});
+process.stdin.on('end', () => process.exit(0));

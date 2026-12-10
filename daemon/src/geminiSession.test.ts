@@ -1,0 +1,368 @@
+// A chat on Gemini, driven end to end against a fake `agy acp` that replays a
+// real recorded Antigravity session (fixtures/agy-acp-recording.jsonl). No
+// test here reaches Google.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { ChatEvent, PersistedEvent } from '@claude-persist/shared';
+
+const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cp-gemini-test-'));
+fs.mkdirSync(path.join(tmpHome, '.claude-persist', 'sessions'), { recursive: true });
+process.env.HOME = tmpHome;
+
+const { DaemonSession } = await import('./session.js');
+type Session = InstanceType<typeof DaemonSession>;
+
+const fakeAgy = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'fixtures', 'fake-agy.mjs');
+const RECORDED_ID = 'b223f45a-005c-4f47-a07a-bf5ef5352c2d';
+
+interface Harness {
+  session: Session;
+  events: ChatEvent[];
+  deltas: string[];
+  thinking: string[];
+  /** Everything the fake agy received, parsed. */
+  received(): Array<Record<string, unknown>>;
+  logs: string[];
+}
+
+let counter = 0;
+
+function harness(
+  over: { meta?: Record<string, unknown>; env?: Record<string, string>; geminiAvailable?: boolean; command?: null } = {},
+): Harness {
+  const id = `gem-${Date.now()}-${counter++}`;
+  const logFile = path.join(tmpHome, `${id}.agy.jsonl`);
+  const events: ChatEvent[] = [];
+  const deltas: string[] = [];
+  const thinking: string[] = [];
+  const logs: string[] = [];
+  const env = { FAKE_AGY_LOG: logFile, ...over.env };
+  const meta = { id, title: 'Session 1', cwd: '/tmp', createdAt: 0, lastActivityAt: 0, engine: 'gemini' as const, ...over.meta };
+  const session = new DaemonSession(meta as never, {
+    onEvent: (_id: string, e: PersistedEvent) => events.push(e.event),
+    onDelta: (_id: string, text: string) => deltas.push(text),
+    onThinkingDelta: (_id: string, text: string) => thinking.push(text),
+    onMetaChanged() {},
+    onRetitled() {},
+    siblingTitles: () => [],
+    onModels() {},
+    onRateLimit() {},
+    onUsage() {},
+    rateLimitWindows: () => ({}),
+    log: (m: string) => logs.push(m),
+    onLimited: (at: number) => ({ retryAt: at, switchedTo: null, why: 'all-limited' }),
+    onAuthFailure: () => ({ retryAt: 0, switchedTo: null }),
+    fetchOpenIncidents: async () => null,
+    beforeRetry: () => {
+      logs.push('beforeRetry');
+      return null;
+    },
+    onAgents() {},
+    // The fake reads its knobs from its environment, fixed when it starts.
+    geminiCommand: () =>
+      over.command === null
+        ? null
+        : { cmd: 'env', args: [...Object.entries(env).map(([k, v]) => `${k}=${v}`), process.execPath, fakeAgy] },
+    geminiAvailable: () => over.geminiAvailable ?? false,
+  });
+  return {
+    session,
+    events,
+    deltas,
+    thinking,
+    logs,
+    received: () =>
+      fs.existsSync(logFile)
+        ? fs
+            .readFileSync(logFile, 'utf8')
+            .split('\n')
+            .filter(Boolean)
+            .map((l) => JSON.parse(l) as Record<string, unknown>)
+        : [],
+  };
+}
+
+async function until(what: string, check: () => boolean, ms = 8000): Promise<void> {
+  const started = Date.now();
+  while (!check()) {
+    if (Date.now() - started > ms) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+const permissionOf = (h: Harness) => h.events.find((e) => e.type === 'permission_request') as Extract<ChatEvent, { type: 'permission_request' }> | undefined;
+
+function append(session: Session, event: ChatEvent): void {
+  (session as unknown as { appendEvent(e: ChatEvent): void }).appendEvent(event);
+}
+
+test('a Gemini turn becomes the same events a Claude turn makes', async (t) => {
+  const h = harness();
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('Create hello.txt and list the folder');
+  assert.equal(h.session.status, 'running');
+  await until('the permission prompt', () => !!permissionOf(h));
+  const ask = permissionOf(h)!;
+  assert.equal(ask.toolName, 'run_command');
+  assert.deepEqual((ask.input as Record<string, unknown>).CommandLine, 'ls -la');
+  h.session.resolvePermission(ask.requestId, true);
+  await until('the result', () => h.events.some((e) => e.type === 'result'));
+  await until('idle', () => h.session.status === 'idle');
+
+  const kinds = h.events.map((e) => e.type);
+  // Thinking, a file write and its result, the command (asked, allowed, run), more thinking, then the answer.
+  assert.deepEqual(
+    kinds.filter((k) => k !== 'status'),
+    ['user_message', 'thinking', 'tool_use', 'tool_result', 'tool_use', 'permission_request', 'permission_resolved', 'tool_result', 'thinking', 'assistant_text', 'result'],
+  );
+  const write = h.events.find((e) => e.type === 'tool_use') as Extract<ChatEvent, { type: 'tool_use' }>;
+  assert.equal(write.toolName, 'write_file');
+  assert.equal(write.toolUseId, 'call_4445742747467258796');
+  assert.deepEqual(write.input, { Content: 'hi', Overwrite: true, Path: '/tmp/gacp/work/hello.txt' });
+  const results = h.events.filter((e) => e.type === 'tool_result') as Array<Extract<ChatEvent, { type: 'tool_result' }>>;
+  assert.equal(results[0].summary, 'Edited /tmp/gacp/work/hello.txt');
+  assert.match(results[1].summary, /hello\.txt/);
+  assert.equal(results[1].isError, false);
+  // One assistant_text for the whole message, its chunks streamed as deltas.
+  const answer = h.events.find((e) => e.type === 'assistant_text') as Extract<ChatEvent, { type: 'assistant_text' }>;
+  assert.equal(answer.text, h.deltas.join(''));
+  assert.match(answer.text, /^The directory contains only/);
+  assert.ok(h.thinking.join('').includes('Target file path'));
+  const result = h.events.find((e) => e.type === 'result') as Extract<ChatEvent, { type: 'result' }>;
+  assert.equal(result.contextTokens, 9860);
+  assert.equal(result.contextWindow, 1048576);
+  assert.equal(result.summary, answer.text);
+  // Antigravity's session is kept to resume, and its name taken.
+  assert.equal(h.session.meta.geminiSessionId, RECORDED_ID);
+  // With the project tag, as Claude chats name themselves.
+  assert.equal(h.session.meta.title, 'tmp|Create And List File');
+  // Gemini has seen the chat up to and including its result.
+  assert.equal(h.session.meta.engineSeen?.gemini, h.events.findIndex((e) => e.type === 'result') + 1);
+  // The answer to agy's prompt picked its allow option.
+  const answered = h.received().find((m) => !m.method && m.id === '1');
+  assert.deepEqual(answered?.result, { outcome: { outcome: 'selected', optionId: 'allow' } });
+});
+
+test('a refused permission answers agy with its reject option', async (t) => {
+  const h = harness();
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('go');
+  await until('the permission prompt', () => !!permissionOf(h));
+  h.session.resolvePermission(permissionOf(h)!.requestId, false);
+  await until('the result', () => h.events.some((e) => e.type === 'result'));
+  const answered = h.received().find((m) => !m.method && m.id === '1');
+  assert.deepEqual(answered?.result, { outcome: { outcome: 'selected', optionId: 'deny' } });
+});
+
+test('in bypass mode agy is allowed without asking', async (t) => {
+  const h = harness({ meta: { permissionMode: 'bypassPermissions' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('go');
+  await until('the result', () => h.events.some((e) => e.type === 'result'));
+  assert.equal(permissionOf(h), undefined);
+  const answered = h.received().find((m) => !m.method && m.id === '1');
+  assert.deepEqual(answered?.result, { outcome: { outcome: 'selected', optionId: 'allow' } });
+});
+
+test('a name the person gave is kept', async (t) => {
+  const h = harness({ meta: { permissionMode: 'bypassPermissions', title: 'Mine', titleSetByUser: true } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('go');
+  await until('the result', () => h.events.some((e) => e.type === 'result'));
+  assert.equal(h.session.meta.title, 'Mine');
+});
+
+test('a chat Gemini ran before resumes its Antigravity session, with the chosen model', async (t) => {
+  const h = harness({ meta: { permissionMode: 'bypassPermissions', geminiSessionId: 'earlier-session', geminiModel: 'gemini-4-carbon-low' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('carry on');
+  await until('the result', () => h.events.some((e) => e.type === 'result'));
+  const methods = h.received().map((m) => m.method).filter(Boolean);
+  assert.deepEqual(methods.slice(0, 4), ['initialize', 'session/resume', 'session/set_model', 'session/prompt']);
+  const resume = h.received().find((m) => m.method === 'session/resume');
+  assert.equal((resume?.params as { sessionId: string }).sessionId, 'earlier-session');
+  const setModel = h.received().find((m) => m.method === 'session/set_model');
+  assert.equal((setModel?.params as { modelId: string }).modelId, 'gemini-4-carbon-low');
+  assert.equal(h.session.meta.geminiSessionId, 'earlier-session');
+});
+
+test('without session/resume it reopens with session/load, and the history it replays is not shown again', async (t) => {
+  const h = harness({ meta: { permissionMode: 'bypassPermissions', geminiSessionId: 'earlier-session' }, env: { FAKE_AGY_NO_RESUME: '1' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('carry on');
+  await until('the result', () => h.events.some((e) => e.type === 'result'));
+  const methods = h.received().map((m) => m.method).filter(Boolean);
+  assert.deepEqual(methods.slice(0, 4), ['initialize', 'session/resume', 'session/load', 'session/prompt']);
+  assert.equal(h.session.meta.geminiSessionId, 'earlier-session');
+  assert.ok(!h.events.some((e) => e.type === 'assistant_text' && /an old answer/.test(e.text)));
+  assert.ok(!h.deltas.join('').includes('an old answer'));
+});
+
+test('a lost Antigravity session starts afresh and is told the chat so far', async (t) => {
+  const h = harness({ meta: { permissionMode: 'bypassPermissions', geminiSessionId: 'gone' }, env: { FAKE_AGY_RESUME_FAIL: '1' } });
+  t.after(() => h.session.dispose());
+  append(h.session, { type: 'user_message', text: 'What is the plan for the parser?' });
+  append(h.session, { type: 'assistant_text', text: 'Rewrite the tokenizer first.' });
+  h.session.sendMessage('and then?');
+  await until('the result', () => h.events.some((e) => e.type === 'result'));
+  const methods = h.received().map((m) => m.method).filter(Boolean);
+  assert.deepEqual(methods.slice(0, 5), ['initialize', 'session/resume', 'session/load', 'session/new', 'session/prompt']);
+  assert.equal(h.session.meta.geminiSessionId, RECORDED_ID);
+  assert.ok(h.events.some((e) => e.type === 'status' && /could not be reopened/.test(e.detail ?? '')));
+  const prompt = h.received().find((m) => m.method === 'session/prompt');
+  const text = ((prompt?.params as { prompt: Array<{ text?: string }> }).prompt.at(-1)?.text) ?? '';
+  assert.match(text, /User: What is the plan for the parser\?/);
+  assert.match(text, /Assistant: Rewrite the tokenizer first\./);
+  assert.match(text, /and then\?$/);
+});
+
+test('stop cancels the Gemini turn', async (t) => {
+  const h = harness({ env: { FAKE_AGY_HANG: '1' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('count to a million');
+  await until('the first words', () => h.deltas.length > 0);
+  await h.session.interrupt();
+  await until('the result', () => h.events.some((e) => e.type === 'result'));
+  assert.ok(h.received().some((m) => m.method === 'session/cancel'));
+  const result = h.events.find((e) => e.type === 'result') as Extract<ChatEvent, { type: 'result' }>;
+  assert.equal(result.summary, 'Stopped');
+  assert.equal(h.session.status, 'idle');
+});
+
+test('images go to Gemini as ACP image blocks', async (t) => {
+  const h = harness({ meta: { permissionMode: 'bypassPermissions' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('what is this', [{ kind: 'image', name: 'shot.png', mediaType: 'image/png', data: 'iVBORw0KGgo=' }]);
+  await until('the result', () => h.events.some((e) => e.type === 'result'));
+  const prompt = h.received().find((m) => m.method === 'session/prompt');
+  const blocks = (prompt?.params as { prompt: unknown[] }).prompt;
+  assert.deepEqual(blocks[0], { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' });
+  assert.deepEqual(blocks[1], { type: 'text', text: 'what is this' });
+});
+
+test('without agy the chat says so instead of hanging', () => {
+  const h = harness({ command: null });
+  h.session.sendMessage('hello');
+  assert.equal(h.session.status, 'idle');
+  assert.ok(h.events.some((e) => e.type === 'status' && /not installed/.test(e.detail ?? '')));
+});
+
+test('choosing a model on a Gemini chat keeps Claude’s choice', async () => {
+  const h = harness({ meta: { model: 'opus' } });
+  await h.session.setOptions({ model: 'gemini-4-neon-low', effort: 'max' });
+  assert.equal(h.session.meta.geminiModel, 'gemini-4-neon-low');
+  assert.equal(h.session.meta.model, 'opus');
+  assert.equal(h.session.meta.effort, undefined);
+});
+
+test('moving a Claude chat to Gemini tells Gemini the conversation, and records the move', async (t) => {
+  const h = harness({ meta: { engine: undefined, sdkSessionId: 'claude-conv', permissionMode: 'bypassPermissions' } });
+  t.after(() => h.session.dispose());
+  append(h.session, { type: 'user_message', text: 'Fix the login bug' });
+  append(h.session, { type: 'tool_use', toolUseId: 'a', toolName: 'Read', input: {} });
+  append(h.session, { type: 'tool_use', toolUseId: 'b', toolName: 'Edit', input: {} });
+  append(h.session, { type: 'assistant_text', text: 'Fixed: the token was compared before trimming.' });
+  const before = h.session.eventCount;
+  h.session.setEngine('gemini');
+  assert.equal(h.session.engine, 'gemini');
+  assert.equal(h.session.meta.engineSeen?.claude, before);
+  const moved = h.events.at(-1) as Extract<ChatEvent, { type: 'status' }>;
+  assert.equal(moved.detail, 'Now on Gemini.');
+
+  h.session.sendMessage('Now add a test');
+  await until('the result', () => h.events.some((e) => e.type === 'result'));
+  const prompt = h.received().find((m) => m.method === 'session/prompt');
+  const text = ((prompt?.params as { prompt: Array<{ text?: string }> }).prompt.at(-1)?.text) ?? '';
+  assert.match(text, /^\[Context from this chat: part of it ran on another assistant \(Claude\)/);
+  assert.match(text, /User: Fix the login bug\n\(tools used: Read, Edit\)\nAssistant: Fixed: the token/);
+  assert.match(text, /Now add a test$/);
+  // The user's message is recorded as they wrote it.
+  assert.ok(h.events.some((e) => e.type === 'user_message' && e.text === 'Now add a test'));
+
+  // Back on Claude: its own conversation resumes, told only what Gemini did.
+  h.session.setEngine('claude');
+  assert.equal((h.events.at(-1) as Extract<ChatEvent, { type: 'status' }>).detail, 'Back on Claude.');
+  assert.equal(h.session.meta.engine, undefined);
+  const handoff = (h.session as unknown as { takeHandoff(e: string, seq: number): string | null }).takeHandoff('claude', h.session.eventCount);
+  assert.ok(handoff);
+  assert.match(handoff, /another assistant \(Gemini\)/);
+  assert.match(handoff, /User: Now add a test/);
+  assert.match(handoff, /Assistant: The directory contains only/);
+  assert.doesNotMatch(handoff, /Fix the login bug/);
+  // Told once: the next message has nothing new to tell.
+  assert.equal((h.session as unknown as { takeHandoff(e: string, seq: number): string | null }).takeHandoff('claude', h.session.eventCount), null);
+});
+
+test('a Claude chat that never moved is never handed anything', () => {
+  const h = harness({ meta: { engine: undefined, sdkSessionId: 'claude-conv' } });
+  append(h.session, { type: 'user_message', text: 'hello' });
+  append(h.session, { type: 'assistant_text', text: 'hi' });
+  const take = (h.session as unknown as { takeHandoff(e: string, seq: number): string | null }).takeHandoff.bind(h.session);
+  assert.equal(take('claude', h.session.eventCount), null);
+});
+
+test('moving is refused mid-turn', async (t) => {
+  const h = harness({ env: { FAKE_AGY_HANG: '1' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('long job');
+  assert.throws(() => h.session.setEngine('claude'), /working/);
+  assert.equal(h.session.engine, 'gemini');
+});
+
+test('Continue on Gemini: offered when Claude is out of quota and Gemini is signed in', () => {
+  const offered = harness({ meta: { engine: undefined }, geminiAvailable: true });
+  (offered.session as unknown as { parkForLimit(t: string): void }).parkForLimit("You've hit your limit · resets 5pm");
+  const notice = offered.events.at(-1) as Extract<ChatEvent, { type: 'status' }>;
+  assert.equal(notice.action, 'gemini');
+  offered.session.dispose();
+
+  const notSignedIn = harness({ meta: { engine: undefined }, geminiAvailable: false });
+  (notSignedIn.session as unknown as { parkForLimit(t: string): void }).parkForLimit("You've hit your limit · resets 5pm");
+  assert.equal((notSignedIn.events.at(-1) as Extract<ChatEvent, { type: 'status' }>).action, undefined);
+  notSignedIn.session.dispose();
+
+  const overloaded = harness({ meta: { engine: undefined }, geminiAvailable: true });
+  (overloaded.session as unknown as { parkForLimit(t: string, o: object): void }).parkForLimit('overloaded', { overloaded: true });
+  assert.equal((overloaded.events.at(-1) as Extract<ChatEvent, { type: 'status' }>).action, undefined);
+  overloaded.session.dispose();
+});
+
+test('Continue on Gemini carries the parked turn over at once', async (t) => {
+  const h = harness({ meta: { engine: undefined, permissionMode: 'bypassPermissions' }, geminiAvailable: true });
+  t.after(() => h.session.dispose());
+  (h.session as unknown as { parkForLimit(t: string): void }).parkForLimit("You've hit your limit · resets 5pm");
+  assert.ok(h.session.retryAt);
+  h.session.setEngine('gemini');
+  assert.equal(h.session.retryAt, null);
+  await until('the result', () => h.events.some((e) => e.type === 'result'));
+  assert.ok(h.events.some((e) => e.type === 'user_message' && /continue/i.test(e.text)));
+  assert.ok(!h.events.some((e) => e.type === 'status' && /Queued retry cancelled/.test(e.detail ?? '')));
+});
+
+test('a daemon restart mid-turn queues a Gemini turn, and the retry runs on Gemini without touching Claude accounts', async (t) => {
+  const h = harness({ env: { FAKE_AGY_HANG: '1' } });
+  h.session.sendMessage('long job');
+  await until('the first words', () => h.deltas.length > 0);
+  assert.equal(h.session.parkForRestart(), true);
+  await h.session.dispose();
+
+  // The restarted daemon: a new session object for the same chat, its turn restored.
+  const again = harness({ meta: { ...h.session.meta, permissionMode: 'bypassPermissions' } });
+  t.after(() => again.session.dispose());
+  again.session.restorePending();
+  (again.session as unknown as { runPendingRetry(): void }).runPendingRetry();
+  await until('the result', () => again.events.some((e) => e.type === 'result'));
+  assert.ok(!again.logs.includes('beforeRetry'));
+  const resume = again.received().find((m) => m.method === 'session/resume');
+  assert.equal((resume?.params as { sessionId: string }).sessionId, RECORDED_ID);
+});
+
+test('an account switch leaves a Gemini turn alone', () => {
+  const h = harness();
+  (h.session as unknown as { status: string }).status = 'running';
+  assert.equal(h.session.parkForAccountSwitch(Date.now(), 'other', 'limit'), false);
+});

@@ -8,6 +8,8 @@ import type {
   AttachmentRef,
   ChatActivity,
   ChatEvent,
+  Engine,
+  EngineModel,
   PersistedEvent,
   RateLimits,
   SessionStatus,
@@ -46,6 +48,9 @@ import {
   withoutTag,
 } from './titler.js';
 import { incidentNotice } from './statusPage.js';
+import type { AcpCommand } from './acp.js';
+import { GeminiRunner, type AcpBlock, type GeminiHost, type GeminiTurnEnd } from './geminiRunner.js';
+import { ENGINE_NAMES, buildHandoff } from './handoff.js';
 import type { StatusIncident } from './statusPage.js';
 import { friendlyError, isSetupFailure, needsSignIn } from './errorHints.js';
 import {
@@ -118,7 +123,8 @@ class InputQueue<T> implements AsyncIterable<T> {
 /** "Bash: docker rm -f x", short enough for one line in the chat. */
 export function autoApprovedLine(toolName: string, input: Record<string, unknown> | undefined): string {
   const o = input ?? {};
-  const detail = ['command', 'file_path', 'path', 'url', 'pattern'].map((k) => o[k]).find((v) => typeof v === 'string' && v.trim());
+  // Antigravity names its arguments its own way (CommandLine, Path).
+  const detail = ['command', 'file_path', 'path', 'url', 'pattern', 'CommandLine', 'Path', 'AbsolutePath', 'Url'].map((k) => o[k]).find((v) => typeof v === 'string' && v.trim());
   const text = typeof detail === 'string' ? detail.replace(/\s+/g, ' ').trim() : '';
   return text ? `${toolName}: ${text.length > 160 ? `${text.slice(0, 159)}…` : text}` : toolName;
 }
@@ -199,6 +205,28 @@ export interface SessionCallbacks {
   beforeRetry(sessionId?: string): string | null;
   /** The set of subagents working for this session changed. */
   onAgents(sessionId: string, agents: Array<{ id: string; description: string }>): void;
+  /** How to start Antigravity's ACP server (`agy acp`); null when it is not installed. */
+  geminiCommand?(): AcpCommand | null;
+  /** Antigravity is installed and signed in: a Claude chat out of quota may offer to continue there. */
+  geminiAvailable?(): boolean;
+  /** The Gemini models an Antigravity session listed. */
+  onGeminiModels?(models: EngineModel[]): void;
+}
+
+/** "Rate limit reached ..." notices that may offer Gemini: a real limit with nowhere left on Claude. */
+function offersGemini(why: string): boolean {
+  return why !== 'switched' && why !== 'cooldown' && why !== 'stalled' && why !== 'overloaded' && why !== 'launch-failed';
+}
+
+/** What Antigravity's failure means for the person reading the chat. */
+export function geminiErrorText(message: string): string {
+  if (/sign ?in|log ?in|unauthenticated|credentials/i.test(message)) {
+    return `Antigravity is not signed in on this server. Sign in to Google from the model menu, then send the message again. (${message})`;
+  }
+  if (/quota|exhaust|rate.?limit|429/i.test(message)) {
+    return `Gemini's quota is used up for now. (${message})`;
+  }
+  return `Gemini failed: ${message}`;
 }
 
 /** A turn the plan limit rejected, held until the window resets. */
@@ -358,6 +386,10 @@ export class DaemonSession {
   private logFd: number | null = null;
   /** Usage of the most recent assistant API call — the true context size. */
   private lastCallUsage: Record<string, unknown> | null = null;
+  /** Runs this chat's turns while it is on Gemini; created on its first message there. */
+  private gemini: GeminiRunner | null = null;
+  /** Engines whose own conversation was lost: their next message is told the recent chat. */
+  private readonly lostContext = new Set<Engine>();
 
   constructor(meta: SessionMeta, callbacks: SessionCallbacks) {
     this.meta = meta;
@@ -521,6 +553,7 @@ export class DaemonSession {
           }
         : { kind: 'file', label: a.path, path: a.path },
     );
+    const seq = this.totalCount;
     this.appendEvent({
       type: 'user_message',
       text,
@@ -528,6 +561,25 @@ export class DaemonSession {
       ...(clientMessageId ? { clientMessageId } : {}),
     });
 
+    const filePaths = attachments.filter((a) => a.kind === 'file') as Array<{ path: string }>;
+    const fullText = filePaths.length
+      ? `${text}\n\nAttached files (read them as needed):\n${filePaths.map((a) => a.path).join('\n')}`
+      : text;
+
+    // A new message supersedes anything parked: the user is driving now, and
+    // silently sending an old turn first would be a surprise.
+    if (this.pending) this.cancelPendingRetry('superseded by a new message');
+
+    if (this.engine === 'gemini') {
+      this.sendToGemini(fullText, attachments, seq);
+      return true;
+    }
+
+    // Nothing to send into: the session already said why, and pushing anyway
+    // would leave it "running" forever against a query that never started.
+    // Accepted either way: the message is in the transcript, and the session
+    // has said why nothing ran -- resending it would only add a second copy.
+    if (!this.ensureQuery()) return true;
     const content: unknown[] = [];
     for (const a of attachments) {
       if (a.kind === 'image') {
@@ -537,21 +589,9 @@ export class DaemonSession {
         });
       }
     }
-    const filePaths = attachments.filter((a) => a.kind === 'file') as Array<{ path: string }>;
-    const fullText = filePaths.length
-      ? `${text}\n\nAttached files (read them as needed):\n${filePaths.map((a) => a.path).join('\n')}`
-      : text;
-    content.push({ type: 'text', text: fullText });
-
-    // A new message supersedes anything parked: the user is driving now, and
-    // silently sending an old turn first would be a surprise.
-    if (this.pending) this.cancelPendingRetry('superseded by a new message');
-
-    // Nothing to send into: the session already said why, and pushing anyway
-    // would leave it "running" forever against a query that never started.
-    // Accepted either way: the message is in the transcript, and the session
-    // has said why nothing ran -- resending it would only add a second copy.
-    if (!this.ensureQuery()) return true;
+    // After ensureQuery: it is what finds out a conversation was lost.
+    const handoff = this.takeHandoff('claude', seq);
+    content.push({ type: 'text', text: `${handoff ?? ''}${fullText}` });
     const envelope = {
       type: 'user',
       message: { role: 'user', content },
@@ -562,6 +602,196 @@ export class DaemonSession {
     this.setStatus('running');
     this.armStallWatchdog();
     return true;
+  }
+
+  /** What runs this chat's turns. */
+  get engine(): Engine {
+    return this.meta.engine ?? 'claude';
+  }
+
+  /** The Gemini model Antigravity reports running, while it runs this chat. */
+  get geminiActiveModel(): string | undefined {
+    return this.gemini?.currentModel;
+  }
+
+  /** Record that `engine` has seen everything before `seq`. */
+  private markSeen(engine: Engine, seq: number): void {
+    if (this.meta.engineSeen?.[engine] === seq) return;
+    this.meta.engineSeen = { ...this.meta.engineSeen, [engine]: seq };
+    this.callbacks.onMetaChanged();
+  }
+
+  /**
+   * The account of what `engine` missed, for the message at `seq`, or null.
+   *
+   * Due when the other engine ran here after this one last did (each engine's
+   * mark is moved on as it runs, and the engine being left is marked when a
+   * chat moves), or when this engine's own conversation was lost. Either way
+   * the engine has now seen up to this message.
+   */
+  private takeHandoff(engine: Engine, seq: number): string | null {
+    const other: Engine = engine === 'claude' ? 'gemini' : 'claude';
+    const seen = this.meta.engineSeen?.[engine];
+    const otherSeen = this.meta.engineSeen?.[other];
+    const lost = this.lostContext.delete(engine);
+    const due = lost || (otherSeen !== undefined && otherSeen > (seen ?? -1));
+    this.markSeen(engine, seq + 1);
+    if (!due) return null;
+    const floor = lost ? (this.meta.clearedAt ?? 0) : (seen ?? this.meta.clearedAt ?? 0);
+    // A long chat is read from its tail: the account keeps the newest anyway.
+    const from = Math.max(floor, seq - 1500);
+    if (from >= seq) return null;
+    const tailStart = this.totalCount - this.tail.length;
+    const events =
+      from >= tailStart ? this.tail.slice(from - tailStart, seq - tailStart) : readRange(allLogFiles(this.meta.id), from, seq);
+    return buildHandoff(events, engine);
+  }
+
+  private sendToGemini(text: string, attachments: Attachment[], seq: number): void {
+    if (!this.gemini) {
+      const command = this.callbacks.geminiCommand?.() ?? null;
+      if (!command) {
+        this.appendEvent({
+          type: 'status',
+          status: 'error',
+          detail: 'Antigravity (agy) is not installed on this server, so this chat cannot run on Gemini. Install it, or move the chat back to Claude.',
+        });
+        this.setStatus('idle');
+        return;
+      }
+      this.gemini = new GeminiRunner(this.geminiHost(), command);
+    }
+    this.gemini.send(() => {
+      const blocks: AcpBlock[] = [];
+      for (const a of attachments) if (a.kind === 'image') blocks.push({ type: 'image', mimeType: a.mediaType, data: a.data });
+      blocks.push({ type: 'text', text: `${this.takeHandoff('gemini', seq) ?? ''}${text}` });
+      return blocks;
+    });
+    this.setStatus('running');
+    this.armStallWatchdog();
+  }
+
+  /** The chat as the Gemini runner sees it. */
+  private geminiHost(): GeminiHost {
+    return {
+      meta: this.meta,
+      workingDirectory: () => this.workingDirectory(),
+      append: (event) => this.appendEvent(event),
+      delta: (text) => this.callbacks.onDelta(this.meta.id, text),
+      thinkingDelta: (text) => this.callbacks.onThinkingDelta?.(this.meta.id, text),
+      metaChanged: () => this.callbacks.onMetaChanged(),
+      retitle: (title) => this.geminiRetitle(title),
+      askPermission: (toolName, input) => this.askToolPermission(toolName, input),
+      cancelPermissions: () => {
+        for (const [requestId, pending] of [...this.pendingPermissions.entries()]) {
+          if (!pending.isQuestion) this.resolvePermission(requestId, false, 'Stopped.');
+        }
+      },
+      touch: () => {
+        this.lastSdkActivityAt = Date.now();
+      },
+      contextLost: (previous) => {
+        this.lostContext.add('gemini');
+        this.appendEvent({
+          type: 'status',
+          status: 'error',
+          detail:
+            `Gemini's earlier conversation (session ${previous}) could not be reopened — continuing as a new ` +
+            'Gemini session, told what happened in this chat. The transcript above is preserved.',
+        });
+      },
+      turnEnded: (end) => this.geminiTurnEnded(end),
+      turnFailed: (message) => {
+        this.callbacks.log(`session ${this.meta.id} Gemini turn failed: ${message}`);
+        this.setStatus('error', geminiErrorText(message));
+      },
+      models: (models) => this.callbacks.onGeminiModels?.(models),
+      log: (message) => this.callbacks.log(message),
+    };
+  }
+
+  private geminiTurnEnded(end: GeminiTurnEnd): void {
+    const summary = end.stopReason === 'cancelled' ? 'Stopped' : end.text.trim() || `Turn finished (${end.stopReason})`;
+    this.appendEvent({
+      type: 'result',
+      summary: summarize(summary, 400),
+      ...(end.contextTokens ? { contextTokens: end.contextTokens } : {}),
+      ...(end.contextWindow ? { contextWindow: end.contextWindow } : {}),
+      ...(end.turnTokens ? { turnTokens: end.turnTokens } : {}),
+    });
+    this.meta.turns = (this.meta.turns ?? 0) + 1;
+    this.markSeen('gemini', this.totalCount);
+    this.consecutiveRetries = 0;
+    this.callbacks.onActivity?.(this.meta.id);
+    if (!this.gemini?.queued) this.setStatus('idle');
+  }
+
+  /** Antigravity named the conversation: taken like a generated name, never over one the person gave. */
+  private geminiRetitle(name: string): void {
+    if (this.meta.titleSetByUser) return;
+    const title = composeTitle(projectTag(this.meta.cwd), withoutTag(name));
+    if (title === this.meta.title) return;
+    if (this.meta.titledAt !== undefined) this.meta.pastTitles = rememberTitle(this.meta.pastTitles ?? [], this.meta.title);
+    this.meta.titledAt = Date.now();
+    this.meta.title = title;
+    this.callbacks.log(`session ${this.meta.id} named itself "${title}" (Antigravity)`);
+    this.callbacks.onRetitled();
+  }
+
+  /** A tool permission outside the SDK's canUseTool (Gemini's): the chat's mode decides, else the person. */
+  private askToolPermission(toolName: string, input: Record<string, unknown>): Promise<boolean> {
+    if (this.meta.autoApprove) {
+      this.appendEvent({ type: 'status', status: this.status, detail: `Super bypass allowed: ${autoApprovedLine(toolName, input)}` });
+      return Promise.resolve(true);
+    }
+    if (this.meta.permissionMode === 'bypassPermissions') return Promise.resolve(true);
+    const requestId = randomUUID();
+    this.appendEvent({ type: 'permission_request', requestId, toolName, input });
+    return new Promise((resolve) => {
+      this.pendingPermissions.set(requestId, { isQuestion: false, settle: (allow) => resolve(allow) });
+    });
+  }
+
+  /**
+   * Move the chat to the other engine. Each keeps its own conversation; the
+   * one taking over is told, with the next message, what happened here since
+   * it last ran. A turn parked for a limit continues there at once: that is
+   * what "Continue on Gemini" asks for.
+   */
+  setEngine(engine: Engine): void {
+    const from = this.engine;
+    if (engine === from) return;
+    if (this.status === 'running' || activeAgents(this.agents, Date.now()).length > 0 || this.gemini?.running) {
+      throw new Error('This chat is working. Stop it, or wait for it to finish, before moving it to another engine.');
+    }
+    // The engine being left has seen everything up to here.
+    this.markSeen(from, this.totalCount);
+    if (from === 'gemini') void this.gemini?.stop();
+    else this.disposeActiveQuery();
+    const parked = this.pending !== null;
+    if (parked) {
+      this.stopStatusWatch();
+      this.namedIncident = null;
+      if (this.retryTimer) {
+        clearTimeout(this.retryTimer);
+        this.retryTimer = null;
+      }
+      this.pending = null;
+      this.consecutiveRetries = 0;
+      this.clearPersistedPending();
+    }
+    if (engine === 'claude') delete this.meta.engine;
+    else this.meta.engine = engine;
+    this.callbacks.onMetaChanged();
+    this.callbacks.log(`session ${this.meta.id} moved from ${from} to ${engine}`);
+    if (this.status === 'error') this.status = 'idle';
+    const returning = engine === 'claude' ? Boolean(this.meta.sdkSessionId) : Boolean(this.meta.geminiSessionId);
+    this.appendEvent({
+      type: 'status',
+      status: this.status,
+      detail: `${returning ? 'Back on' : 'Now on'} ${ENGINE_NAMES[engine]}.`,
+    });
+    if (parked) this.sendMessage(RESUME_MESSAGE);
   }
 
   /**
@@ -679,6 +909,9 @@ export class DaemonSession {
           : opts.overloaded
             ? `Claude's servers were still overloaded after ${maxAttempts} automatic retries over ${humanSpan(maxAttempts * OVERLOAD_RETRY_MS)} — giving up. This is not a rate limit and not your quota. Send the message again when you're ready.`
             : `Still rate limited after ${maxAttempts} automatic retries — giving up. Send the message again when you're ready.`,
+        ...(!opts.stalled && !opts.overloaded && !opts.launchFailed && this.engine === 'claude' && this.callbacks.geminiAvailable?.() === true
+          ? { action: 'gemini' as const }
+          : {}),
       });
       return;
     }
@@ -718,6 +951,7 @@ export class DaemonSession {
       // times over two hours before giving up. A stall is exactly the case
       // where the existing query cannot be reused.
       this.disposeActiveQuery();
+      void this.gemini?.stop();
     }
     this.consecutiveRetries = attempts;
     this.pending = { text, retryAt: decision.retryAt, attempts };
@@ -727,10 +961,16 @@ export class DaemonSession {
         `retry #${attempts} at ${new Date(decision.retryAt).toISOString()} ` +
         `(${plan.source}${decision.switchedTo ? `, switched to ${decision.switchedTo}` : ''})`,
     );
+    // Out of Claude with nowhere left to switch to: offer Gemini, when it is
+    // signed in here. Offered, not done -- the person decides.
+    const offerGemini =
+      !opts.stalled && !opts.overloaded && !opts.launchFailed && !decision.switchedTo && offersGemini(decision.why) &&
+      this.engine === 'claude' && this.callbacks.geminiAvailable?.() === true;
     this.appendEvent({
       type: 'status',
       status: 'error',
       detail: limitNotice(decision, new Date(decision.retryAt).toISOString()),
+      ...(offerGemini ? { action: 'gemini' as const } : {}),
     });
     this.scheduleRetry();
     if (opts.overloaded) this.watchStatusPage();
@@ -963,7 +1203,7 @@ export class DaemonSession {
     // Whatever the outcome, nothing is parked after this: stop asking.
     this.stopStatusWatch();
     this.namedIncident = null;
-    const switched = this.callbacks.beforeRetry(this.meta.id);
+    const switched = this.engine === 'claude' ? this.callbacks.beforeRetry(this.meta.id) : null;
     this.callbacks.log(
       `session ${this.meta.id} sending "${RESUME_MESSAGE}" (attempt ${pending.attempts}` +
         `${switched ? `, on account ${switched}` : ''})`,
@@ -1040,6 +1280,8 @@ export class DaemonSession {
    * @returns true when a turn was queued.
    */
   parkForAccountSwitch(retryAt: number, account: string | null, reason: string): boolean {
+    // A Claude account change does not touch a turn running on Gemini.
+    if (this.engine === 'gemini') return false;
     if (!this.busy) return false;
     if (this.pending) return true; // the session that was refused, already queued
     this.pending = { text: 'account switch', retryAt, attempts: 0 };
@@ -1073,6 +1315,7 @@ export class DaemonSession {
     this.cwdChecked = false;
     this.effectiveCwd = '';
     this.disposeActiveQuery();
+    void this.gemini?.stop();
     this.callbacks.onMetaChanged();
     this.callbacks.log(`session ${this.meta.id} moved from ${from} to ${cwd}`);
     this.appendEvent({ type: 'status', status: this.status, detail: `Working folder changed to ${cwd}. The next message runs there.` });
@@ -1137,6 +1380,10 @@ export class DaemonSession {
   async interrupt(): Promise<void> {
     // Also drop a queued retry — "stop" must mean stop, including hours from now.
     if (this.pending) this.cancelPendingRetry('interrupted');
+    if (this.engine === 'gemini') {
+      this.gemini?.cancel();
+      return;
+    }
     await this.activeQuery?.interrupt();
   }
 
@@ -1171,6 +1418,7 @@ export class DaemonSession {
       }
     }
     try {
+      await this.gemini?.setMode(mode);
       await this.activeQuery?.setPermissionMode(mode);
     } catch (err) {
       // Surface instead of dying as an unhandled rejection; keep this.status
@@ -1187,6 +1435,24 @@ export class DaemonSession {
     model?: string | null;
     effort?: NonNullable<SessionMeta['effort']> | null;
   }): Promise<void> {
+    if (this.engine === 'gemini') {
+      // Gemini's model is its own; Claude's choice waits for the chat to come back.
+      // Effort is part of a Gemini model's name ("… (High)"), so there is none to set.
+      if (opts.model === undefined) return;
+      if (opts.model && opts.model !== 'default') this.meta.geminiModel = opts.model;
+      else delete this.meta.geminiModel;
+      this.callbacks.onMetaChanged();
+      try {
+        await this.gemini?.setModel(this.meta.geminiModel);
+      } catch (err) {
+        this.appendEvent({
+          type: 'status',
+          status: this.status,
+          detail: `Could not switch the Gemini model: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+      return;
+    }
     if (opts.model !== undefined) this.meta.model = opts.model ?? undefined;
     if (opts.effort !== undefined) this.meta.effort = opts.effort ?? undefined;
     this.callbacks.onMetaChanged();
@@ -1244,8 +1510,10 @@ export class DaemonSession {
     this.input = null;
     const active = this.activeQuery;
     this.activeQuery = null;
+    const gemini = this.gemini;
+    this.gemini = null;
     try {
-      await active?.close();
+      await Promise.all([active?.close(), gemini?.stop()]);
     } catch {
       // already closed/gone
     }
@@ -1365,6 +1633,7 @@ export class DaemonSession {
           'continuing as a new Claude session. The transcript above is preserved.',
       });
       this.meta.sdkSessionId = undefined;
+      this.lostContext.add('claude');
       this.callbacks.onMetaChanged();
     }
     this.input = new InputQueue();
@@ -1835,6 +2104,7 @@ export class DaemonSession {
           ...(turnTokens ? { turnTokens } : {}),
         });
         this.meta.turns = (this.meta.turns ?? 0) + 1;
+        if (this.engine === 'claude') this.markSeen('claude', this.totalCount);
         void this.maybeRetitle();
         // A plan limit comes back as an ordinary result, so decide here whether
         // this turn actually finished or was refused.

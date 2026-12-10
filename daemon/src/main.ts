@@ -21,6 +21,7 @@ import { query } from '@anthropic-ai/claude-agent-sdk';
 import type {
   AccountInfo,
   BoardAgent,
+  EngineModel,
   ChatActivity,
   ModelDescriptor,
   PersistedEvent,
@@ -41,6 +42,7 @@ import { releaseLock } from './lock.js';
 import { claimOwnership } from './ownership.js';
 import { Registry } from './registry.js';
 import { DaemonSession } from './session.js';
+import { GEMINI_STATUS_TTL_MS, GeminiLogins, GeminiState, agyAcpCommand, agyBinary } from './gemini.js';
 import { fetchOpenIncidents } from './statusPage.js';
 import type { StatusIncident } from './statusPage.js';
 import { importClaudeSession, listClaudeSessions } from './importer.js';
@@ -489,9 +491,19 @@ async function fetchUsageFrom(activeQuery: unknown): Promise<void> {
   }
 }
 
+// ---------- Gemini (Antigravity) -------------------------------------------
+
+const gemini = new GeminiState(() => agyBinary());
+const geminiLogins = new GeminiLogins(() => agyBinary(), logLine);
+
 const callbacks = {
   onModels(models: unknown[]): void {
     cacheModels(models);
+  },
+  geminiCommand: agyAcpCommand,
+  geminiAvailable: (): boolean => gemini.available,
+  onGeminiModels(models: EngineModel[]): void {
+    gemini.rememberModels(models);
   },
   onRateLimit(info: Record<string, unknown>, sessionId?: string): void {
     // Each chat reports the limits of the account it runs on.
@@ -696,17 +708,22 @@ function sessionInfo(id: string): SessionInfo {
   const live = sessions.get(id);
   const dir = accountOf(id);
   const account = accountsStore.list().find((a) => accountKey(a.configDir) === accountKey(dir));
+  const onGemini = meta.engine === 'gemini';
+  // On Gemini, `model` and `activeModel` are Gemini's: the model menu shows the engine in use.
+  const model = onGemini ? meta.geminiModel : meta.model;
+  const activeModel = onGemini ? live?.geminiActiveModel : meta.activeModel;
   return {
     id: meta.id,
     title: meta.title,
     cwd: meta.cwd,
+    engine: meta.engine ?? 'claude',
     ...(account ? { account: account.name, accountDir: account.configDir } : {}),
     status: live?.status ?? 'idle',
     permissionMode: meta.permissionMode ?? 'default',
     ...(meta.autoApprove ? { autoApprove: true } : {}),
-    ...(meta.model ? { model: meta.model } : {}),
-    ...(meta.activeModel ? { activeModel: meta.activeModel } : {}),
-    ...(meta.effort ? { effort: meta.effort } : {}),
+    ...(model ? { model } : {}),
+    ...(activeModel ? { activeModel } : {}),
+    ...(meta.effort && !onGemini ? { effort: meta.effort } : {}),
     createdAt: meta.createdAt,
     lastActivityAt: meta.lastActivityAt,
     eventCount: live?.eventCount ?? 0,
@@ -767,9 +784,27 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
       return registry.list().map((meta) => sessionInfo(meta.id));
     case 'createSession': {
       const meta = registry.create(req.cwd, req.title);
+      if (req.engine === 'gemini') {
+        meta.engine = 'gemini';
+        registry.save();
+      }
       broadcastAll({ kind: 'sessions_changed' });
       return sessionInfo(meta.id);
     }
+    case 'setSessionEngine': {
+      if (req.engine !== 'claude' && req.engine !== 'gemini') throw new Error(`Unknown engine: ${String(req.engine)}`);
+      getSession(req.sessionId).setEngine(req.engine);
+      broadcastAll({ kind: 'sessions_changed' });
+      return sessionInfo(req.sessionId);
+    }
+    case 'listGeminiModels':
+      return gemini.listModels();
+    case 'geminiStatus':
+      return gemini.read();
+    case 'startGeminiLogin':
+      return geminiLogins.start();
+    case 'finishGeminiLogin':
+      return geminiLogins.finish(req.loginId, req.code).then(() => gemini.read(true));
     case 'forkSession': {
       const meta = registry.fork(req.sessionId, (from, to) => {
         try {
@@ -1310,6 +1345,11 @@ async function start(): Promise<void> {
   void readAllLimits();
   const limitsTimer = setInterval(() => void readAllLimits(), LIMITS_POLL_MS);
   limitsTimer.unref();
+  // Whether Gemini can be offered when Claude runs out has to be known then,
+  // not asked for: read it now and keep it fresh.
+  void gemini.read();
+  const geminiTimer = setInterval(() => void gemini.read(), GEMINI_STATUS_TTL_MS);
+  geminiTimer.unref();
 
   let finished = false;
   const finish = (): void => {

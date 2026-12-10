@@ -1,4 +1,6 @@
 import { shareAccountSetup } from './sharedSetup.js';
+import { syncGeminiSetup } from './geminiSetup.js';
+import type { BoardAccess } from './boardMcp.js';
 import { TokenMeter } from './tokenFlow.js';
 import { findGitDir, registeredWorktrees, workPlaces } from './gitBranch.js';
 import { dirsInUseBySession } from './activeDirs.js';
@@ -381,19 +383,36 @@ async function readAllLimits(): Promise<void> {
   if (changed) broadcastAll({ kind: 'accounts', accounts: accountsWithUsage() });
 }
 
+function syncSharedSetup(dirs: { claudeDir: string; accountsDir: string }): void {
+  const defaultClaudeJson = path.join(path.dirname(dirs.claudeDir), '.claude.json');
+  shareUserConfig(dirs.claudeDir, dirs.accountsDir, logLine);
+  // MCP servers, plugins and settings (and their logins) the same in every account.
+  try {
+    shareAccountSetup({ claudeDir: dirs.claudeDir, defaultClaudeJson, accountsDir: dirs.accountsDir }, logLine);
+  } catch (err) {
+    logLine(`sharing the account setup failed: ${String(err)}`);
+  }
+  try {
+    syncGeminiSetup(
+      {
+        claudeDir: dirs.claudeDir,
+        defaultClaudeJson,
+        accountsDir: dirs.accountsDir,
+        geminiConfigDir: path.join(path.dirname(dirs.claudeDir), '.gemini', 'config'),
+      },
+      logLine,
+    );
+  } catch (err) {
+    logLine(`syncing Gemini setup failed: ${String(err)}`);
+  }
+}
+
 function pollAccounts(): void {
   const accounts = accountsStore.list();
   if (JSON.stringify(accounts) === lastAccountsJson) return;
   // A newly logged-in account starts with no memory and no skills; give it the
   // shared ones before it is offered for use.
-  const { claudeDir, accountsDir } = accountsStore.dirs;
-  shareUserConfig(claudeDir, accountsDir, logLine);
-  // MCP servers, plugins and settings (and their logins) the same in every account.
-  try {
-    shareAccountSetup({ claudeDir: claudeDir, defaultClaudeJson: path.join(path.dirname(claudeDir), '.claude.json'), accountsDir: accountsDir }, logLine);
-  } catch (err) {
-    logLine(`sharing the account setup failed: ${String(err)}`);
-  }
+  syncSharedSetup(accountsStore.dirs);
   broadcastAccounts(accounts);
 }
 
@@ -622,6 +641,20 @@ function activeGeminiStatusAccount(): string | null {
   return list.find((a) => a.signedIn)?.configDir ?? geminiAccountsStore.active;
 }
 
+let boardMcpPort: number | null = null;
+
+function boardAccess(sessionId: string): BoardAccess {
+  return {
+    read: () => boards.get(sessionId),
+    update: (update) => boards.update(sessionId, update, getSession(sessionId).eventCount),
+    differences: (board) => differences(board, runningIn(sessionId)),
+    assign: (places) => {
+      assignWork(boards.get(sessionId), getSession(sessionId).liveAgents, places);
+      activityChanged(sessionId);
+    },
+  };
+}
+
 const callbacks = {
   onModels(models: unknown[]): void {
     cacheModels(models);
@@ -715,15 +748,10 @@ const callbacks = {
     broadcast(sessionId, { kind: 'agents', sessionId, agents });
   },
   boardOptions(sessionId: string) {
-    return boardTool?.boardOptions({
-      read: () => boards.get(sessionId),
-      update: (update) => boards.update(sessionId, update, getSession(sessionId).eventCount),
-      differences: (board) => differences(board, runningIn(sessionId)),
-      assign: (places) => {
-        assignWork(boards.get(sessionId), getSession(sessionId).liveAgents, places);
-        activityChanged(sessionId);
-      },
-    });
+    return boardTool?.boardOptions(boardAccess(sessionId));
+  },
+  boardMcpUrl(sessionId: string): string | undefined {
+    return boardMcpPort !== null ? `http://127.0.0.1:${boardMcpPort}/mcp/taskboard/${encodeURIComponent(sessionId)}` : undefined;
   },
   onMetaChanged(): void {
     registry.save();
@@ -1427,56 +1455,63 @@ async function start(): Promise<void> {
       });
     });
   }
-  if (mobilePort !== null) {
-    // Loaded only when switched on: the gateway pulls in `ws`, and a daemon
-    // that most people run without it must never fail to start over it.
-    void import('./gateway.js')
-      .then(({ startGateway }) => startGateway<Client>({
-      port: mobilePort,
-      handlers: {
-        // Streamed text gathered a few times a second: on a phone each frame is
-        // radio time and a redraw (see coalesce.ts).
-        open: (send) => {
-          const sender = coalescingSender(send as (message: ServerMessage) => void);
-          const client = openClient((m) => sender.send(m));
-          client.dispose = sender.close;
-          return client;
-        },
-        // The phone's requests leave a trace: every refusal with its reason, and
-        // each message and finished upload, so a queue stuck on a phone can be
-        // read from here instead of guessed at.
-        request: async (client, req) => {
-          const r = req as unknown as Request;
-          try {
-            const opStarted = Date.now();
-            const result = await handleRequest(client, r);
-            if (r.op === 'uploadChunk') logLine(uploadTiming('socket', r.uploadId, Buffer.byteLength(r.data ?? '', 'base64'), r.offset, opStarted, opStarted, Date.now()));
-            if (r.op === 'sendMessage') logLine(`gateway sendMessage ${r.clientMessageId ?? '-'} to ${r.sessionId}: ${(result as { duplicate?: boolean })?.duplicate ? 'duplicate' : 'accepted'}`);
-            if (r.op === 'uploadChunk' && (result as { path?: string })?.path) logLine(`gateway upload ${r.uploadId} done: ${(result as { path: string }).path}`);
-            return result;
-          } catch (err) {
-            logLine(`gateway ${r.op} failed: ${err instanceof Error ? err.message : String(err)}`);
-            throw err;
-          }
-        },
-        close: (client) => {
-          client.dispose?.();
-          closeClient(client);
-        },
-      },
-      log: logLine,
-      http: (req, res, url) => {
-        if (req.method !== 'PUT' || !url.endsWith('/upload')) return false;
-        handleHttpUpload(req, res, (id) => registry.get(id) !== undefined, logLine);
-        return true;
-      },
-    }))
-      .catch((err: unknown) => {
-      // A taken port must not take the daemon with it: the editor does not
-      // need the gateway, and losing every chat to a port clash would be absurd.
-      logLine(`gateway did not start on port ${mobilePort}: ${String(err)}`);
-    });
-  }
+  const gatewayReady =
+    mobilePort !== null
+      ? // Loaded only when switched on: the gateway pulls in `ws`, and a daemon
+        // that most people run without it must never fail to start over it.
+        import('./gateway.js')
+          .then(({ startGateway }) =>
+            startGateway<Client>({
+              port: mobilePort,
+              handlers: {
+                // Streamed text gathered a few times a second: on a phone each frame is
+                // radio time and a redraw (see coalesce.ts).
+                open: (send) => {
+                  const sender = coalescingSender(send as (message: ServerMessage) => void);
+                  const client = openClient((m) => sender.send(m));
+                  client.dispose = sender.close;
+                  return client;
+                },
+                // The phone's requests leave a trace: every refusal with its reason, and
+                // each message and finished upload, so a queue stuck on a phone can be
+                // read from here instead of guessed at.
+                request: async (client, req) => {
+                  const r = req as unknown as Request;
+                  try {
+                    const opStarted = Date.now();
+                    const result = await handleRequest(client, r);
+                    if (r.op === 'uploadChunk') logLine(uploadTiming('socket', r.uploadId, Buffer.byteLength(r.data ?? '', 'base64'), r.offset, opStarted, opStarted, Date.now()));
+                    if (r.op === 'sendMessage') logLine(`gateway sendMessage ${r.clientMessageId ?? '-'} to ${r.sessionId}: ${(result as { duplicate?: boolean })?.duplicate ? 'duplicate' : 'accepted'}`);
+                    if (r.op === 'uploadChunk' && (result as { path?: string })?.path) logLine(`gateway upload ${r.uploadId} done: ${(result as { path: string }).path}`);
+                    return result;
+                  } catch (err) {
+                    logLine(`gateway ${r.op} failed: ${err instanceof Error ? err.message : String(err)}`);
+                    throw err;
+                  }
+                },
+                close: (client) => {
+                  client.dispose?.();
+                  closeClient(client);
+                },
+              },
+              log: logLine,
+              http: (req, res, url) => {
+                if (req.method !== 'PUT' || !url.endsWith('/upload')) return false;
+                handleHttpUpload(req, res, (id) => registry.get(id) !== undefined, logLine);
+                return true;
+              },
+              boardMcp: (id) => (registry.get(id) ? boardAccess(id) : null),
+            }),
+          )
+          .then((gw) => {
+            boardMcpPort = gw.port;
+          })
+          .catch((err: unknown) => {
+            // A taken port must not take the daemon with it: the editor does not
+            // need the gateway, and losing every chat to a port clash would be absurd.
+            logLine(`gateway did not start on port ${mobilePort}: ${String(err)}`);
+          })
+      : null;
 
   /**
    * Self-heal: notice when our socket file stops being ours.
@@ -1516,6 +1551,8 @@ async function start(): Promise<void> {
   }, SOCKET_WATCH_MS);
   socketWatch.unref();
 
+  await gatewayReady;
+
   // Re-arm any turn parked by a rate limit before this daemon restarted. These
   // sessions are constructed eagerly (normally they load lazily on attach),
   // because nothing would otherwise touch them until the user came back — which
@@ -1536,16 +1573,8 @@ async function start(): Promise<void> {
     }
   }
 
-  // Rules and skills are the same for every account, including any added while
-  // this daemon was not running.
-  const accountDirs = accountsStore.dirs;
-  shareUserConfig(accountDirs.claudeDir, accountDirs.accountsDir, logLine);
-  // MCP servers, plugins and settings (and their logins) the same in every account.
-  try {
-    shareAccountSetup({ claudeDir: accountDirs.claudeDir, defaultClaudeJson: path.join(path.dirname(accountDirs.claudeDir), '.claude.json'), accountsDir: accountDirs.accountsDir }, logLine);
-  } catch (err) {
-    logLine(`sharing the account setup failed: ${String(err)}`);
-  }
+  // Rules, skills, and MCP servers stay synced across Claude accounts and Gemini.
+  syncSharedSetup(accountsStore.dirs);
 
   // Seed the cache, then keep watching for logins.
   lastAccountsJson = JSON.stringify(accountsStore.list());

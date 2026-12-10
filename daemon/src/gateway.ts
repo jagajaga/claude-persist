@@ -17,6 +17,7 @@
 //    `sinceSeq`, polling it is a complete, if slower, fallback: the daemon's
 //    replay-by-sequence means nothing is missed between polls.
 import { serveFile } from './fileServe.js';
+import { handleBoardMcpRequest, type BoardAccess } from './boardMcp.js';
 import http from 'node:http';
 import { WebSocketServer, type WebSocket } from 'ws';
 
@@ -37,6 +38,8 @@ export interface GatewayOptions<Handle> {
   heartbeatMs?: number;
   /** Further HTTP routes (the raw upload); answers true when it handled the request. */
   http?: (req: http.IncomingMessage, res: http.ServerResponse, path: string) => boolean;
+  /** Loopback-only task board MCP endpoint (`POST /mcp/taskboard/:sessionId`). */
+  boardMcp?: (sessionId: string) => BoardAccess | null | undefined;
   /** Largest single message or /rpc body. An image attachment is the big one. */
   maxPayloadBytes?: number;
   log?: (message: string) => void;
@@ -94,6 +97,7 @@ export function startGateway<Handle>(opts: GatewayOptions<Handle>): Promise<Gate
     };
     const url = (req.url ?? '/').split('?')[0];
     if (opts.http?.(req, res, url)) return;
+    if (opts.boardMcp && handleBoardMcpRequest(req, res, url, opts.boardMcp, maxPayload)) return;
     if ((req.method === 'GET' || req.method === 'HEAD') && url.endsWith('/file')) {
       serveFile(req, res);
       return;

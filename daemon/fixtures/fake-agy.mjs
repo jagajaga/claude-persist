@@ -14,6 +14,7 @@
 //   FAKE_AGY_HANG         a prompt streams one chunk, then waits to be cancelled
 //   FAKE_AGY_NO_RESUME    session/resume is unknown; session/load replays history first, as agy's does
 //   FAKE_AGY_QUOTA        a prompt is refused: the quota is used up (the text says when it resets)
+//   FAKE_AGY_SCRIPT       path to JSON { startUpdates, endUpdates?, hold? } for scripted tool updates
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -39,12 +40,14 @@ for (const l of lines.slice(promptAt + 1)) {
 }
 
 const log = process.env.FAKE_AGY_LOG;
+const script = process.env.FAKE_AGY_SCRIPT ? JSON.parse(fs.readFileSync(process.env.FAKE_AGY_SCRIPT, 'utf8')) : null;
 const out = (m) => process.stdout.write(`${JSON.stringify(m)}\n`);
 let waitingForAnswer = null;
 /** Answers that came before the replay got round to waiting for them. */
 let earlyAnswers = 0;
 const activePrompts = new Set();
 let firstTurnDone = null;
+let scriptRelease = null;
 
 let currentModel = 'gemini-4-neon';
 let currentThought = 'high';
@@ -92,6 +95,11 @@ async function playTurn(id, params) {
     return; // until session/cancel
   }
   if (!first && firstTurnDone) {
+    if (scriptRelease) {
+      const release = scriptRelease;
+      scriptRelease = null;
+      release();
+    }
     out({
       jsonrpc: '2.0',
       method: 'session/update',
@@ -104,6 +112,24 @@ async function playTurn(id, params) {
   let resolveFirst;
   firstTurnDone = new Promise((r) => (resolveFirst = r));
   try {
+    if (script) {
+      for (const u of script.startUpdates ?? []) {
+        if (!activePrompts.has(id)) return;
+        out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: newResult.sessionId, update: u } });
+        await new Promise((r) => setTimeout(r, 2));
+      }
+      if (script.hold && activePrompts.has(id)) {
+        await new Promise((r) => (scriptRelease = r));
+      }
+      if (!activePrompts.has(id)) return;
+      for (const u of script.endUpdates ?? []) {
+        if (!activePrompts.has(id)) return;
+        out({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: newResult.sessionId, update: u } });
+        await new Promise((r) => setTimeout(r, 2));
+      }
+      if (activePrompts.delete(id)) out({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+      return;
+    }
     for (const l of turn) {
       if (!activePrompts.has(id)) return;
       if (l.dir === '>>') {
@@ -193,6 +219,11 @@ process.stdin.on('data', (chunk) => {
         void playTurn(msg.id, msg.params);
         break;
       case 'session/cancel':
+        if (scriptRelease) {
+          const release = scriptRelease;
+          scriptRelease = null;
+          release();
+        }
         for (const id of activePrompts) out({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } });
         activePrompts.clear();
         break;

@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { SessionInfo } from '@claude-persist/shared';
-import { groupSessions, isUnread, reconcileSeen } from './sessionsModel';
+import {
+  groupSessions,
+  isUnread,
+  reconcileSeen,
+  sessionDescription,
+  sessionTooltip,
+} from './sessionsModel';
 
 const session = (over: Partial<SessionInfo>): SessionInfo => ({
   id: 'id',
@@ -85,4 +91,24 @@ test('groupSessions: hasUnread set when any session in the group is unread', () 
     { 1: 50, 2: 5 },
   );
   assert.equal(groups[0].hasUnread, true);
+});
+
+test('sessionDescription: tags Gemini sessions without changing Claude descriptions', () => {
+  assert.equal(sessionDescription(session({ status: 'idle' })), 'idle');
+  assert.equal(sessionDescription(session({ engine: 'claude', status: 'running' })), 'running…');
+  assert.equal(sessionDescription(session({ engine: 'gemini', status: 'idle' })), 'Gemini · idle');
+  assert.equal(sessionDescription(session({ engine: 'gemini', status: 'running' })), 'Gemini · running…');
+  assert.equal(sessionDescription(session({ engine: 'gemini', status: 'error' })), 'Gemini · error');
+});
+
+test('sessionTooltip: includes Gemini engine indicator only for Gemini sessions', () => {
+  const claudeTip = sessionTooltip(session({ title: 'Fix bug', cwd: '/w/app', lastActivityAt: 1_700_000_000_000 }));
+  assert.ok(!claudeTip.includes('Gemini'));
+  assert.ok(claudeTip.includes('**Fix bug**'));
+  assert.ok(claudeTip.includes('/w/app'));
+
+  const geminiTip = sessionTooltip(session({ title: 'Try Gemini', cwd: '/w/app', engine: 'gemini', lastActivityAt: 1_700_000_000_000 }));
+  assert.ok(geminiTip.includes('**Try Gemini**'));
+  assert.ok(geminiTip.includes('/w/app'));
+  assert.ok(geminiTip.includes('Engine: Gemini'));
 });

@@ -6,9 +6,10 @@
 // started on the first message in the chat's folder, its ACP session resumed
 // from meta.geminiSessionId, and what agy streams turned into the same
 // ChatEvents a Claude turn produces.
-import type { ChatEvent, EffortLevel, EngineModel, SessionStatus } from '@claude-persist/shared';
+import type { ChatEvent, EffortLevel, EngineModel } from '@claude-persist/shared';
 import type { SessionMeta } from './registry.js';
 import { AcpConnection, AcpError, type AcpCommand } from './acp.js';
+import { BOARD_INSTRUCTIONS, BOARD_SERVER } from './boardMcp.js';
 import { GEMINI_EFFORT_ORDER, groupGeminiModels, splitGeminiModelId } from './gemini.js';
 
 /** A Gemini chat nobody has written to for this long gives its agy process back. */
@@ -31,10 +32,25 @@ export interface GeminiTurnEnd {
   turnTokens?: number;
 }
 
+/** One live subagent or command reported by an Antigravity tool call. */
+export interface GeminiToolActivityItem {
+  id: string;
+  kind: 'agent' | 'command';
+  description: string;
+  /** Text carrying any `[task:<id>/<stage>]` placement tag. */
+  prompt?: string;
+}
+
+export type GeminiToolActivity =
+  | { state: 'running'; callId: string; items: GeminiToolActivityItem[] }
+  | { state: 'ended'; callId: string; itemIds: string[] };
+
 /** What the runner needs from the chat it runs. */
 export interface GeminiHost {
   readonly meta: SessionMeta;
   workingDirectory(): string;
+  /** Loopback HTTP MCP URL for this session's task board, when the gateway is listening. */
+  boardMcpUrl?(): string | undefined;
   append(event: ChatEvent): void;
   delta(text: string): void;
   thinkingDelta(text: string): void;
@@ -47,6 +63,10 @@ export interface GeminiHost {
   cancelPermissions(): void;
   /** Agy said something: the turn is alive (for the stall watchdog and `busy`). */
   touch(): void;
+  /** A subagent, swarm, or command started/updated or finished. */
+  toolActivity?(update: GeminiToolActivity): void;
+  /** All live Gemini tool activities ended (turn ended, stopped, or agy exited). */
+  toolsCleared?(): void;
   /** Agy's own conversation could not be reopened; a new one is starting. */
   contextLost(previousId: string): void;
   turnEnded(end: GeminiTurnEnd): void;
@@ -112,6 +132,82 @@ export function toolNameOf(call: Record<string, unknown>): string {
   return str(call.name) || str(call.kind) || str(call.title) || 'tool';
 }
 
+function firstStr(...vals: unknown[]): string | undefined {
+  for (const v of vals) {
+    if (typeof v === 'string' && v.trim()) return v;
+  }
+  return undefined;
+}
+
+const SWARM_NON_LAUNCH_ACTIONS = new Set(['status', 'list', 'list_channels', 'kill', 'kill_all', 'read_messages', 'post_message']);
+
+function entryItems(id: string, entries: Array<Record<string, unknown>>, fallback: string): GeminiToolActivityItem[] {
+  return entries.map((entry, idx) => {
+    const itemId = entries.length === 1 ? id : `${id}#${idx}`;
+    const prompt = firstStr(entry.Prompt, entry.prompt, entry.Task, entry.task, entry.Message, entry.message);
+    const description =
+      firstStr(
+        entry.Description,
+        entry.description,
+        entry.Title,
+        entry.title,
+        entry.Prompt,
+        entry.prompt,
+        entry.Name,
+        entry.name,
+        entry.Role,
+        entry.role,
+        entry.TypeName,
+        entry.typeName,
+      ) ?? fallback;
+    return { id: itemId, kind: 'agent', description, ...(prompt ? { prompt } : {}) };
+  });
+}
+
+/**
+ * Extract live subagent or command entries from an Antigravity `tool_call` / `tool_call_update`.
+ * Returns an empty list for tools that do not represent a running subagent or command.
+ */
+export function extractGeminiToolActivity(call: Record<string, unknown>, id: string): GeminiToolActivityItem[] {
+  const name = toolNameOf(call);
+  const input = obj(call.rawInput) ?? obj(call.args) ?? {};
+
+  if (name === 'invoke_subagent') {
+    const list = (Array.isArray(input.Subagents) ? input.Subagents : Array.isArray(input.subagents) ? input.subagents : [])
+      .map(obj)
+      .filter((e): e is Record<string, unknown> => !!e);
+    if (list.length > 0) return entryItems(id, list, 'Subagent');
+    const prompt = firstStr(input.Prompt, input.prompt, input.Task, input.task, input.Message, input.message, call.title);
+    const description =
+      firstStr(input.Description, input.description, input.Prompt, input.prompt, input.Name, input.name, input.Role, input.role, input.TypeName, input.typeName, call.title) ??
+      'Subagent';
+    return [{ id, kind: 'agent', description, ...(prompt ? { prompt } : {}) }];
+  }
+
+  if (name === 'swarm') {
+    const action = firstStr(input.Action, input.action)?.toLowerCase();
+    if (action && SWARM_NON_LAUNCH_ACTIONS.has(action)) return [];
+    const rawList = input.Workers ?? input.workers ?? input.Members ?? input.members ?? input.Subagents ?? input.subagents;
+    const list = (Array.isArray(rawList) ? rawList : []).map(obj).filter((e): e is Record<string, unknown> => !!e);
+    if (list.length > 0) return entryItems(id, list, 'Swarm');
+    const prompt = firstStr(input.Prompt, input.prompt, input.Task, input.task, input.Goal, input.goal, input.Description, input.description, call.title);
+    const description =
+      firstStr(input.Description, input.description, input.Title, input.title, input.Name, input.name, input.Prompt, input.prompt, call.title) ??
+      'Swarm';
+    return [{ id, kind: 'agent', description, ...(prompt ? { prompt } : {}) }];
+  }
+
+  if (name === 'run_command') {
+    const commandLine = firstStr(input.CommandLine, input.commandLine, input.command);
+    const summary = firstStr(input.toolSummary, input.ToolSummary, input.description, input.Description, call.title);
+    const prompt = summary ?? commandLine;
+    const description = summary ?? commandLine ?? 'Command';
+    return [{ id, kind: 'command', description, ...(prompt ? { prompt } : {}) }];
+  }
+
+  return [];
+}
+
 /** What a finished tool call produced, in a line or a screenful. */
 export function toolSummary(call: Record<string, unknown>): string {
   const raw = obj(call.rawOutput);
@@ -137,7 +233,7 @@ class Turn {
   message = '';
   thought = '';
   lastText = '';
-  readonly started = new Set<string>();
+  readonly started = new Map<string, { name: string; input: Record<string, unknown>; title?: string }>();
   readonly finished = new Set<string>();
 }
 
@@ -171,6 +267,8 @@ export class GeminiRunner {
   private defaultEffort: EffortLevel | undefined;
   /** Levels the active model supports from ACP configOptions; empty = none (e.g. Orchestrator); undefined = unknown. */
   private supportedEfforts: EffortLevel[] | undefined;
+  /** Tool calls that notified `toolActivity` as running and have not yet finished. */
+  private readonly activeTools = new Map<string, string[]>();
 
   constructor(
     private readonly host: GeminiHost,
@@ -295,11 +393,18 @@ export class GeminiRunner {
     this.openingQueue.length = 0;
     this.inFlight = 0;
     this.clearIdle();
+    this.clearActiveTools();
     const conn = this.conn;
     this.conn = null;
     this.sessionId = null;
     this.opening = null;
     await conn?.close();
+  }
+
+  private clearActiveTools(): void {
+    if (this.activeTools.size === 0) return;
+    this.activeTools.clear();
+    this.host.toolsCleared?.();
   }
 
   private clearIdle(): void {
@@ -338,6 +443,7 @@ export class GeminiRunner {
         }
       }
       if (dispatched === 0 && this.inFlight === 0 && !this.openingQueue.length && gen === this.generation) {
+        this.clearActiveTools();
         this.host.turnEnded({ stopReason: 'cancelled', text: this.turn.lastText });
         this.armIdle();
       }
@@ -346,6 +452,7 @@ export class GeminiRunner {
       this.openingQueue.length = 0;
       this.flush();
       if (this.inFlight === 0) {
+        this.clearActiveTools();
         this.host.turnFailed(err instanceof Error ? err.message : String(err));
         this.armIdle();
       } else if (!this.burstError) {
@@ -389,6 +496,7 @@ export class GeminiRunner {
         this.inFlight--;
         if (this.inFlight > 0 || this.openingQueue.length > 0) return;
         this.flush();
+        this.clearActiveTools();
         if (this.burstError) {
           this.host.turnFailed(this.burstError);
         } else {
@@ -432,6 +540,7 @@ export class GeminiRunner {
       exit: (code, signal) => {
         if (this.conn !== conn) return;
         this.host.log(`session ${meta.id} Antigravity exited (code ${String(code)}, signal ${String(signal)})`);
+        this.clearActiveTools();
         this.conn = null;
         this.sessionId = null;
       },
@@ -444,9 +553,12 @@ export class GeminiRunner {
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
     });
     let opened: Record<string, unknown> | undefined;
+    const boardMcpUrl = this.host.boardMcpUrl?.();
+    const mcpServers = boardMcpUrl ? [{ type: 'http', name: BOARD_SERVER, url: boardMcpUrl, headers: [] }] : [];
+    const boardMeta = boardMcpUrl ? { _meta: { antigravity: { systemPrompt: { append: BOARD_INSTRUCTIONS } } } } : {};
     const previous = meta.geminiSessionId;
     if (previous) {
-      const params = { sessionId: previous, cwd, mcpServers: [] };
+      const params = { sessionId: previous, cwd, mcpServers, ...boardMeta };
       // resume reopens without replaying history; load replays it, which we
       // already have and ignore. agy 1.5 supports both.
       try {
@@ -471,7 +583,7 @@ export class GeminiRunner {
       }
     }
     if (!opened) {
-      const created = await conn.request('session/new', { cwd, mcpServers: [] });
+      const created = await conn.request('session/new', { cwd, mcpServers, ...boardMeta });
       opened = created;
       const id = str(created.sessionId);
       if (!id) throw new Error('Antigravity did not start a session');
@@ -605,18 +717,40 @@ export class GeminiRunner {
   private onTool(call: Record<string, unknown>): void {
     const id = str(call.toolCallId);
     if (!id) return;
-    if (!this.turn.started.has(id)) {
-      this.turn.started.add(id);
+    const prev = this.turn.started.get(id);
+    const rawInput = obj(call.rawInput) ?? obj(call.args);
+    const input = rawInput ?? prev?.input ?? {};
+    const name = str(call.name) || prev?.name || str(call.kind) || str(call.title) || 'tool';
+    const title = str(call.title) ?? prev?.title;
+
+    if (!prev) {
+      this.turn.started.set(id, { name, input, title });
       this.host.append({
         type: 'tool_use',
         toolUseId: id,
-        toolName: toolNameOf(call),
-        input: call.rawInput ?? call.args ?? {},
+        toolName: name,
+        input,
       });
+    } else {
+      if (rawInput) prev.input = rawInput;
+      if (title) prev.title = title;
     }
-    if ((call.status === 'completed' || call.status === 'failed') && !this.turn.finished.has(id)) {
+
+    const terminal = call.status === 'completed' || call.status === 'failed';
+    if (!terminal) {
+      const items = extractGeminiToolActivity({ ...call, name, ...(title ? { title } : {}), rawInput: input }, id);
+      if (items.length > 0) {
+        this.activeTools.set(id, items.map((i) => i.id));
+        this.host.toolActivity?.({ state: 'running', callId: id, items });
+      }
+    } else if (!this.turn.finished.has(id)) {
       this.turn.finished.add(id);
       this.host.append({ type: 'tool_result', toolUseId: id, summary: toolSummary(call), isError: call.status === 'failed' });
+      const itemIds = this.activeTools.get(id);
+      if (itemIds) {
+        this.activeTools.delete(id);
+        this.host.toolActivity?.({ state: 'ended', callId: id, itemIds });
+      }
     }
   }
 

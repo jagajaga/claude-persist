@@ -73,7 +73,8 @@ export interface GeminiHost {
    */
   contextLost(previousId: string, why: 'reopen' | 'fork'): void;
   turnEnded(end: GeminiTurnEnd): void;
-  turnFailed(message: string): void;
+  /** `opening`: agy failed before a session was up, so the model never saw the message. */
+  turnFailed(message: string, opts?: { opening?: boolean }): void;
   models?(models: EngineModel[]): void;
   log(message: string): void;
 }
@@ -458,7 +459,7 @@ export class GeminiRunner {
       this.flush();
       if (this.inFlight === 0) {
         this.clearActiveTools();
-        this.host.turnFailed(err instanceof Error ? err.message : String(err));
+        this.host.turnFailed(err instanceof Error ? err.message : String(err), { opening: true });
         this.armIdle();
       } else if (!this.burstError) {
         this.burstError = err instanceof Error ? err.message : String(err);

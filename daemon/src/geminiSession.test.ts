@@ -791,6 +791,15 @@ test('agy runs with CLAUDE_PERSIST_SESSION, so the folders it works in are trace
   assert.equal(JSON.parse(fs.readFileSync(envLog, 'utf8')).CLAUDE_PERSIST_SESSION, h.session.meta.id);
 });
 
+test('an idle Gemini chat can move folders right after a turn', async (t) => {
+  const h = harness({ meta: { permissionMode: 'bypassPermissions' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('hi');
+  await until('idle after the result', () => h.session.status === 'idle' && h.events.some((e) => e.type === 'result'));
+  h.session.moveTo(os.tmpdir());
+  assert.equal(h.session.meta.cwd, os.tmpdir());
+});
+
 test('stopping agy answers the permission it was asking, and tells the clients', async (t) => {
   const h = harness();
   t.after(() => h.session.dispose());
@@ -803,15 +812,6 @@ test('stopping agy answers the permission it was asking, and tells the clients',
   assert.equal(resolved.requestId, ask.requestId);
   assert.equal(resolved.allowed, false);
   assert.equal(internals(h.session).pendingPermissions.size, 0);
-});
-
-test('an idle Gemini chat can move folders right after a turn', async (t) => {
-  const h = harness({ meta: { permissionMode: 'bypassPermissions' } });
-  t.after(() => h.session.dispose());
-  h.session.sendMessage('hi');
-  await until('idle after the result', () => h.session.status === 'idle' && h.events.some((e) => e.type === 'result'));
-  h.session.moveTo(os.tmpdir());
-  assert.equal(h.session.meta.cwd, os.tmpdir());
 });
 
 test('a Gemini turn the stall watchdog parked can be stopped, and moved to Claude', async (t) => {
@@ -894,4 +894,35 @@ test('/compact and /plan reach agy as its own commands, with what Gemini missed 
   const prompts = h.received().filter((m) => m.method === 'session/prompt').map(textOfPrompt);
   assert.equal(prompts[0], '/compact');
   assert.match(prompts[1], /Renamed it to gizmo/);
+});
+
+test('Google overloaded: the Gemini turn is retried, not failed, and Anthropic is not blamed', async (t) => {
+  const h = harness({ env: { FAKE_AGY_OVERLOAD: '1' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('go');
+  await until('parked', () => h.session.retryAt !== null);
+  const notice = [...h.events].reverse().find((e) => e.type === 'status') as Extract<ChatEvent, { type: 'status' }>;
+  assert.match(notice.detail ?? '', /Gemini's servers are overloaded/);
+  assert.notEqual(h.session.status, 'running');
+  assert.ok(!h.logs.includes('beforeRetry'));
+});
+
+test('agy that will not start is retried shortly', async (t) => {
+  const h = harness({ env: { FAKE_AGY_CRASH: '1' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('go');
+  await until('parked', () => h.session.retryAt !== null);
+  const notice = [...h.events].reverse().find((e) => e.type === 'status') as Extract<ChatEvent, { type: 'status' }>;
+  assert.match(notice.detail ?? '', /Antigravity \(agy\) could not be started/);
+  assert.ok(h.session.retryAt! - Date.now() < 60_000);
+});
+
+test('agy not signed in says so plainly, and does not retry', async (t) => {
+  const h = harness({ env: { FAKE_AGY_AUTH: '1' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('go');
+  await until('the failure', () => h.session.status === 'error');
+  assert.equal(h.session.retryAt, null);
+  const notice = [...h.events].reverse().find((e) => e.type === 'status') as Extract<ChatEvent, { type: 'status' }>;
+  assert.match(notice.detail ?? '', /not signed in/);
 });

@@ -257,9 +257,19 @@ function offersGemini(why: string): boolean {
   return why !== 'switched' && why !== 'cooldown' && why !== 'stalled' && why !== 'overloaded' && why !== 'launch-failed';
 }
 
+/** Antigravity refused because it has no Google login (ACP's auth_required, or agy's own words). */
+export function isGeminiSignIn(message: string): boolean {
+  return /sign ?in|log ?in|logged in|unauthenticated|authenticat|auth_required|credentials/i.test(message);
+}
+
+/** Google's servers, not this chat or its quota: worth asking again shortly. */
+export function isGeminiOverload(message: string): boolean {
+  return /overloaded|\b503\b|\bUNAVAILABLE\b|high demand|server is busy|temporarily unavailable/i.test(message);
+}
+
 /** What Antigravity's failure means for the person reading the chat. */
 export function geminiErrorText(message: string): string {
-  if (/sign ?in|log ?in|unauthenticated|credentials/i.test(message)) {
+  if (isGeminiSignIn(message)) {
     return `Antigravity is not signed in on this server. Sign in to Google from the model menu, then send the message again. (${message})`;
   }
   if (/quota|exhaust|rate.?limit|429/i.test(message)) {
@@ -295,6 +305,7 @@ function humanSpan(ms: number): string {
 function limitNotice(
   decision: { switchedTo: string | null; why: string },
   when: string,
+  engine: Engine = 'claude',
 ): string {
   const sent = `"${RESUME_MESSAGE}" will be sent automatically at ${when} — you don't need to come back.`;
   switch (decision.why) {
@@ -310,7 +321,7 @@ function limitNotice(
       // something nobody can predict.
       const mins = Math.round(OVERLOAD_RETRY_MS / 60_000);
       return (
-        `Claude's servers are overloaded. Nothing is wrong with this session or your quota. ` +
+        `${ENGINE_NAMES[engine]}'s servers are overloaded. Nothing is wrong with this session or your quota. ` +
         `"${RESUME_MESSAGE}" will be sent again in ${mins} minutes, and every ${mins} ` +
         `minutes after that until it goes through — you don't need to come back.`
       );
@@ -323,7 +334,7 @@ function limitNotice(
       // later, and sent someone hunting a dynamic loader they do not need.
       const secs = Math.round(LAUNCH_RETRY_MS / 1000);
       return (
-        `Claude Code could not be started for this turn. Nothing was sent, so nothing is half-done. ` +
+        `${engine === 'gemini' ? 'Antigravity (agy)' : 'Claude Code'} could not be started for this turn. Nothing was sent, so nothing is half-done. ` +
         `This is usually momentary rather than a broken install -- retrying in ${secs} seconds, ` +
         `up to ${MAX_LAUNCH_ATTEMPTS} times.`
       );
@@ -793,12 +804,22 @@ export class DaemonSession {
         );
       },
       turnEnded: (end) => this.geminiTurnEnded(end),
-      turnFailed: (message) => {
+      turnFailed: (message, opts) => {
         this.callbacks.log(`session ${this.meta.id} Gemini turn failed: ${message}`);
         this.mainTool = undefined;
+        // No login is not momentary: asking again would fail the same way.
+        if (isGeminiSignIn(message)) this.setStatus('error', geminiErrorText(message));
+        // Google's servers busy, or agy would not start: asked again, as Claude's are.
+        else if (isGeminiOverload(message)) {
+          this.status = 'error';
+          this.parkForLimit(message, { overloaded: true });
+        }
         // Out of quota is waited out and retried, as a Claude limit is.
-        if (isGeminiQuota(message)) this.parkForGeminiQuota(message);
-        else this.setStatus('error', geminiErrorText(message));
+        else if (isGeminiQuota(message)) this.parkForGeminiQuota(message);
+        else if (opts?.opening) {
+          this.status = 'error';
+          this.parkForLimit(message, { launchFailed: true });
+        } else this.setStatus('error', geminiErrorText(message));
       },
       models: (models) => this.callbacks.onGeminiModels?.(models),
       log: (message) => this.callbacks.log(message),
@@ -1065,8 +1086,10 @@ export class DaemonSession {
         detail: opts.stalled
           ? `This turn stopped responding and did not recover after ${maxAttempts} automatic restarts — giving up. This is not a rate limit. Send the message again when you're ready.`
           : opts.overloaded
-            ? `Claude's servers were still overloaded after ${maxAttempts} automatic retries over ${humanSpan(maxAttempts * OVERLOAD_RETRY_MS)} — giving up. This is not a rate limit and not your quota. Send the message again when you're ready.`
-            : `Still rate limited after ${maxAttempts} automatic retries — giving up. Send the message again when you're ready.`,
+            ? `${ENGINE_NAMES[this.engine]}'s servers were still overloaded after ${maxAttempts} automatic retries over ${humanSpan(maxAttempts * OVERLOAD_RETRY_MS)} — giving up. This is not a rate limit and not your quota. Send the message again when you're ready.`
+            : opts.launchFailed
+              ? `${this.engine === 'gemini' ? 'Antigravity (agy)' : 'Claude Code'} still could not be started after ${maxAttempts} attempts — giving up. Send the message again when you're ready.`
+              : `Still rate limited after ${maxAttempts} automatic retries — giving up. Send the message again when you're ready.`,
         ...(!opts.stalled && !opts.overloaded && !opts.launchFailed && this.engine === 'claude' && this.callbacks.geminiAvailable?.() === true
           ? { action: 'gemini' as const }
           : {}),
@@ -1127,11 +1150,12 @@ export class DaemonSession {
     this.appendEvent({
       type: 'status',
       status: 'error',
-      detail: limitNotice(decision, new Date(decision.retryAt).toISOString()),
+      detail: limitNotice(decision, new Date(decision.retryAt).toISOString(), this.engine),
       ...(offerGemini ? { action: 'gemini' as const } : {}),
     });
     this.scheduleRetry();
-    if (opts.overloaded) this.watchStatusPage();
+    // Anthropic's status page says nothing about Google's servers.
+    if (opts.overloaded && this.engine === 'claude') this.watchStatusPage();
   }
 
   /**

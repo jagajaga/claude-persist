@@ -696,6 +696,10 @@ export class DaemonSession {
   }
 
   private sendToGemini(text: string, attachments: Attachment[], seq: number): void {
+    if (clearsHistory(text)) {
+      this.clearGemini();
+      return;
+    }
     if (!this.gemini) {
       const command = this.callbacks.geminiCommand?.() ?? null;
       if (!command) {
@@ -712,11 +716,40 @@ export class DaemonSession {
     this.gemini.send(() => {
       const blocks: AcpBlock[] = [];
       for (const a of attachments) if (a.kind === 'image') blocks.push({ type: 'image', mimeType: a.mediaType, data: a.data });
-      blocks.push({ type: 'text', text: `${this.takeHandoff('gemini', seq) ?? ''}${text}` });
+      // A slash command (/compact, /plan: agy lists its own) is read only from
+      // the start of the prompt. What Gemini missed waits for the next message.
+      const handoff = /^\/\S/.test(text.trim()) ? null : this.takeHandoff('gemini', seq);
+      blocks.push({ type: 'text', text: `${handoff ?? ''}${text}` });
       return blocks;
     });
     this.setStatus('running');
     this.armStallWatchdog();
+  }
+
+  /**
+   * `/clear` or `/new` on Gemini: agy has no such command, so the chat starts
+   * a new Antigravity conversation itself. Nothing is sent: the next message
+   * opens it.
+   */
+  private clearGemini(): void {
+    if (this.gemini?.running) {
+      this.appendEvent({
+        type: 'status',
+        status: this.status,
+        detail: 'Gemini is still working. Stop it, or wait for it to finish, then clear the conversation.',
+      });
+      return;
+    }
+    void this.gemini?.stop();
+    delete this.meta.geminiSessionId;
+    delete this.meta.geminiForkPending;
+    this.lostContext.delete('gemini');
+    // Nothing before this is owed to Gemini any more.
+    this.markSeen('gemini', this.totalCount);
+    this.callbacks.onMetaChanged();
+    this.callbacks.log(`session ${this.meta.id} cleared its Gemini conversation`);
+    this.appendEvent({ type: 'status', status: this.status, detail: 'Started a new Gemini conversation. The next message begins it.' });
+    if (this.status === 'running') this.setStatus('idle');
   }
 
   /** The chat as the Gemini runner sees it. */
@@ -829,7 +862,10 @@ export class DaemonSession {
       ...(end.turnTokens ? { turnTokens: end.turnTokens } : {}),
     });
     this.meta.turns = (this.meta.turns ?? 0) + 1;
-    this.markSeen('gemini', this.totalCount);
+    // Unless an account of Claude's part is still owed (held back from a slash
+    // command): marking it seen now would drop it.
+    const seen = this.meta.engineSeen ?? {};
+    if ((seen.claude ?? -1) <= (seen.gemini ?? -1)) this.markSeen('gemini', this.totalCount);
     this.consecutiveRetries = 0;
     this.callbacks.onActivity?.(this.meta.id);
     if (!this.gemini?.queued) this.setStatus('idle');

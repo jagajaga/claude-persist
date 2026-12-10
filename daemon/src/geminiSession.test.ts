@@ -859,3 +859,39 @@ test('a Gemini turn restored after a restart is not shown running, and can conti
   again.session.setEngine('claude');
   assert.equal(again.session.engine, 'claude');
 });
+
+test('/clear on Gemini starts a new Antigravity conversation instead of sending the words', async (t) => {
+  const h = harness({ meta: { permissionMode: 'bypassPermissions' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('hi');
+  await until('the first result', () => h.events.some((e) => e.type === 'result'));
+  assert.equal(h.session.meta.geminiSessionId, RECORDED_ID);
+  h.session.sendMessage('/clear');
+  assert.equal(h.session.meta.geminiSessionId, undefined);
+  assert.equal(h.session.status, 'idle');
+  assert.ok(h.events.some((e) => e.type === 'status' && /new Gemini conversation/.test(e.detail ?? '')));
+  h.session.sendMessage('/new');
+  h.session.sendMessage('fresh start');
+  await until('the second result', () => h.events.filter((e) => e.type === 'result').length === 2);
+  const prompts = h.received().filter((m) => m.method === 'session/prompt').map(textOfPrompt);
+  assert.deepEqual(prompts, ['hi', 'fresh start']);
+  assert.equal(h.received().filter((m) => m.method === 'session/new').length, 2);
+  assert.ok(!h.received().some((m) => m.method === 'session/resume'));
+});
+
+test('/compact and /plan reach agy as its own commands, with what Gemini missed held for the next message', async (t) => {
+  const h = harness({
+    meta: { permissionMode: 'bypassPermissions', engine: 'claude', sdkSessionId: 'sdk-1' },
+  });
+  t.after(() => h.session.dispose());
+  append(h.session, { type: 'user_message', text: 'rename the widget' });
+  append(h.session, { type: 'assistant_text', text: 'Renamed it to gizmo' });
+  h.session.setEngine('gemini');
+  h.session.sendMessage('/compact');
+  await until('the first result', () => h.events.some((e) => e.type === 'result'));
+  h.session.sendMessage('what did we rename?');
+  await until('the second result', () => h.events.filter((e) => e.type === 'result').length === 2);
+  const prompts = h.received().filter((m) => m.method === 'session/prompt').map(textOfPrompt);
+  assert.equal(prompts[0], '/compact');
+  assert.match(prompts[1], /Renamed it to gizmo/);
+});

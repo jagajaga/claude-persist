@@ -804,3 +804,12 @@ test('stopping agy answers the permission it was asking, and tells the clients',
   assert.equal(resolved.allowed, false);
   assert.equal(internals(h.session).pendingPermissions.size, 0);
 });
+
+test('an idle Gemini chat can move folders right after a turn', async (t) => {
+  const h = harness({ meta: { permissionMode: 'bypassPermissions' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('hi');
+  await until('idle after the result', () => h.session.status === 'idle' && h.events.some((e) => e.type === 'result'));
+  h.session.moveTo(os.tmpdir());
+  assert.equal(h.session.meta.cwd, os.tmpdir());
+});

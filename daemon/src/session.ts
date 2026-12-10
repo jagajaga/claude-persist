@@ -395,8 +395,15 @@ export class DaemonSession {
   private hasLevelSignal = false;
   private agentTimer: NodeJS.Timeout | null = null;
   private lastAgentSignature = '';
-  /** Last time the SDK said anything at all, for the stall watchdog. */
+  /** Last time the SDK said anything at all: background work still reporting keeps the chat `busy`. */
   private lastSdkActivityAt = 0;
+  /**
+   * Last sign of life from the turn under way, on either engine, for the stall
+   * watchdog. Apart from lastSdkActivityAt on purpose: Gemini's chatter ends
+   * with its turn, and counting it as background work refused a move for 45
+   * seconds after every answer.
+   */
+  private lastTurnActivityAt = 0;
   private stallTimer: NodeJS.Timeout | null = null;
   /** Newest events, oldest first, capped at MAX_TAIL — never the full transcript. */
   private tail: PersistedEvent[] = [];
@@ -730,7 +737,7 @@ export class DaemonSession {
         }
       },
       touch: () => {
-        this.lastSdkActivityAt = Date.now();
+        this.lastTurnActivityAt = Date.now();
       },
       toolActivity: (update) => this.handleGeminiToolActivity(update),
       toolsCleared: () => this.clearToolTracking(),
@@ -1209,13 +1216,13 @@ export class DaemonSession {
    */
   private armStallWatchdog(): void {
     this.clearStallWatchdog();
-    this.lastSdkActivityAt = Date.now();
+    this.lastTurnActivityAt = Date.now();
     this.stallTimer = setInterval(() => {
       if (this.status !== 'running') {
         this.clearStallWatchdog();
         return;
       }
-      const silent = Date.now() - this.lastSdkActivityAt;
+      const silent = Date.now() - this.lastTurnActivityAt;
       if (silent < STALL_MS) return;
       this.clearStallWatchdog();
       this.callbacks.log(
@@ -2140,6 +2147,7 @@ export class DaemonSession {
     const agent = this.agentTagFor(parent);
     this.sdkParent = typeof parent === 'string' && parent ? parent : undefined;
     this.lastSdkActivityAt = Date.now();
+    this.lastTurnActivityAt = this.lastSdkActivityAt;
     // The model is talking, so a turn is under way, whatever the status says.
     // Two ways that happens with no message from us to set "running": a
     // resumed CLI answers its first message with an empty result (228 ms, no

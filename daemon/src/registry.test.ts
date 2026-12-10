@@ -129,6 +129,34 @@ test('fork: a new chat in the same folder and settings that branches off the ori
   assert.equal(again.get(fork.id)?.forkPending, true);
 });
 
+test('fork: a Gemini chat forks, keeping its engine, Gemini model and effort, and what each engine has seen', () => {
+  const registry = new Registry(registryFile());
+  const gem = registry.create('/home/me/proj', 'prj|Gem');
+  gem.engine = 'gemini';
+  gem.geminiSessionId = 'agy-orig';
+  gem.geminiModel = 'gemini-4-carbon';
+  gem.geminiEffort = 'low';
+  const pure = registry.fork(gem.id, () => {});
+  assert.equal(pure.engine, 'gemini');
+  assert.equal(pure.geminiSessionId, 'agy-orig');
+  assert.equal(pure.geminiForkPending, true);
+  assert.deepEqual([pure.geminiModel, pure.geminiEffort], ['gemini-4-carbon', 'low']);
+  assert.equal(pure.sdkSessionId, undefined);
+  assert.equal(pure.forkPending, undefined);
+  assert.equal(gem.geminiForkPending, undefined);
+
+  // Both engines ran here: each branches on its own.
+  gem.sdkSessionId = 'sdk-orig';
+  gem.engineSeen = { claude: 4, gemini: 9 };
+  gem.clearedAt = 2;
+  const mixed = registry.fork(gem.id, () => {});
+  assert.equal(mixed.engine, 'gemini');
+  assert.deepEqual([mixed.sdkSessionId, mixed.forkPending], ['sdk-orig', true]);
+  assert.deepEqual([mixed.geminiSessionId, mixed.geminiForkPending], ['agy-orig', true]);
+  assert.deepEqual(mixed.engineSeen, { claude: 4, gemini: 9 });
+  assert.equal(mixed.clearedAt, 2);
+});
+
 test('fork: a chat with no conversation yet cannot be forked', () => {
   const registry = new Registry(registryFile());
   const empty = registry.create('/tmp', 'new');

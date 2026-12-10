@@ -48,7 +48,12 @@ export function handoffLines(events: ChatEvent[]): string[] {
  * The text put in front of the next message, or null when there is nothing
  * the engine has not seen.
  */
-export function buildHandoff(events: PersistedEvent[], to: Engine, maxChars = HANDOFF_MAX_CHARS): string | null {
+export function buildHandoff(
+  events: PersistedEvent[],
+  to: Engine,
+  maxChars = HANDOFF_MAX_CHARS,
+  kind: 'switch' | 'fresh' = 'switch',
+): string | null {
   const lines = handoffLines(events.map((e) => e.event));
   if (!lines.length) return null;
   const kept: string[] = [];
@@ -62,9 +67,14 @@ export function buildHandoff(events: PersistedEvent[], to: Engine, maxChars = HA
   if (!kept.length) kept.push(lines[lines.length - 1].slice(-maxChars));
   const other = to === 'gemini' ? ENGINE_NAMES.claude : ENGINE_NAMES.gemini;
   const cut = kept.length < lines.length ? '(earlier messages omitted)\n' : '';
+  const intro =
+    kind === 'fresh'
+      ? `[Context from this chat: you are continuing it in a new session and did not see what came before. ` +
+        `What happened so far, oldest first:]`
+      : `[Context from this chat: part of it ran on another assistant (${other}) that you did not see. ` +
+        `What happened since you last took part, oldest first:]`;
   return (
-    `[Context from this chat: part of it ran on another assistant (${other}) that you did not see. ` +
-    `What happened since you last took part, oldest first:]\n${cut}${kept.join('\n')}\n` +
+    `${intro}\n${cut}${kept.join('\n')}\n` +
     `[End of context. The person's new message follows.]\n\n`
   );
 }

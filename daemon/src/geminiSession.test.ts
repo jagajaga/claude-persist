@@ -738,3 +738,46 @@ test('Gemini interrupt clears live tool activity without leaving stale agents or
   assert.deepEqual(h.session.activity, { running: false, agents: 0, background: 0 });
   assert.deepEqual(h.session.running, { agents: [], commands: [], inTurn: false });
 });
+
+// ---------- Forks, stuck statuses, slash commands, failures -----------------
+
+type Internals = {
+  parkForLimit(text: string, opts: { stalled?: boolean }): void;
+  consecutiveRetries: number;
+  pendingPermissions: Map<string, unknown>;
+};
+const internals = (s: Session) => s as unknown as Internals;
+const textOfPrompt = (m: Record<string, unknown> | undefined) =>
+  ((m?.params as { prompt: Array<{ text?: string }> }).prompt ?? []).map((b) => b.text ?? '').join('');
+
+test('a forked Gemini chat branches the original conversation with session/fork', async (t) => {
+  const h = harness({ meta: { permissionMode: 'bypassPermissions', geminiSessionId: 'agy-orig', geminiForkPending: true } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('carry on');
+  await until('the result', () => h.events.some((e) => e.type === 'result'));
+  const fork = h.received().find((m) => m.method === 'session/fork');
+  assert.equal((fork?.params as { sessionId: string }).sessionId, 'agy-orig');
+  assert.ok(!h.received().some((m) => m.method === 'session/resume' || m.method === 'session/new'), 'the original is never reopened');
+  assert.equal(h.session.meta.geminiSessionId, 'fork-of-agy-orig');
+  assert.equal(h.session.meta.geminiForkPending, undefined);
+});
+
+test('where agy cannot fork, the fork starts afresh told the chat so far', async (t) => {
+  const h = harness({
+    meta: { permissionMode: 'bypassPermissions', geminiSessionId: 'agy-orig', geminiForkPending: true },
+    env: { FAKE_AGY_NO_FORK: '1' },
+  });
+  t.after(() => h.session.dispose());
+  append(h.session, { type: 'user_message', text: 'what is the capital of Freedonia' });
+  append(h.session, { type: 'assistant_text', text: 'Fredville, by most maps' });
+  h.session.sendMessage('and its river?');
+  await until('the result', () => h.events.some((e) => e.type === 'result'));
+  assert.ok(h.received().some((m) => m.method === 'session/new'));
+  const text = textOfPrompt(h.received().find((m) => m.method === 'session/prompt'));
+  assert.match(text, /^\[Context from this chat: you are continuing it in a new session/);
+  assert.match(text, /Fredville, by most maps/);
+  assert.match(text, /and its river\?$/);
+  assert.equal(h.session.meta.geminiSessionId, RECORDED_ID);
+  assert.equal(h.session.meta.geminiForkPending, undefined);
+  assert.ok(!h.events.some((e) => e.type === 'status' && e.status === 'error'), 'a fork starting afresh is not an error');
+});

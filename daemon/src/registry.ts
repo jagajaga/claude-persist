@@ -28,6 +28,12 @@ export interface SessionMeta {
   engine?: 'claude' | 'gemini';
   /** Antigravity's own session id for this chat, once known: resumed with session/load. */
   geminiSessionId?: string;
+  /**
+   * A fork not yet started on Gemini: geminiSessionId is still the original's,
+   * and the first Gemini turn branches it with session/fork (or, where agy
+   * cannot, starts afresh told the chat so far) so the original is untouched.
+   */
+  geminiForkPending?: boolean;
   /** The Gemini model chosen for this chat; absent is Antigravity's default. */
   geminiModel?: string;
   /** The Gemini thinking level chosen for this chat; absent is the model's default. */
@@ -183,22 +189,35 @@ export class Registry {
 
   /**
    * A new chat that carries on from [sourceId]'s conversation: same folder,
-   * model, effort and permissions, its history copied by [copyLog] so the
-   * fork opens showing what came before. Claude branches the conversation on
-   * the fork's first message (see forkPending).
+   * engine, model, effort and permissions, its history copied by [copyLog] so
+   * the fork opens showing what came before. Each engine branches its own
+   * conversation on the fork's first message there (forkPending,
+   * geminiForkPending).
    */
   fork(sourceId: string, copyLog: (fromId: string, toId: string) => void): SessionMeta {
     const source = this.sessions.get(sourceId);
     if (!source) throw new Error(`unknown session ${sourceId}`);
-    if (!source.sdkSessionId) throw new Error('This chat has no conversation to fork yet');
+    if (!source.sdkSessionId && !source.geminiSessionId) throw new Error('This chat has no conversation to fork yet');
     const meta = this.create(source.cwd, `${source.title} (fork)`);
-    meta.sdkSessionId = source.sdkSessionId;
-    meta.forkPending = true;
+    if (source.sdkSessionId) {
+      meta.sdkSessionId = source.sdkSessionId;
+      meta.forkPending = true;
+    }
+    if (source.geminiSessionId) {
+      meta.geminiSessionId = source.geminiSessionId;
+      meta.geminiForkPending = true;
+    }
     // Named for what it is; the auto-titler must not rename it to its parent's name.
     meta.titleSetByUser = true;
     if (source.model) meta.model = source.model;
     if (source.effort) meta.effort = source.effort;
     if (source.permissionMode) meta.permissionMode = source.permissionMode;
+    if (source.engine) meta.engine = source.engine;
+    if (source.geminiModel) meta.geminiModel = source.geminiModel;
+    if (source.geminiEffort) meta.geminiEffort = source.geminiEffort;
+    // The log is copied as is, so its positions mean the same in the fork.
+    if (source.engineSeen) meta.engineSeen = { ...source.engineSeen };
+    if (source.clearedAt !== undefined) meta.clearedAt = source.clearedAt;
     copyLog(source.id, meta.id);
     this.save();
     return meta;

@@ -677,14 +677,15 @@ export class DaemonSession {
     const due = lost || (otherSeen !== undefined && otherSeen > (seen ?? -1));
     this.markSeen(engine, seq + 1);
     if (!due) return null;
-    const floor = lost ? (this.meta.clearedAt ?? 0) : (seen ?? this.meta.clearedAt ?? 0);
+    // Never from before a /clear: that conversation is gone for both engines.
+    const floor = Math.max(lost ? 0 : (seen ?? 0), this.meta.clearedAt ?? 0);
     // A long chat is read from its tail: the account keeps the newest anyway.
     const from = Math.max(floor, seq - 1500);
     if (from >= seq) return null;
     const tailStart = this.totalCount - this.tail.length;
     const events =
       from >= tailStart ? this.tail.slice(from - tailStart, seq - tailStart) : readRange(allLogFiles(this.meta.id), from, seq);
-    return buildHandoff(events, engine);
+    return buildHandoff(events, engine, undefined, lost ? 'fresh' : 'switch');
   }
 
   private sendToGemini(text: string, attachments: Attachment[], seq: number): void {
@@ -733,15 +734,23 @@ export class DaemonSession {
       },
       toolActivity: (update) => this.handleGeminiToolActivity(update),
       toolsCleared: () => this.clearToolTracking(),
-      contextLost: (previous) => {
+      contextLost: (previous, why) => {
         this.lostContext.add('gemini');
-        this.appendEvent({
-          type: 'status',
-          status: 'error',
-          detail:
-            `Gemini's earlier conversation (session ${previous}) could not be reopened — continuing as a new ` +
-            'Gemini session, told what happened in this chat. The transcript above is preserved.',
-        });
+        this.appendEvent(
+          why === 'fork'
+            ? {
+                type: 'status',
+                status: this.status,
+                detail: 'Antigravity could not branch the original Gemini conversation, so this fork starts a new Gemini session, told what happened in this chat.',
+              }
+            : {
+                type: 'status',
+                status: 'error',
+                detail:
+                  `Gemini's earlier conversation (session ${previous}) could not be reopened — continuing as a new ` +
+                  'Gemini session, told what happened in this chat. The transcript above is preserved.',
+              },
+        );
       },
       turnEnded: (end) => this.geminiTurnEnded(end),
       turnFailed: (message) => {

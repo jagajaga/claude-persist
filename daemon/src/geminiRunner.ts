@@ -67,8 +67,11 @@ export interface GeminiHost {
   toolActivity?(update: GeminiToolActivity): void;
   /** All live Gemini tool activities ended (turn ended, stopped, or agy exited). */
   toolsCleared?(): void;
-  /** Agy's own conversation could not be reopened; a new one is starting. */
-  contextLost(previousId: string): void;
+  /**
+   * Agy's own conversation could not be reopened (or, for a fork, branched);
+   * a new one is starting.
+   */
+  contextLost(previousId: string, why: 'reopen' | 'fork'): void;
   turnEnded(end: GeminiTurnEnd): void;
   turnFailed(message: string): void;
   models?(models: EngineModel[]): void;
@@ -557,7 +560,25 @@ export class GeminiRunner {
     const mcpServers = boardMcpUrl ? [{ type: 'http', name: BOARD_SERVER, url: boardMcpUrl, headers: [] }] : [];
     const boardMeta = boardMcpUrl ? { _meta: { antigravity: { systemPrompt: { append: BOARD_INSTRUCTIONS } } } } : {};
     const previous = meta.geminiSessionId;
-    if (previous) {
+    if (previous && meta.geminiForkPending) {
+      // A fork's first turn: branch the original's conversation into one of
+      // its own, leaving the original as it was. Where agy cannot, start
+      // afresh and be told the chat so far, as a lost conversation is.
+      try {
+        const forked = await conn.request('session/fork', { sessionId: previous, cwd, mcpServers, ...boardMeta });
+        const id = str(forked.sessionId);
+        if (!id) throw new AcpError('Antigravity did not name the forked session', null);
+        opened = forked;
+        meta.geminiSessionId = id;
+      } catch (err) {
+        if (!(err instanceof AcpError) || !conn.alive) throw err;
+        this.host.log(`session ${meta.id} could not fork Antigravity session ${previous}: ${err.message}`);
+        delete meta.geminiSessionId;
+        this.host.contextLost(previous, 'fork');
+      }
+      delete meta.geminiForkPending;
+      this.host.metaChanged();
+    } else if (previous) {
       const params = { sessionId: previous, cwd, mcpServers, ...boardMeta };
       // resume reopens without replaying history; load replays it, which we
       // already have and ignore. agy 1.5 supports both.
@@ -579,7 +600,7 @@ export class GeminiRunner {
       if (!opened) {
         delete meta.geminiSessionId;
         this.host.metaChanged();
-        this.host.contextLost(previous);
+        this.host.contextLost(previous, 'reopen');
       }
     }
     if (!opened) {

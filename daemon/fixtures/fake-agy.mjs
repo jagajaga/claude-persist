@@ -15,9 +15,22 @@
 //   FAKE_AGY_NO_RESUME    session/resume is unknown; session/load replays history first, as agy's does
 //   FAKE_AGY_QUOTA        a prompt is refused: the quota is used up (the text says when it resets)
 //   FAKE_AGY_SCRIPT       path to JSON { startUpdates, endUpdates?, hold? } for scripted tool updates
+//   FAKE_AGY_ENV_LOG      write the CLAUDE_PERSIST_SESSION it was started with to this file
+//   FAKE_AGY_OVERLOAD     a prompt is refused: Google's servers are overloaded (503)
+//   FAKE_AGY_AUTH         session/new and session/resume refuse: not signed in (ACP auth_required)
+//   FAKE_AGY_CRASH        exit at once, as a launch that fails does
+//   FAKE_AGY_NO_FORK      session/fork is unknown (as it may be on an older agy)
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+if (process.env.FAKE_AGY_CRASH) {
+  process.stderr.write('agy: failed to start\n');
+  process.exit(1);
+}
+if (process.env.FAKE_AGY_ENV_LOG) {
+  fs.writeFileSync(process.env.FAKE_AGY_ENV_LOG, JSON.stringify({ CLAUDE_PERSIST_SESSION: process.env.CLAUDE_PERSIST_SESSION ?? null }));
+}
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const lines = fs
@@ -78,6 +91,7 @@ function currentConfigOptions() {
 }
 
 function reopened(params) {
+  if (process.env.FAKE_AGY_AUTH) return { error: { code: -32000, message: 'Authentication required' } };
   if (process.env.FAKE_AGY_RESUME_FAIL) return { error: { code: -32002, message: `Session not found: ${params.sessionId}` } };
   return { result: { ...newResult, sessionId: params.sessionId } };
 }
@@ -173,7 +187,12 @@ process.stdin.on('data', (chunk) => {
         reply({ result: initResult });
         break;
       case 'session/new':
-        reply({ result: newResult });
+        if (process.env.FAKE_AGY_AUTH) reply({ error: { code: -32000, message: 'Authentication required' } });
+        else reply({ result: newResult });
+        break;
+      case 'session/fork':
+        if (process.env.FAKE_AGY_NO_FORK) reply({ error: { code: -32601, message: 'Method not found: session/fork' } });
+        else reply({ result: { ...newResult, sessionId: `fork-of-${msg.params.sessionId}` } });
         break;
       case 'session/resume':
         if (process.env.FAKE_AGY_NO_RESUME) reply({ error: { code: -32601, message: 'Method not found: session/resume' } });
@@ -212,6 +231,10 @@ process.stdin.on('data', (chunk) => {
         reply({ result: {} });
         break;
       case 'session/prompt':
+        if (process.env.FAKE_AGY_OVERLOAD) {
+          out({ jsonrpc: '2.0', id: msg.id, error: { code: 503, message: 'UNAVAILABLE: The model is overloaded. Please try again later.' } });
+          break;
+        }
         if (process.env.FAKE_AGY_QUOTA) {
           out({ jsonrpc: '2.0', id: msg.id, error: { code: 429, message: 'RESOURCE_EXHAUSTED: You have exhausted your Gemini quota. Your quota resets in 2h 5m.' } });
           break;

@@ -253,7 +253,7 @@ export class ProcessSampler {
       // looser "/code-server/" test called every chat part of code-server.
       const role: ProcInfo['role'] =
         p.pid === src.self ? 'daemon'
-        : p.ppid === src.self && /claude-agent-sdk|\/claude(\s|$)/.test(command) ? 'claude-session'
+        : p.ppid === src.self && /claude-agent-sdk|\/claude(\s|$)|\/agy\s+acp(\s|$)|^agy\s+acp(\s|$)/.test(command) ? 'claude-session'
         : /^\/usr\/lib\/code-server\/|^\/usr\/bin\/code-server/.test(command) ? 'code-server'
         : undefined;
       return {

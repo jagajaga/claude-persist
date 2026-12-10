@@ -223,3 +223,21 @@ test('a session is a session even when its binary lives under code-server', () =
   assert.equal(by(920).protected, false, 'a runaway chat must be killable');
   assert.equal(by(38).role, 'code-server');
 });
+
+test('a Gemini agy acp session process is badged as a session, and other agy commands are not', () => {
+  const procs = new ProcessSampler(fakeProc([
+    { pid: 1, ppid: 0, comm: 'dumb-init', cmd: 'dumb-init /usr/bin/code-server', cpu: 0, rssKb: 1 },
+    { pid: 50, ppid: 1, comm: 'node', cmd: 'node /x/daemon/dist/main.js', cpu: 0, rssKb: 1 },
+    { pid: 61, ppid: 50, comm: 'agy', cmd: '/home/coder/.local/agy/agy acp', cpu: 0, rssKb: 250_000 },
+    { pid: 62, ppid: 50, comm: 'agy', cmd: 'agy acp', cpu: 0, rssKb: 240_000 },
+    { pid: 63, ppid: 50, comm: 'agy', cmd: '/home/coder/.local/agy/agy usage', cpu: 0, rssKb: 20_000 },
+    { pid: 64, ppid: 1, comm: 'agy', cmd: '/home/coder/.local/agy/agy acp', cpu: 0, rssKb: 210_000 },
+  ]).source).sample(100).processes;
+  const by = (pid: number) => procs.find((p) => p.pid === pid)!;
+  assert.equal(by(61).role, 'claude-session');
+  assert.equal(by(61).protected, false);
+  assert.equal(by(62).role, 'claude-session');
+  assert.equal(by(62).protected, false);
+  assert.equal(by(63).role, undefined);
+  assert.equal(by(64).role, undefined);
+});

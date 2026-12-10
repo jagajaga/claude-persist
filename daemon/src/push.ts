@@ -25,11 +25,30 @@ export interface PushNotice {
   requestId?: string;
 }
 
+const TOOL_DETAIL_KEYS = [
+  'command',
+  'CommandLine',
+  'file_path',
+  'path',
+  'Path',
+  'AbsolutePath',
+  'TargetFile',
+  'url',
+  'Url',
+  'pattern',
+  'Pattern',
+  'query',
+  'Query',
+  'SearchPath',
+  'description',
+  'prompt',
+] as const;
+
 /** What a tool call is about, in a few words: its command, file, address or pattern. */
 export function toolDetail(input: unknown): string {
   if (!input || typeof input !== 'object') return '';
   const o = input as Record<string, unknown>;
-  for (const key of ['command', 'file_path', 'path', 'url', 'pattern', 'query', 'description', 'prompt']) {
+  for (const key of TOOL_DETAIL_KEYS) {
     const v = o[key];
     if (typeof v === 'string' && v.trim()) return v.trim().replace(/\s+/g, ' ').slice(0, 140);
   }

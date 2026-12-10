@@ -1,7 +1,7 @@
 // A chat on Gemini, driven end to end against a fake `agy acp` that replays a
 // real recorded Antigravity session (fixtures/agy-acp-recording.jsonl). No
 // test here reaches Google.
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -12,6 +12,7 @@ import type { ChatEvent, PersistedEvent } from '@claude-persist/shared';
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cp-gemini-test-'));
 fs.mkdirSync(path.join(tmpHome, '.claude-persist', 'sessions'), { recursive: true });
 process.env.HOME = tmpHome;
+after(() => fs.rmSync(tmpHome, { recursive: true, force: true }));
 
 const { DaemonSession } = await import('./session.js');
 type Session = InstanceType<typeof DaemonSession>;

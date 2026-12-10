@@ -651,6 +651,11 @@ export class ChatPanelManager {
             this.setChatAccount(await client.setSessionAccount(sessionId, configDir));
             break;
           }
+          case 'setEngine': {
+            if (msg.engine !== 'claude' && msg.engine !== 'gemini') break;
+            this.setChatAccount(await client.setSessionEngine(sessionId, msg.engine));
+            break;
+          }
         }
       } catch (err) {
         void vscode.window.showErrorMessage(
@@ -675,8 +680,29 @@ export class ChatPanelManager {
    */
   setChatAccount(info: SessionInfo): void {
     const entry = this.panels.get(info.id);
-    if (!entry || typeof info.account !== 'string') return;
+    if (!entry) return;
+    // The engine too: a chat moves to Gemini from the phone, or from a limit notice.
+    this.post(entry, {
+      type: 'chatEngine',
+      engine: info.engine ?? 'claude',
+      model: info.model ?? '',
+      activeModel: info.activeModel ?? '',
+      effort: info.effort ?? '',
+    });
+    if (typeof info.account !== 'string') return;
     this.post(entry, { type: 'chatAccount', account: info.account, accountDir: info.accountDir ?? null });
+  }
+
+  /** Whether Antigravity is signed in here, and its models, for the engine and model menus. */
+  private sendGemini(entry: PanelEntry, client: DaemonClient): void {
+    void client
+      .geminiStatus()
+      .then(async (status) => {
+        const ready = status.installed && status.signedIn;
+        const models = ready ? await client.listGeminiModels().catch(() => []) : [];
+        this.post(entry, { type: 'gemini', ready, models });
+      })
+      .catch(() => undefined); // an older server: no Gemini
   }
 
   /** Update an open panel's tab title after a rename. */
@@ -833,6 +859,7 @@ export class ChatPanelManager {
         this.post(entry, { type: 'models', models: this.mergedModels() });
       })
       .catch(() => undefined);
+    this.sendGemini(entry, client);
     // Same for the account list — fetched lazily rather than on every push.
     void client
       .listAccounts()

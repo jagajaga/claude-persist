@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
-import type { RateLimits, SessionInfo } from '@claude-persist/shared';
+import type { Engine, RateLimits, SessionInfo } from '@claude-persist/shared';
 import { DaemonClient } from './daemonClient';
 import { pendingUpgrade } from './newerInstall';
 import { ChatPanelManager, VIEW_TYPE } from './chatPanel';
@@ -208,6 +208,26 @@ async function applyDefaultModel(c: DaemonClient, info: SessionInfo): Promise<Se
   }
 }
 
+/**
+ * Claude, or Gemini when Antigravity is signed in on the server. Asked only
+ * when there is a choice: without Antigravity every chat is Claude, as before.
+ */
+async function pickEngine(c: DaemonClient): Promise<Engine | undefined> {
+  const ready = await c
+    .geminiStatus()
+    .then((s) => s.installed && s.signedIn)
+    .catch(() => false); // an older server knows no Gemini
+  if (!ready) return 'claude';
+  const picked = await vscode.window.showQuickPick(
+    [
+      { label: 'Claude', description: 'Claude Code', engine: 'claude' as const },
+      { label: 'Gemini', description: 'Google Antigravity', engine: 'gemini' as const },
+    ],
+    { title: 'Run this chat on' },
+  );
+  return picked?.engine;
+}
+
 async function pickSession(c: DaemonClient): Promise<SessionInfo | undefined> {
   const sessions = await c.listSessions();
   if (sessions.length === 0) {
@@ -273,10 +293,11 @@ export function activate(context: vscode.ExtensionContext): void {
         // With a prefilled value, dismissing the box means "cancel", not
         // "use the default name".
         if (raw === undefined) return;
-        const info = await applyDefaultModel(
-          c,
-          await c.createSession(cwd, sessionTitleFromInput(raw, base) || undefined),
-        );
+        const engine = await pickEngine(c);
+        if (!engine) return;
+        const created = await c.createSession(cwd, sessionTitleFromInput(raw, base) || undefined, engine);
+        // defaultModel names a Claude model; a Gemini chat starts on Antigravity's default.
+        const info = engine === 'gemini' ? created : await applyDefaultModel(c, created);
         await panels.openSession(info);
       } catch (err) {
         void vscode.window.showErrorMessage(

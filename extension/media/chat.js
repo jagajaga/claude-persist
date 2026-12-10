@@ -1680,6 +1680,10 @@
           settlePreviews();
           settleThinking();
           setRunning(false);
+          // A chat moving between engines is said in the thread, where the answers change voice.
+          if (event.status !== 'error' && /^(Now|Back) on (Claude|Gemini)\b/.test(event.detail || '')) {
+            threadEl.appendChild(el('div', 'meta engine-move', event.detail));
+          }
           if (event.status === 'error') {
             const notice = el('div', 'meta error', `⚠︎ ${event.detail || 'error'}`);
             // An expired login is one click away from fixed, and the panel
@@ -1691,6 +1695,15 @@
               button.addEventListener('click', () => {
                 button.disabled = true;
                 vscode.postMessage({ type: 'addAccount', account: event.account ?? null });
+              });
+              notice.appendChild(button);
+            }
+            // Out of Claude everywhere, with Antigravity signed in: offered, never done for you.
+            if (event.action === 'gemini') {
+              const button = el('button', 'notice-action', 'Continue on Gemini');
+              button.addEventListener('click', () => {
+                button.disabled = true;
+                vscode.postMessage({ type: 'setEngine', engine: 'gemini' });
               });
               notice.appendChild(button);
             }
@@ -1734,6 +1747,12 @@
 
   const ALL_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
   let modelInfos = [];
+  /** What runs this chat: 'claude' or 'gemini' (Antigravity). */
+  let chatEngine = 'claude';
+  /** Antigravity is signed in on the server, so a chat may move to Gemini. */
+  let geminiReady = false;
+  /** Gemini models as Antigravity lists them: [{ value, displayName }]. */
+  let geminiModels = [];
   let currentModel = '';
   /** What the SDK says is answering, which the preference does not decide. */
   let activeModel = '';
@@ -1771,6 +1790,11 @@
   });
 
   function modelLabel(value) {
+    if (chatEngine === 'gemini') {
+      const find = (v) => geminiModels.find((m) => m.value === v);
+      if (!value) return activeModel ? (find(activeModel)?.displayName || activeModel) : 'Gemini';
+      return find(value)?.displayName || value;
+    }
     if (!value) {
       // Nothing chosen does not mean "the default model". Every session
       // resumes, and a resumed conversation with no model passed continues on
@@ -1804,7 +1828,7 @@
     modelPillLabel.appendChild(el('span', 'pill-model', modelLabel(currentModel)));
     // Separate span so narrow viewports can drop the effort and keep the model
     // name whole, rather than ellipsizing mid-token.
-    if (currentEffort) {
+    if (currentEffort && chatEngine !== 'gemini') {
       modelPillLabel.appendChild(el('span', 'pill-effort', ` · ${currentEffort}`));
     }
     modelPill.title = `Model: ${modelLabel(currentModel)} — Effort: ${currentEffort || 'default'}`;
@@ -1821,8 +1845,48 @@
     return btn;
   }
 
+  /** Engine choice, offered once Antigravity is signed in (or the chat is already on it). */
+  function renderEngineSection() {
+    if (!geminiReady && chatEngine !== 'gemini') return;
+    modelMenu.appendChild(el('div', 'menu-title', 'Engine'));
+    for (const [engine, label] of [['claude', 'Claude'], ['gemini', 'Gemini']]) {
+      modelMenu.appendChild(
+        menuChoice(label, chatEngine === engine, () => {
+          modelMenu.hidden = true;
+          if (engine !== chatEngine) vscode.postMessage({ type: 'setEngine', engine });
+        }),
+      );
+    }
+  }
+
+  /** On Gemini: its models, no effort (it is part of each model's name), no Claude account. */
+  function renderGeminiModels() {
+    modelMenu.appendChild(el('div', 'menu-title', 'Model'));
+    const models = [{ value: '', label: 'default' }].concat(
+      geminiModels.map((m) => ({ value: m.value, label: m.displayName || m.value })),
+    );
+    if (currentModel && !models.some((m) => m.value === currentModel)) {
+      models.push({ value: currentModel, label: currentModel });
+    }
+    for (const entry of models) {
+      modelMenu.appendChild(
+        menuChoice(entry.label, entry.value === currentModel, () => {
+          currentModel = entry.value;
+          vscode.postMessage({ type: 'setOptions', model: currentModel });
+          renderPill();
+          modelMenu.hidden = true;
+        }),
+      );
+    }
+  }
+
   function renderModelMenu() {
     modelMenu.replaceChildren();
+    renderEngineSection();
+    if (chatEngine === 'gemini') {
+      renderGeminiModels();
+      return;
+    }
     modelMenu.appendChild(el('div', 'menu-title', 'Model'));
     const models = [
       {
@@ -2339,6 +2403,7 @@
           currentModel = msg.info.model || '';
           activeModel = msg.info.activeModel || '';
           currentEffort = msg.info.effort || '';
+          chatEngine = msg.info.engine === 'gemini' ? 'gemini' : 'claude';
           if (typeof msg.info.imageCount === 'number') conversationImages = msg.info.imageCount;
           setChatAccount(msg.info);
           renderPill();
@@ -2418,6 +2483,25 @@
         accountInfos = msg.accounts ?? [];
         if (!modelMenu.hidden) renderModelMenu();
         break;
+      case 'gemini':
+        geminiReady = msg.ready === true;
+        geminiModels = Array.isArray(msg.models) ? msg.models : [];
+        renderPill();
+        if (!modelMenu.hidden) renderModelMenu();
+        break;
+      case 'chatEngine': {
+        // The model menu and pill change with the engine: each keeps its own model.
+        const engine = msg.engine === 'gemini' ? 'gemini' : 'claude';
+        if (engine !== chatEngine) {
+          chatEngine = engine;
+          currentModel = msg.model || '';
+          activeModel = msg.activeModel || '';
+          currentEffort = msg.effort || '';
+          renderPill();
+          if (!modelMenu.hidden) renderModelMenu();
+        }
+        break;
+      }
       case 'chatAccount':
         // Moved from elsewhere: the phone, another window, or a limit.
         setChatAccount(msg);

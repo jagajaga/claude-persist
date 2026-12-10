@@ -8,6 +8,9 @@ import type {
   Attachment,
   ClaudeSessionCandidate,
   EffortLevel,
+  Engine,
+  EngineModel,
+  GeminiStatus,
   HelloResult,
   ModelDescriptor,
   PermissionMode,
@@ -534,8 +537,21 @@ export class DaemonClient {
     return this.request({ op: 'listSessions' });
   }
 
-  createSession(cwd: string, title?: string): Promise<SessionInfo> {
-    return this.request({ op: 'createSession', cwd, title });
+  createSession(cwd: string, title?: string, engine?: Engine): Promise<SessionInfo> {
+    return this.request({ op: 'createSession', cwd, title, ...(engine && engine !== 'claude' ? { engine } : {}) });
+  }
+
+  /** Move a chat to the other engine; its next message runs there. */
+  setSessionEngine(sessionId: string, engine: Engine): Promise<SessionInfo> {
+    return this.request({ op: 'setSessionEngine', sessionId, engine });
+  }
+
+  listGeminiModels(): Promise<EngineModel[]> {
+    return this.request({ op: 'listGeminiModels' });
+  }
+
+  geminiStatus(): Promise<GeminiStatus> {
+    return this.request({ op: 'geminiStatus' });
   }
 
   attach(sessionId: string, sinceSeq: number, limit?: number): Promise<AttachResult> {

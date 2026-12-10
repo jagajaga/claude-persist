@@ -2840,3 +2840,91 @@ test('upload: several chunks travel at once, and each ack sends the next', async
   assert.deepEqual([...sent()].sort((a, b) => a - b), [...Array(12).keys()], 'every chunk sent exactly once');
 });
 
+
+// ---------- engines: Claude and Gemini (Antigravity) ------------------------
+
+const GEMINI_MODELS = [
+  { value: 'gemini-4-neon-high', displayName: 'Gemini 4 Neon (High)' },
+  { value: 'gemini-4-neon-low', displayName: 'Gemini 4 Neon (Low)' },
+];
+
+/** Messages are built in the webview's realm; compare them as data. */
+function plain(v: unknown): unknown {
+  return JSON.parse(JSON.stringify(v));
+}
+
+function menuTitles(h: Harness): string[] {
+  return [...h.document.querySelectorAll('.model-menu .menu-title')].map((t: DomNode) => t.textContent);
+}
+
+function clickItem(h: Harness, label: string): void {
+  const item = [...h.document.querySelectorAll('.model-menu .menu-item')].find(
+    (i: DomNode) => i.textContent.replace('✓', '').trim() === label,
+  ) as DomNode;
+  assert.ok(item, `no menu item "${label}"`);
+  item.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+}
+
+test('engine menu: absent until Antigravity is signed in', () => {
+  const h = createHarness('engine-hidden');
+  h.send({ type: 'models', models: MODELS });
+  sendInfo(h, { model: 'sonnet' });
+  openModelMenu(h);
+  assert.ok(!menuTitles(h).includes('Engine'), menuTitles(h).join(' | '));
+});
+
+test('engine menu: once signed in, a Claude chat can move to Gemini', () => {
+  const h = createHarness('engine-move');
+  h.send({ type: 'models', models: MODELS });
+  sendInfo(h, { model: 'sonnet', engine: 'claude' });
+  h.send({ type: 'gemini', ready: true, models: GEMINI_MODELS });
+  openModelMenu(h);
+  assert.equal(menuTitles(h)[0], 'Engine');
+  clickItem(h, 'Gemini');
+  assert.deepEqual(plain(h.posted.filter((m) => m.type === 'setEngine')), [{ type: 'setEngine', engine: 'gemini' }]);
+});
+
+test('engine menu: on Gemini the models are Gemini’s, with no effort and no account', () => {
+  const h = createHarness('engine-gemini-menu');
+  h.send({ type: 'models', models: MODELS });
+  h.send({ type: 'accounts', accounts: [{ name: 'default', configDir: null, active: true, signedIn: true }] });
+  h.send({ type: 'gemini', ready: true, models: GEMINI_MODELS });
+  sendInfo(h, { engine: 'gemini', model: 'gemini-4-neon-low', account: 'default', accountDir: null });
+  assert.equal(pill(h), 'Gemini 4 Neon (Low)');
+  const labels = openModelMenu(h).map((l) => l.replace('✓', '').trim());
+  assert.deepEqual(menuTitles(h), ['Engine', 'Model']);
+  assert.ok(labels.includes('Gemini 4 Neon (High)'), labels.join(' | '));
+  assert.ok(!labels.includes('Sonnet'), 'a Claude model offered on a Gemini chat');
+  clickItem(h, 'Gemini 4 Neon (High)');
+  assert.deepEqual(plain(h.posted.filter((m) => m.type === 'setOptions').at(-1)), { type: 'setOptions', model: 'gemini-4-neon-high' });
+});
+
+test('engine: a move made elsewhere switches the pill to that engine’s model', () => {
+  const h = createHarness('engine-follow');
+  h.send({ type: 'models', models: MODELS });
+  h.send({ type: 'gemini', ready: true, models: GEMINI_MODELS });
+  sendInfo(h, { engine: 'claude', model: 'sonnet' });
+  assert.match(pill(h), /Sonnet/);
+  h.send({ type: 'chatEngine', engine: 'gemini', model: '', activeModel: 'gemini-4-neon-high', effort: '' });
+  assert.equal(pill(h), 'Gemini 4 Neon (High)');
+  h.send({ type: 'chatEngine', engine: 'claude', model: 'sonnet', activeModel: '', effort: 'high' });
+  assert.match(pill(h), /Sonnet/);
+});
+
+test('out of Claude everywhere: the notice offers to continue on Gemini', () => {
+  const h = createHarness('gemini-fallback');
+  h.send(liveEvent({ type: 'status', status: 'error', detail: 'Rate limit reached on every account.', action: 'gemini' }));
+  const button = h.document.querySelector('.notice-action');
+  assert.notEqual(button, null);
+  assert.equal(button.textContent, 'Continue on Gemini');
+  button.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+  assert.deepEqual(plain(h.posted.filter((m) => m.type === 'setEngine')), [{ type: 'setEngine', engine: 'gemini' }]);
+  assert.equal(button.disabled, true);
+});
+
+test('a chat moving between engines says so in the thread', () => {
+  const h = createHarness('engine-move-notice');
+  h.send(liveEvent({ type: 'status', status: 'idle', detail: 'Now on Gemini.' }));
+  const notes = [...h.document.querySelectorAll('.engine-move')].map((n: DomNode) => n.textContent);
+  assert.deepEqual(notes, ['Now on Gemini.']);
+});

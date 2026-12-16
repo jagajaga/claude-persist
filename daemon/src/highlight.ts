@@ -7,9 +7,18 @@
 // Loaded on first use: most daemons never highlight anything.
 import fs from 'node:fs';
 import path from 'node:path';
+import { DARK_VS } from './darkVsTheme.js';
 
-/** The editor's default light theme; the app is light. */
+/** The editor's default light theme: what an older app, which names none, gets. */
 export const THEME = 'light-plus';
+/** The phone's themes, by the name it asks for: Light+ and VS Code's classic "Dark (Visual Studio)". */
+export const THEMES = ['light-plus', 'dark-vs'] as const;
+export type ThemeName = (typeof THEMES)[number];
+
+/** The theme a request asked for; absent or unknown is Light+, as before themes existed. */
+export function themeFor(asked: unknown): ThemeName {
+  return THEMES.find((t) => t === asked) ?? THEME;
+}
 /** Beyond this, only the start of a file is coloured; the phone pages the rest as plain text. */
 export const MAX_HIGHLIGHT_BYTES = 1024 * 1024;
 
@@ -57,7 +66,8 @@ export function languageFor(file: string, known: (lang: string) => boolean): str
 type Shiki = typeof import('shiki');
 let shiki: Promise<Shiki> | null = null;
 
-export async function highlightFile(file: string): Promise<Highlighted> {
+export async function highlightFile(file: string, asked?: string): Promise<Highlighted> {
+  const theme = themeFor(asked);
   if (!path.isAbsolute(file)) throw new Error('The path must be absolute');
   const stat = fs.statSync(file);
   if (!stat.isFile()) throw new Error('Not a file');
@@ -78,8 +88,8 @@ export async function highlightFile(file: string): Promise<Highlighted> {
   const s = await shiki;
   const known = (lang: string): boolean => lang === 'text' || lang in s.bundledLanguages;
   const language = languageFor(file, known);
-  const result = await s.codeToTokens(text, { lang: language as never, theme: THEME as never });
-  const fg = result.fg ?? '#000000';
+  const result = await s.codeToTokens(text, { lang: language as never, theme: theme === 'dark-vs' ? DARK_VS : (theme as never) });
+  const fg = result.fg ?? (theme === 'dark-vs' ? '#d4d4d4' : '#000000');
   const lines: Span[][] = result.tokens.map((line) => {
     const spans: Span[] = [];
     for (const token of line) {
@@ -92,5 +102,5 @@ export async function highlightFile(file: string): Promise<Highlighted> {
     }
     return spans;
   });
-  return { language, theme: THEME, fg, bg: result.bg ?? '#ffffff', lines, truncated, size: stat.size };
+  return { language, theme, fg, bg: result.bg ?? (theme === 'dark-vs' ? '#1e1e1e' : '#ffffff'), lines, truncated, size: stat.size };
 }

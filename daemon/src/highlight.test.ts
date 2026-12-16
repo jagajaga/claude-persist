@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { MAX_HIGHLIGHT_BYTES, highlightFile, languageFor } from './highlight.js';
+import { MAX_HIGHLIGHT_BYTES, highlightFile, languageFor, themeFor } from './highlight.js';
 
 const known = (l: string) => ['kotlin', 'typescript', 'docker', 'make', 'python', 'text', 'json', 'shellscript'].includes(l);
 const write = (name: string, body: string) => {
@@ -52,4 +52,31 @@ test('highlight: a huge file is coloured from its start, in whole lines', async 
 test('highlight: relative paths and folders are refused', async () => {
   await assert.rejects(highlightFile('rel/a.ts'), /absolute/);
   await assert.rejects(highlightFile(os.tmpdir()), /Not a file/);
+});
+
+test('theme: absent or unknown is Light+, as for an app from before themes', () => {
+  assert.equal(themeFor(undefined), 'light-plus');
+  assert.equal(themeFor('solarized'), 'light-plus');
+  assert.equal(themeFor(7), 'light-plus');
+  assert.equal(themeFor('light-plus'), 'light-plus');
+  assert.equal(themeFor('dark-vs'), 'dark-vs');
+});
+
+test('highlight: Dark (Visual Studio) gives VS Code dark_vs colours on its #1E1E1E', async () => {
+  const file = write('b.ts', 'const answer = "hi"; // done\n');
+  const h = await highlightFile(file, 'dark-vs');
+  assert.equal(h.theme, 'dark-vs');
+  assert.equal(h.bg.toLowerCase(), '#1e1e1e');
+  assert.equal(h.fg.toLowerCase(), '#d4d4d4');
+  const colour = (text: string) => h.lines[0].find((s) => s[0].includes(text))?.[1]?.toLowerCase();
+  // dark_vs.json: storage.type #569cd6, string #ce9178, comment #6A9955.
+  assert.equal(colour('const'), '#569cd6');
+  assert.equal(colour('"hi"'), '#ce9178');
+  assert.equal(colour('// done'), '#6a9955');
+});
+
+test('highlight: an unknown theme falls back to Light+ rather than failing', async () => {
+  const h = await highlightFile(write('c.ts', 'const a = 1;\n'), 'no-such-theme');
+  assert.equal(h.theme, 'light-plus');
+  assert.equal(h.bg.toLowerCase(), '#ffffff');
 });

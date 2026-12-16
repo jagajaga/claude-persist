@@ -1141,7 +1141,7 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
       return { ...statsSampler.sample(), tokens: tokenMeter.snapshot() };
     case 'fsHighlight':
       // Loaded on first use: Shiki is large, and most daemons never colour a file.
-      return import('./highlight.js').then(({ highlightFile }) => highlightFile(req.path));
+      return import('./highlight.js').then(({ highlightFile }) => highlightFile(req.path, req.theme));
     case 'fsMkdir':
       return makeDirectory(req.path);
     case 'fsList':

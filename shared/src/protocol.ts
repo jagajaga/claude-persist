@@ -667,10 +667,13 @@ export type Request =
   /** Make one new folder (the parent must exist). Answers `{ path }`. */
   | { id: number; op: 'fsMkdir'; path: string }
   /**
-   * A source file coloured as VS Code colours it (Shiki, Light+): `{ language,
-   * theme, fg, bg, lines: [text, colour | null, style][][], truncated, size }`.
+   * A source file coloured as VS Code colours it (Shiki): `{ language, theme,
+   * fg, bg, lines: [text, colour | null, style][][], truncated, size }`.
+   * `theme` is 'light-plus' (Light+) or 'dark-vs' (Dark (Visual Studio));
+   * absent or unknown is Light+, so older apps get what they always did. The
+   * answer's `theme` says which was used: an older daemon ignores the field.
    */
-  | { id: number; op: 'fsHighlight'; path: string }
+  | { id: number; op: 'fsHighlight'; path: string; theme?: string }
   /** One page of a file; text when it is text, else base64. */
   | { id: number; op: 'fsRead'; path: string; offset?: number; length?: number }
   /**

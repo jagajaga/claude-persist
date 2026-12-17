@@ -18,6 +18,8 @@ import type {
   PersistedEvent,
   ActiveAgent,
   LoginStarted,
+  McpPanel,
+  McpSignIn,
   UsageSnapshot,
   Request,
   ServerMessage,
@@ -51,6 +53,8 @@ const EXPECTED_PROTOCOL = 33;
 
 /** How long to wait for a reply before treating the daemon as wedged. */
 const REQUEST_TIMEOUT_MS = 30_000;
+/** MCP actions wait on Claude Code, and a sign-in on a reconnect after it: each up to 30 s in the daemon. */
+const MCP_TIMEOUT_MS = 75_000;
 /** The handshake is the first thing sent; a wedged daemon shouldn't cost 30s per retry. */
 /** How often a deferred upgrade asks whether the machine has gone quiet. */
 const IDLE_POLL_MS = 30_000;
@@ -652,6 +656,31 @@ export class DaemonClient {
   /** Push VS Code settings the daemon acts on but cannot read for itself. */
   setOptions(opts: { switchAccountOnLimit?: boolean }): Promise<unknown> {
     return this.request({ op: 'setOptions', ...opts });
+  }
+
+  /** The chat's MCP servers, what /mcp shows in a terminal. */
+  mcpServers(sessionId: string): Promise<McpPanel> {
+    return this.request({ op: 'mcpServers', sessionId }, MCP_TIMEOUT_MS);
+  }
+
+  mcpReconnect(sessionId: string, server: string): Promise<McpPanel> {
+    return this.request({ op: 'mcpReconnect', sessionId, server }, MCP_TIMEOUT_MS);
+  }
+
+  mcpSetEnabled(sessionId: string, server: string, enabled: boolean): Promise<McpPanel> {
+    return this.request({ op: 'mcpSetEnabled', sessionId, server, enabled }, MCP_TIMEOUT_MS);
+  }
+
+  mcpSignIn(sessionId: string, server: string): Promise<McpSignIn> {
+    return this.request({ op: 'mcpSignIn', sessionId, server }, MCP_TIMEOUT_MS);
+  }
+
+  mcpSignInCallback(sessionId: string, server: string, callbackUrl: string): Promise<McpPanel> {
+    return this.request({ op: 'mcpSignInCallback', sessionId, server, callbackUrl }, MCP_TIMEOUT_MS);
+  }
+
+  mcpSignOut(sessionId: string, server: string): Promise<McpPanel> {
+    return this.request({ op: 'mcpSignOut', sessionId, server }, MCP_TIMEOUT_MS);
   }
 
   stopAgent(sessionId: string, taskId: string): Promise<{ ok: boolean; error?: string }> {

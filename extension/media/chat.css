@@ -1207,3 +1207,147 @@ button.secondary {
 }
 
 .dl-go:disabled { opacity: 0.5; cursor: default; }
+
+/* ---------- /mcp: the chat's MCP servers ------------------------------------ */
+
+/* A sheet over the chat, the way the terminal's /mcp takes the screen. */
+.mcp-sheet {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 24px 16px;
+  background: rgba(0, 0, 0, 0.32);
+  overflow-y: auto;
+}
+.mcp-card {
+  width: 100%;
+  max-width: 640px;
+  border: 1px solid var(--vscode-editorWidget-border, rgba(128, 128, 128, 0.35));
+  border-radius: 8px;
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+  color: var(--vscode-editorWidget-foreground, var(--vscode-foreground));
+  box-shadow: 0 8px 28px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.3));
+  padding: 14px 16px 16px;
+}
+.mcp-head { display: flex; align-items: flex-start; gap: 6px; }
+.mcp-titles { flex: 1 1 auto; min-width: 0; }
+.mcp-title { font-weight: 600; font-size: 1.1em; line-height: 1.4; }
+.mcp-summary { color: var(--vscode-descriptionForeground); font-size: 0.92em; margin-top: 2px; }
+.mcp-icon {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 6px;
+  font-size: 16px;
+  line-height: 28px;
+  text-align: center;
+  background: transparent;
+  color: var(--vscode-descriptionForeground);
+}
+.mcp-icon:hover { background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.15)); color: var(--vscode-foreground); }
+.mcp-note {
+  margin-top: 10px;
+  padding: 6px 10px;
+  border-left: 3px solid var(--vscode-textBlockQuote-border, rgba(128, 128, 128, 0.5));
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.92em;
+}
+.mcp-error { margin-top: 10px; color: var(--vscode-errorForeground); font-size: 0.92em; }
+.mcp-list { margin-top: 6px; }
+.mcp-empty { padding: 18px 0 6px; color: var(--vscode-descriptionForeground); }
+.mcp-group {
+  margin: 14px 0 6px;
+  font-size: 0.78em;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--vscode-descriptionForeground);
+}
+.mcp-row {
+  padding: 9px 10px 10px;
+  border: 1px solid var(--vscode-editorWidget-border, rgba(128, 128, 128, 0.28));
+  border-radius: 6px;
+  margin-bottom: 6px;
+  background: var(--vscode-editor-background);
+}
+.mcp-row-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.mcp-name { font-weight: 600; overflow-wrap: anywhere; }
+.mcp-status { margin-left: auto; flex: none; color: var(--vscode-descriptionForeground); font-size: 0.88em; }
+.mcp-needs-auth .mcp-status,
+.mcp-failed .mcp-status { color: var(--vscode-foreground); font-weight: 600; }
+.dot.warn { background: var(--vscode-charts-yellow, #d6a54a); }
+.dot.off { background: transparent; box-shadow: inset 0 0 0 1.5px var(--vscode-descriptionForeground, #8b8b8b); }
+.mcp-meta {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+  align-items: baseline;
+  margin: 3px 0 0 16px;
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.88em;
+}
+.mcp-scope { flex: none; }
+.mcp-target {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 0.95em;
+}
+.mcp-err,
+.mcp-row-note {
+  margin: 6px 0 0 16px;
+  font-size: 0.88em;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.mcp-err { color: var(--vscode-errorForeground, #f14c4c); }
+.mcp-row-note { color: var(--vscode-descriptionForeground); }
+.mcp-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 0 16px; }
+.mcp-btn { padding: 3px 12px; }
+.mcp-paste {
+  margin: 10px 0 0 16px;
+  padding: 10px 12px;
+  border: 1px solid var(--vscode-focusBorder, #007fd4);
+  border-radius: 6px;
+  background: var(--vscode-editorWidget-background, rgba(128, 128, 128, 0.08));
+}
+.mcp-paste-title { font-weight: 600; margin-bottom: 3px; }
+.mcp-paste-hint { font-size: 0.88em; line-height: 1.45; color: var(--vscode-descriptionForeground); margin-bottom: 8px; }
+.mcp-paste-row { display: flex; gap: 6px; align-items: center; }
+.mcp-paste-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 5px 8px;
+  color: var(--vscode-input-foreground);
+  background: var(--vscode-input-background);
+  border: 1px solid var(--vscode-input-border, var(--vscode-editorWidget-border, rgba(128, 128, 128, 0.35)));
+  border-radius: 4px;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 0.92em;
+}
+.mcp-paste-input:focus { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
+.mcp-paste-links { display: flex; gap: 16px; margin-top: 7px; font-size: 0.88em; }
+.mcp-paste-links a { color: var(--vscode-textLink-foreground); text-decoration: none; }
+.mcp-paste-links a:hover { text-decoration: underline; }
+.mcp-paste-status { margin: 6px 0 0; font-size: 0.88em; }
+@media (max-width: 520px) {
+  .mcp-sheet { padding: 8px; }
+  .mcp-card { padding: 12px; }
+  .mcp-paste-row { flex-wrap: wrap; }
+  .mcp-paste-row .mcp-btn { width: 100%; }
+}
+.mcp-paste .mcp-err { margin-left: 0; }
+.mcp-clamp {
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  cursor: pointer;
+}

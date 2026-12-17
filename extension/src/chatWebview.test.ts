@@ -3123,3 +3123,109 @@ test('a chat on Gemini never shows its Claude account ticked among the Google ac
   assert.ok(tickedRows.some((t) => t.includes('worktwo@example.com')));
   assert.ok(!tickedRows.some((t) => t.includes('defaultone@example.com')));
 });
+
+// ---------------------------------------------------------------------------
+// /mcp: the chat's MCP servers, in a sheet instead of Claude Code's one line
+// ---------------------------------------------------------------------------
+
+const MCP_PANEL = {
+  engine: 'claude',
+  servers: [
+    { name: 'files', status: 'connected', scope: 'user', transport: 'stdio', target: 'files-mcp', tools: 3, canSignIn: false, canSignOut: false, canReconnect: true, canToggle: true },
+    { name: 'acme-docs', status: 'needs-auth', scope: 'user', transport: 'http', target: 'https://mcp.example.com/acme', canSignIn: true, canSignOut: false, canReconnect: true, canToggle: true },
+    { name: 'Linear', status: 'needs-auth', scope: 'claudeai', transport: 'claudeai-proxy', canSignIn: false, canSignOut: false, canReconnect: true, canToggle: true, note: 'Sign in to it on claude.ai, under Settings › Connectors.' },
+    { name: 'broken', status: 'failed', scope: 'project', transport: 'stdio', error: 'ENOENT: no such file or directory', canSignIn: false, canSignOut: false, canReconnect: true, canToggle: true },
+    { name: 'old', status: 'disabled', scope: 'local', transport: 'stdio', canSignIn: false, canSignOut: false, canReconnect: false, canToggle: true },
+  ],
+};
+
+/** The newest message to the host, as plain data: it was made in the page's realm. */
+function lastPosted(h: Harness): unknown {
+  return JSON.parse(JSON.stringify(h.posted[h.posted.length - 1]));
+}
+
+function typeAndSend(h: Harness, text: string): void {
+  const box = h.document.getElementById('input');
+  box.value = text;
+  h.document.getElementById('send').click();
+}
+
+function mcpRow(h: Harness, name: string): DomNode {
+  return h.document.querySelector(`.mcp-row[data-server="${name}"]`);
+}
+
+function buttons(row: DomNode): string[] {
+  return [...row.querySelectorAll('.mcp-actions button')].map((b: DomNode) => b.textContent);
+}
+
+test('/mcp opens the MCP sheet and is never sent to Claude Code', () => {
+  const h = createHarness('mcp-open');
+  typeAndSend(h, ' /mcp ');
+  assert.equal(h.posted.filter((m) => m.type === 'send').length, 0, 'nothing went to the chat');
+  assert.deepEqual(lastPosted(h), { type: 'mcp', action: 'list' });
+  assert.ok(h.document.querySelector('.mcp-sheet'), 'the sheet is open');
+  assert.equal(h.document.getElementById('input').value, '', 'the composer is cleared');
+  typeAndSend(h, '/mcpx is not it');
+  assert.equal(h.posted.filter((m) => m.type === 'send').length, 1);
+});
+
+test('MCP sheet: servers grouped by what needs attention, actions as the daemon allows', () => {
+  const h = createHarness('mcp-render');
+  typeAndSend(h, '/mcp');
+  h.send({ type: 'mcpPanel', action: 'list', panel: MCP_PANEL });
+  const groups = [...h.document.querySelectorAll('.mcp-group')].map((g: DomNode) => g.textContent);
+  assert.deepEqual(groups, ['Needs sign-in · 2', 'Failed · 1', 'Connected · 1', 'Disabled · 1']);
+  const order = [...h.document.querySelectorAll('.mcp-row')].map((r: DomNode) => r.dataset.server);
+  assert.deepEqual(order, ['acme-docs', 'Linear', 'broken', 'files', 'old']);
+  assert.equal(h.document.querySelector('.mcp-summary').textContent, '2 need sign-in · 1 failed · 1 connected · 1 disabled');
+  assert.deepEqual(buttons(mcpRow(h, 'acme-docs')), ['Sign in', 'Disable']);
+  // A claude.ai connector says where it signs in, and offers no button that cannot work.
+  assert.ok(!buttons(mcpRow(h, 'Linear')).includes('Sign in'));
+  assert.match(mcpRow(h, 'Linear').querySelector('.mcp-row-note').textContent, /on claude\.ai, under Settings › Connectors/);
+  assert.equal(mcpRow(h, 'broken').querySelector('.mcp-err').textContent, 'ENOENT: no such file or directory');
+  assert.deepEqual(buttons(mcpRow(h, 'broken')), ['Reconnect', 'Disable']);
+  assert.deepEqual(buttons(mcpRow(h, 'old')), ['Enable']);
+  assert.match(mcpRow(h, 'files').querySelector('.mcp-status').textContent, /Connected · 3 tools/);
+});
+
+test('MCP sheet: sign in opens the page, takes the pasted address, and closes the step once connected', () => {
+  const h = createHarness('mcp-signin');
+  typeAndSend(h, '/mcp');
+  h.send({ type: 'mcpPanel', action: 'list', panel: MCP_PANEL });
+  mcpRow(h, 'acme-docs').querySelector('.mcp-actions button').click();
+  assert.deepEqual(lastPosted(h), { type: 'mcp', action: 'signIn', server: 'acme-docs' });
+  h.send({ type: 'mcpSignIn', server: 'acme-docs', authUrl: 'https://auth.example.com/authorize?x=1', redirectUri: 'http://localhost:52461/callback', callbackPort: 52461 });
+  const input = mcpRow(h, 'acme-docs').querySelector('.mcp-paste-input');
+  assert.ok(input, 'the paste step is shown under its server');
+  assert.ok(!buttons(mcpRow(h, 'acme-docs')).includes('Sign in'), 'no second sign-in while one waits');
+  input.value = 'http://localhost:52461/callback?code=abc&state=s';
+  mcpRow(h, 'acme-docs').querySelector('.mcp-paste-row button').click();
+  assert.deepEqual(lastPosted(h), {
+    type: 'mcp',
+    action: 'callback',
+    server: 'acme-docs',
+    callbackUrl: 'http://localhost:52461/callback?code=abc&state=s',
+  });
+  // A refused address keeps the step open with the daemon's reason.
+  h.send({ type: 'mcpError', action: 'callback', server: 'acme-docs', error: 'Callback URL not accepted: OAuth state mismatch' });
+  assert.match(mcpRow(h, 'acme-docs').querySelector('.mcp-paste-status').textContent, /state mismatch/);
+  const connected = { ...MCP_PANEL, servers: MCP_PANEL.servers.map((s) => (s.name === 'acme-docs' ? { ...s, status: 'connected', canSignOut: true } : s)) };
+  h.send({ type: 'mcpPanel', action: 'callback', server: 'acme-docs', panel: connected });
+  assert.equal(h.document.querySelector('.mcp-paste'), null, 'done: the step is gone');
+  assert.deepEqual(buttons(mcpRow(h, 'acme-docs')), ['Reconnect', 'Disable', 'Sign out']);
+});
+
+test('MCP sheet: a failed action is said on its row, with the list as it now is', () => {
+  const h = createHarness('mcp-error');
+  typeAndSend(h, '/mcp');
+  h.send({ type: 'mcpPanel', action: 'list', panel: MCP_PANEL });
+  mcpRow(h, 'broken').querySelectorAll('.mcp-actions button')[0].click();
+  assert.equal(mcpRow(h, 'broken').querySelector('.mcp-actions button').textContent, 'Reconnecting…');
+  h.send({ type: 'mcpPanel', action: 'reconnect', server: 'broken', panel: { ...MCP_PANEL, error: 'spawn failed: permission denied' } });
+  const errs = [...mcpRow(h, 'broken').querySelectorAll('.mcp-err')].map((e: DomNode) => e.textContent);
+  assert.deepEqual(errs, ['ENOENT: no such file or directory', 'spawn failed: permission denied']);
+  h.send({ type: 'mcpError', action: 'list', server: '', error: 'The Claude Persist daemon running here is too old for /mcp.' });
+  assert.match(h.document.querySelector('.mcp-error').textContent, /too old/);
+  h.document.querySelector('.mcp-close').click();
+  assert.equal(h.document.querySelector('.mcp-sheet'), null);
+});

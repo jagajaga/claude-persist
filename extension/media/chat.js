@@ -2382,6 +2382,339 @@
     loginCard = null;
   }
 
+  // ---------- /mcp: the chat's MCP servers ----------------------------------------
+
+  /**
+   * What `/mcp` shows in a terminal: every MCP server of this chat, grouped by
+   * what wants attention, with sign-in, reconnect and switching on and off.
+   * Typed `/mcp` opens this instead of going to Claude Code, whose own answer
+   * is one line pointing at a terminal.
+   */
+  const MCP_GROUPS = [
+    ['needs-auth', 'Needs sign-in'],
+    ['failed', 'Failed'],
+    ['pending', 'Connecting'],
+    ['connected', 'Connected'],
+    ['disabled', 'Disabled'],
+    ['configured', 'Configured'],
+  ];
+  const MCP_POLL_MS = 3000;
+  const mcp = {
+    sheet: null,
+    panel: null,
+    loading: false,
+    error: '',
+    /** Server name -> what is running on it ('reconnect', 'signIn'...). */
+    busy: new Map(),
+    /** Server name -> why its last action failed. */
+    rowErrors: new Map(),
+    /** The sign-in waiting for its pasted address: { server, authUrl, redirectUri, status, sending }. */
+    signIn: null,
+    pollTimer: null,
+  };
+
+  function isMcpCommand(text) {
+    return /^\/mcp(\s|$)/i.test(text.trim());
+  }
+
+  function mcpSummary(servers) {
+    if (!servers.length) return 'No MCP servers';
+    const words = {
+      'needs-auth': ['needs sign-in', 'need sign-in'],
+      failed: ['failed', 'failed'],
+      pending: ['connecting', 'connecting'],
+      connected: ['connected', 'connected'],
+      disabled: ['disabled', 'disabled'],
+      configured: ['configured', 'configured'],
+    };
+    const parts = [];
+    for (const [status] of MCP_GROUPS) {
+      const n = servers.filter((s) => s.status === status).length;
+      if (n) parts.push(`${n} ${words[status][n === 1 ? 0 : 1]}`);
+    }
+    return parts.join(' · ');
+  }
+
+  function openMcpPanel() {
+    if (!mcp.sheet) {
+      const sheet = el('div', 'mcp-sheet');
+      sheet.setAttribute('role', 'dialog');
+      sheet.setAttribute('aria-label', 'MCP servers');
+      sheet.addEventListener('click', (ev) => {
+        if (ev.target === sheet) closeMcpPanel();
+      });
+      sheet.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape') closeMcpPanel();
+      });
+      const card = el('div', 'mcp-card');
+      sheet.appendChild(card);
+      document.body.appendChild(sheet);
+      mcp.sheet = sheet;
+    }
+    mcp.error = '';
+    requestMcp('list');
+    renderMcp();
+    mcp.sheet.querySelector('.mcp-close')?.focus();
+  }
+
+  function closeMcpPanel() {
+    stopMcpPoll();
+    mcp.signIn = null;
+    mcp.sheet?.remove();
+    mcp.sheet = null;
+    mcp.rowErrors.clear();
+    inputEl.focus();
+  }
+
+  function requestMcp(action, server, extra) {
+    if (action === 'list') mcp.loading = true;
+    else if (action !== 'poll') mcp.busy.set(server, action);
+    if (server) mcp.rowErrors.delete(server);
+    vscode.postMessage({ type: 'mcp', action: action === 'poll' ? 'list' : action, ...(server ? { server } : {}), ...(extra || {}) });
+    renderMcp();
+  }
+
+  function startMcpPoll() {
+    stopMcpPoll();
+    mcp.pollTimer = setInterval(() => {
+      if (mcp.signIn && !mcp.signIn.sending) vscode.postMessage({ type: 'mcp', action: 'list' });
+    }, MCP_POLL_MS);
+  }
+
+  function stopMcpPoll() {
+    if (mcp.pollTimer) clearInterval(mcp.pollTimer);
+    mcp.pollTimer = null;
+  }
+
+  function onMcpMessage(msg) {
+    if (!mcp.sheet) return;
+    if (msg.type === 'mcpPanel') {
+      mcp.loading = false;
+      mcp.error = '';
+      mcp.panel = msg.panel;
+      if (msg.server) {
+        mcp.busy.delete(msg.server);
+        if (msg.panel.error) mcp.rowErrors.set(msg.server, msg.panel.error);
+      }
+      const signing = mcp.signIn && msg.panel.servers.find((s) => s.name === mcp.signIn.server);
+      // Finished: through the pasted address, or by Claude Code's own listener
+      // when the browser runs on this machine.
+      if (mcp.signIn && (!signing || signing.status === 'connected')) {
+        mcp.signIn = null;
+        stopMcpPoll();
+      } else if (mcp.signIn && msg.action === 'callback') {
+        mcp.signIn.sending = false;
+        mcp.signIn.status = msg.panel.error || '';
+      }
+    } else if (msg.type === 'mcpSignIn') {
+      mcp.busy.delete(msg.server);
+      mcp.signIn = { server: msg.server, authUrl: msg.authUrl, redirectUri: msg.redirectUri, status: '', sending: false };
+      startMcpPoll();
+    } else if (msg.type === 'mcpError') {
+      mcp.loading = false;
+      if (msg.server) mcp.busy.delete(msg.server);
+      if (msg.action === 'callback' && mcp.signIn && mcp.signIn.server === msg.server) {
+        mcp.signIn.sending = false;
+        mcp.signIn.status = msg.error;
+      } else if (msg.server) {
+        mcp.rowErrors.set(msg.server, msg.error);
+      } else {
+        mcp.error = msg.error;
+      }
+    }
+    renderMcp();
+  }
+
+  function mcpButton(label, onClick, opts) {
+    const b = el('button', opts && opts.primary ? 'mcp-btn' : 'mcp-btn secondary', label);
+    b.type = 'button';
+    if (opts && opts.disabled) b.disabled = true;
+    b.addEventListener('click', onClick);
+    return b;
+  }
+
+  function renderMcp() {
+    if (!mcp.sheet) return;
+    const card = mcp.sheet.querySelector('.mcp-card');
+    // Keep what is being typed into the paste box across a re-render (a poll lands every few seconds).
+    const typing = card.querySelector('.mcp-paste-input');
+    const typed = typing ? typing.value : '';
+    const hadFocus = typing && document.activeElement === typing;
+    card.replaceChildren();
+
+    const head = el('div', 'mcp-head');
+    const titles = el('div', 'mcp-titles');
+    titles.appendChild(el('div', 'mcp-title', 'MCP servers'));
+    const servers = mcp.panel ? mcp.panel.servers : [];
+    titles.appendChild(el('div', 'mcp-summary', mcp.loading && !mcp.panel ? 'Asking Claude Code…' : mcpSummary(servers)));
+    head.appendChild(titles);
+    const refresh = el('button', 'mcp-icon mcp-refresh', '↻');
+    refresh.type = 'button';
+    refresh.title = 'Refresh';
+    refresh.setAttribute('aria-label', 'Refresh');
+    refresh.disabled = mcp.loading;
+    refresh.addEventListener('click', () => requestMcp('list'));
+    const close = el('button', 'mcp-icon mcp-close', '×');
+    close.type = 'button';
+    close.title = 'Close';
+    close.setAttribute('aria-label', 'Close');
+    close.addEventListener('click', closeMcpPanel);
+    head.appendChild(refresh);
+    head.appendChild(close);
+    card.appendChild(head);
+
+    if (mcp.panel && mcp.panel.note) card.appendChild(el('div', 'mcp-note', mcp.panel.note));
+    if (mcp.error) card.appendChild(el('div', 'mcp-error', mcp.error));
+
+    const list = el('div', 'mcp-list');
+    if (mcp.loading && !mcp.panel) list.appendChild(el('div', 'mcp-empty', 'Loading…'));
+    else if (mcp.panel && !servers.length) list.appendChild(el('div', 'mcp-empty', 'This chat has no MCP servers.'));
+    for (const [status, label] of MCP_GROUPS) {
+      const group = servers.filter((s) => s.status === status);
+      if (!group.length) continue;
+      list.appendChild(el('div', 'mcp-group', `${label} · ${group.length}`));
+      for (const server of group) list.appendChild(renderMcpRow(server));
+    }
+    card.appendChild(list);
+
+    const paste = card.querySelector('.mcp-paste-input');
+    if (paste) {
+      paste.value = typed || paste.value;
+      if (hadFocus) paste.focus();
+    }
+  }
+
+  function mcpStatusLabel(server) {
+    switch (server.status) {
+      case 'needs-auth': return 'Needs sign-in';
+      case 'failed': return 'Failed';
+      case 'pending': return 'Connecting…';
+      case 'connected': return server.tools !== undefined ? `Connected · ${server.tools} ${server.tools === 1 ? 'tool' : 'tools'}` : 'Connected';
+      case 'disabled': return 'Disabled';
+      default: return 'Configured';
+    }
+  }
+
+  function renderMcpRow(server) {
+    const row = el('div', `mcp-row mcp-${server.status}`);
+    row.dataset.server = server.name;
+    const top = el('div', 'mcp-row-head');
+    const dotClass = { connected: 'ok', failed: 'err', pending: 'think', 'needs-auth': 'warn' }[server.status] || 'off';
+    top.appendChild(el('span', `dot ${dotClass}`));
+    top.appendChild(el('span', 'mcp-name', server.name));
+    top.appendChild(el('span', 'mcp-status', mcpStatusLabel(server)));
+    row.appendChild(top);
+
+    // A claude.ai connector is one thing to the owner, not a scope and a proxy transport.
+    const meta =
+      server.scope === 'claudeai'
+        ? 'claude.ai connector'
+        : [server.scope, server.transport === 'claudeai-proxy' ? '' : server.transport].filter(Boolean).join(' · ');
+    if (meta || server.target) {
+      const line = el('div', 'mcp-meta');
+      if (meta) line.appendChild(el('span', 'mcp-scope', meta));
+      if (server.target) {
+        const target = el('span', 'mcp-target', server.target);
+        target.title = server.target;
+        line.appendChild(target);
+      }
+      row.appendChild(line);
+    }
+    if (server.error) row.appendChild(mcpErrorText(server.error));
+    if (server.note) row.appendChild(el('div', 'mcp-row-note', server.note));
+    const failure = mcp.rowErrors.get(server.name);
+    if (failure && failure !== server.error) row.appendChild(mcpErrorText(failure));
+
+    const busy = mcp.busy.get(server.name);
+    const actions = el('div', 'mcp-actions');
+    const signing = mcp.signIn && mcp.signIn.server === server.name;
+    if (server.canSignIn && server.status !== 'connected' && !signing) {
+      actions.appendChild(mcpButton(busy === 'signIn' ? 'Opening…' : 'Sign in', () => requestMcp('signIn', server.name), { primary: true, disabled: !!busy }));
+    }
+    if (server.canReconnect && server.status !== 'needs-auth') {
+      actions.appendChild(mcpButton(busy === 'reconnect' ? 'Reconnecting…' : 'Reconnect', () => requestMcp('reconnect', server.name), { disabled: !!busy }));
+    }
+    if (server.canToggle) {
+      const on = server.status !== 'disabled';
+      const label = busy === 'enable' ? 'Enabling…' : busy === 'disable' ? 'Disabling…' : on ? 'Disable' : 'Enable';
+      actions.appendChild(mcpButton(label, () => requestMcp(on ? 'disable' : 'enable', server.name), { disabled: !!busy }));
+    }
+    if (server.canSignOut) {
+      actions.appendChild(mcpButton(busy === 'signOut' ? 'Signing out…' : 'Sign out', () => requestMcp('signOut', server.name), { disabled: !!busy }));
+    }
+    if (actions.childNodes.length) row.appendChild(actions);
+    if (signing) row.appendChild(renderMcpPaste(server));
+    return row;
+  }
+
+  /** A long error (a stack, a server's stderr) shows four lines until clicked. */
+  function mcpErrorText(text) {
+    const node = el('div', text.length > 220 ? 'mcp-err mcp-clamp' : 'mcp-err', text);
+    if (text.length > 220) {
+      node.title = 'Click to show all';
+      node.addEventListener('click', () => node.classList.toggle('mcp-clamp'));
+    }
+    return node;
+  }
+
+  function renderMcpPaste(server) {
+    const step = mcp.signIn;
+    const box = el('div', 'mcp-paste');
+    box.appendChild(el('div', 'mcp-paste-title', `Finish signing in to "${server.name}"`));
+    box.appendChild(
+      el(
+        'div',
+        'mcp-paste-hint',
+        'Approve in the browser. If the browser runs on this machine, it finishes by itself. ' +
+          'If it ends on a page that won’t load (localhost…), copy that page’s address and paste it here.',
+      ),
+    );
+    const row = el('div', 'mcp-paste-row');
+    const input = el('input', 'mcp-paste-input');
+    input.type = 'text';
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    input.placeholder = step.redirectUri ? `${step.redirectUri}?code=…` : 'http://localhost:…/callback?code=…';
+    input.disabled = step.sending;
+    const finish = () => {
+      const url = input.value.trim();
+      if (!url) {
+        step.status = 'Paste the address first.';
+        renderMcp();
+        return;
+      }
+      step.sending = true;
+      step.status = 'Finishing sign-in…';
+      requestMcp('callback', server.name, { callbackUrl: url });
+    };
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') finish();
+    });
+    row.appendChild(input);
+    row.appendChild(mcpButton(step.sending ? 'Finishing…' : 'Finish sign-in', finish, { primary: true, disabled: step.sending }));
+    box.appendChild(row);
+    const links = el('div', 'mcp-paste-links');
+    const again = el('a', null, 'Open the page again');
+    again.href = '#';
+    again.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      vscode.postMessage({ type: 'mcp', action: 'open', url: step.authUrl, redirectUri: step.redirectUri });
+    });
+    const cancel = el('a', null, 'Cancel');
+    cancel.href = '#';
+    cancel.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      mcp.signIn = null;
+      stopMcpPoll();
+      renderMcp();
+    });
+    links.appendChild(again);
+    links.appendChild(cancel);
+    box.appendChild(links);
+    if (step.status) box.appendChild(el('div', step.sending ? 'mcp-paste-status' : 'mcp-paste-status mcp-err', step.status));
+    return box;
+  }
+
   function showLoginResult(msg) {
     if (!loginCard) return;
     if (msg.ok) {
@@ -2473,6 +2806,10 @@
     }
     if (msg.type === 'loginResult') {
       showLoginResult(msg);
+      return;
+    }
+    if (msg.type === 'mcpPanel' || msg.type === 'mcpSignIn' || msg.type === 'mcpError') {
+      onMcpMessage(msg);
       return;
     }
     // Must run before any rendering below: the renderer looks paths up in this
@@ -2637,6 +2974,13 @@
   function send() {
     const text = inputEl.value.trim();
     if (!text) return;
+    // Answered here, not by Claude Code: its /mcp is one line pointing at a terminal.
+    if (isMcpCommand(text)) {
+      inputEl.value = '';
+      autosize();
+      openMcpPanel();
+      return;
+    }
     vscode.postMessage({ type: 'send', text });
     // Optimistic: show the working indicator immediately, before the daemon's
     // status event makes the round trip.

@@ -531,6 +531,10 @@ export class ChatPanelManager {
         if (url.startsWith('https://')) await vscode.env.openExternal(vscode.Uri.parse(url));
         return;
       }
+      if (msg.type === 'mcp') {
+        await this.handleMcp(entry, msg);
+        return;
+      }
       if (msg.type === 'stopAgent') {
         const client = await this.requireClient();
         if (!client) return;
@@ -757,6 +761,65 @@ export class ChatPanelManager {
       this.panels.delete(sessionId);
       void this.client()?.detach(sessionId).catch(() => undefined);
     });
+  }
+
+  /**
+   * The /mcp panel's requests. Every answer goes back to the webview as the
+   * list (`mcpPanel`), a sign-in to finish (`mcpSignIn`), or why not (`mcpError`).
+   */
+  private async handleMcp(entry: PanelEntry, msg: Record<string, unknown>): Promise<void> {
+    const action = String(msg.action ?? 'list');
+    const server = String(msg.server ?? '');
+    const client = await this.requireClient();
+    if (!client) {
+      this.post(entry, { type: 'mcpError', action, server, error: 'The Claude Persist daemon is not reachable yet. Try again in a moment.' });
+      return;
+    }
+    const id = entry.sessionId;
+    try {
+      if (action === 'signIn') {
+        const start = await client.mcpSignIn(id, server);
+        this.post(entry, { type: 'mcpSignIn', ...start });
+        await this.openMcpSignIn(start.authUrl, start.redirectUri);
+        return;
+      }
+      if (action === 'open') {
+        await this.openMcpSignIn(String(msg.url ?? ''), typeof msg.redirectUri === 'string' ? msg.redirectUri : undefined);
+        return;
+      }
+      const panel =
+        action === 'reconnect' ? await client.mcpReconnect(id, server)
+        : action === 'enable' || action === 'disable' ? await client.mcpSetEnabled(id, server, action === 'enable')
+        : action === 'callback' ? await client.mcpSignInCallback(id, server, String(msg.callbackUrl ?? ''))
+        : action === 'signOut' ? await client.mcpSignOut(id, server)
+        : await client.mcpServers(id);
+      this.post(entry, { type: 'mcpPanel', action, server, panel });
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err);
+      this.post(entry, {
+        type: 'mcpError',
+        action,
+        server,
+        error: /Unknown op: mcp/.test(text)
+          ? 'The Claude Persist daemon running here is too old for /mcp. Reload the window to start the new one.'
+          : text,
+      });
+    }
+  }
+
+  /**
+   * Open a sign-in page in the browser. Its redirect is a localhost port that
+   * Claude Code listens on: on a remote (SSH, a container) VS Code can forward
+   * that port to this machine, and when it forwards it to the same number the
+   * redirect reaches Claude Code and the sign-in finishes by itself. The paste
+   * box stays either way, for when it does not.
+   */
+  private async openMcpSignIn(authUrl: string, redirectUri?: string): Promise<void> {
+    if (!/^https?:\/\//i.test(authUrl)) return;
+    if (redirectUri && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//i.test(redirectUri)) {
+      await vscode.env.asExternalUri(vscode.Uri.parse(redirectUri)).then(undefined, () => undefined);
+    }
+    await vscode.env.openExternal(vscode.Uri.parse(authUrl, true));
   }
 
   /**

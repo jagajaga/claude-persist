@@ -41,7 +41,8 @@ import type { HelloResult } from '@claude-persist/shared';
 import { PROTOCOL_VERSION } from '@claude-persist/shared';
 import { NO_CLAUDE_MESSAGE, claudeExecutable } from './claudeExecutable.js';
 import { AccountUsageStore, GeminiUsageStore } from './accountUsage.js';
-import { baseDir, boardPath, talkPath, ensureDirs, gatewayPort, gatewayProtect, socketPath, socketIsFile, lockPath, sessionLogPath, logPath, pendingTurnSessionIds, pendingTurnPath } from './paths.js';
+import type { ChatView, Hands, HandsHost } from './hands.js';
+import { baseDir, handsConfigPath, handsJobsPath, boardPath, talkPath, ensureDirs, gatewayPort, gatewayProtect, socketPath, socketIsFile, lockPath, sessionLogPath, logPath, pendingTurnSessionIds, pendingTurnPath } from './paths.js';
 import { releaseLock } from './lock.js';
 import { claimOwnership } from './ownership.js';
 import { Registry } from './registry.js';
@@ -155,11 +156,14 @@ const boards = new Boards(boardPath, {
   },
   asked(sessionId, decision) {
     void push.notify({ kind: 'attention', sessionId, title: registry.get(sessionId)?.title || 'Claude', text: decision.title, requestId: `board:${decision.id}` });
+    hands?.onDecision(sessionId, decision.title);
   },
   settled(sessionId, decisionId) {
     void push.notify({ kind: 'resolved', sessionId, title: '', text: '', requestId: `board:${decisionId}` });
   },
 });
+/** What the owner's assistant asked for, when it is let in (see hands.ts). */
+let hands: Hands | null = null;
 const talks = new Talks(
   talkPath,
   (sessionId) => {
@@ -738,6 +742,7 @@ const callbacks = {
     }
     const said = talks.add(sessionId, event);
     if (said) sendTalk(sessionId, said === 'asked' ? undefined : said);
+    hands?.onEvent(sessionId, event);
   },
   onActivity: activityChanged,
   onDelta(sessionId: string, text: string): void {
@@ -984,6 +989,67 @@ async function mcpAction<T>(
   logLine(`session ${sessionId}: mcp ${what}`);
   const result = await act(q);
   return Array.isArray(result) ? panel('claude', result) : result;
+}
+
+// ---------- the owner's assistant (off unless hands.json asks for it) ------
+
+function chatView(id: string): ChatView | null {
+  const meta = registry.get(id);
+  if (!meta) return null;
+  // Never loads a chat to answer: one not loaded is doing nothing.
+  const session = sessions.get(id);
+  return {
+    id,
+    title: meta.title,
+    folder: meta.cwd,
+    lastActivityAt: meta.lastActivityAt,
+    status: session?.status ?? 'idle',
+    busy: session ? session.activity.running || session.activity.agents > 0 : false,
+    retryAt: session?.retryAt ?? null,
+    waiting: session?.waitingOnOwner ?? [],
+  };
+}
+
+const handsHost: HandsHost = {
+  chats: () => registry.list().flatMap((meta) => chatView(meta.id) ?? []),
+  chat: chatView,
+  create(folder, title) {
+    const meta = registry.create(folder, title);
+    broadcastAll({ kind: 'sessions_changed' });
+    return meta.id;
+  },
+  ask(chatId, requestId, question, settle, raise) {
+    getSession(chatId).askOwner(requestId, [question], (allow, answers) => settle(allow, answers && Object.values(answers)[0]), raise);
+    if (raise) registry.touch(chatId);
+    broadcastAll({ kind: 'sessions_changed' });
+  },
+  withdraw: (chatId, requestId) => getSession(chatId).resolvePermission(requestId, false),
+  send(chatId, text) {
+    getSession(chatId).sendMessage(text);
+    registry.touch(chatId);
+  },
+  stop: (chatId) => void getSession(chatId).interrupt(),
+  setMode: (chatId, mode) => void getSession(chatId).setPermissionMode(mode),
+  talk: (chatId) => talks.get(chatId),
+  board: (chatId) => boards.get(chatId),
+  isFolder(folder) {
+    try {
+      return fs.statSync(folder).isDirectory();
+    } catch {
+      return false;
+    }
+  },
+};
+
+/** Loaded apart, like the board: the chats must not depend on it. */
+async function startHands(): Promise<net.Server | null> {
+  if (!fs.existsSync(handsConfigPath)) return null;
+  const [{ Hands }, { handsConfig, startHandsServer }] = await Promise.all([import('./hands.js'), import('./handsMcp.js')]);
+  const config = handsConfig(handsConfigPath, logLine);
+  if (!config) return null;
+  hands = new Hands(handsJobsPath, handsHost, config.name, logLine);
+  hands.restore();
+  return startHandsServer(config, hands, logLine);
 }
 
 function handleRequest(client: Client, req: Request): unknown | Promise<unknown> {
@@ -1250,6 +1316,7 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
       }
       boards.remove(req.sessionId);
       talks.remove(req.sessionId);
+      hands?.onDeleted(req.sessionId);
       broadcastAll({ kind: 'sessions_changed' });
       return null;
     }
@@ -1591,6 +1658,11 @@ async function start(): Promise<void> {
   socketWatch.unref();
 
   await gatewayReady;
+  const handsServer = await startHands().catch((err: unknown) => {
+    logLine(`the assistant's way in did not start: ${String(err)}`);
+    return null;
+  });
+  if (handsServer) servers.push(handsServer);
 
   // Re-arm any turn parked by a rate limit before this daemon restarted. These
   // sessions are constructed eagerly (normally they load lazily on attach),

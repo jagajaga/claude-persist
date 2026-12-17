@@ -13,6 +13,7 @@ import http from 'node:http';
 import { z } from 'zod';
 import type { Board } from '@claude-persist/shared';
 import { summary, type BoardUpdate } from './board.js';
+import { DEFAULT_PROTOCOL_VERSION, sendJson, serveMcpHttp, type JsonRpcDispatchResult } from './mcpHttp.js';
 
 export const BOARD_SERVER = 'taskboard';
 export const BOARD_REFUSED = 'Only the main agent can write to the task board. Report your progress to the agent that started you instead.';
@@ -168,7 +169,6 @@ export function applyBoardRead(access: BoardAccess): BoardToolAnswer {
 }
 
 const MCP_PREFIX = '/mcp/taskboard/';
-const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
 const DEFAULT_MAX_PAYLOAD = 1024 * 1024;
 
 function isLoopbackRequest(req: http.IncomingMessage): boolean {
@@ -177,24 +177,8 @@ function isLoopbackRequest(req: http.IncomingMessage): boolean {
   return !addr || addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
 }
 
-function sendJson(res: http.ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
-  const text = JSON.stringify(body);
-  res.writeHead(status, {
-    'content-type': 'application/json',
-    'cache-control': 'no-store',
-    'content-length': Buffer.byteLength(text),
-    ...headers,
-  });
-  res.end(text);
-}
-
-function formatZodIssues(err: z.ZodError): string {
+export function formatZodIssues(err: z.ZodError): string {
   return err.issues.map((i) => `${i.path.join('.') || 'input'}: ${i.message}`).join('; ');
-}
-
-interface JsonRpcDispatchResult {
-  response?: Record<string, unknown>;
-  sessionId?: string;
 }
 
 /** Handle a single MCP JSON-RPC message against `access`. Returns no response for notifications. */
@@ -299,69 +283,7 @@ export function handleBoardMcpRequest(
     return true;
   }
 
-  if (req.method === 'GET') {
-    sendJson(res, 405, { jsonrpc: '2.0', id: null, error: { code: -32000, message: 'Method not allowed' } }, { allow: 'POST, DELETE' });
-    return true;
-  }
-  if (req.method === 'DELETE') {
-    res.writeHead(204, { 'cache-control': 'no-store' });
-    res.end();
-    return true;
-  }
-  if (req.method !== 'POST') {
-    sendJson(res, 405, { error: 'Method not allowed' }, { allow: 'POST, GET, DELETE' });
-    return true;
-  }
-
-  const chunks: Buffer[] = [];
-  let size = 0;
-  let aborted = false;
-  req.on('data', (chunk: Buffer) => {
-    if (aborted) return;
-    size += chunk.length;
-    if (size > maxPayloadBytes) {
-      aborted = true;
-      sendJson(res, 413, { jsonrpc: '2.0', id: null, error: { code: -32000, message: 'Request too large' } });
-      req.destroy();
-      return;
-    }
-    chunks.push(chunk);
-  });
-  req.on('end', () => {
-    if (aborted || res.headersSent) return;
-    let body: unknown;
-    try {
-      body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    } catch {
-      sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
-      return;
-    }
-
-    const mcpSessionId = `${sessionId}-mcp`;
-    if (Array.isArray(body)) {
-      if (body.length === 0) {
-        sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } });
-        return;
-      }
-      const results = body.map((item) => dispatchBoardMcpMessage(access, item, mcpSessionId));
-      const responses = results.flatMap((r) => (r.response ? [r.response] : []));
-      const sessionHdr = results.find((r) => r.sessionId)?.sessionId;
-      if (responses.length === 0) {
-        res.writeHead(202, { 'cache-control': 'no-store' });
-        res.end();
-        return;
-      }
-      sendJson(res, 200, responses, sessionHdr ? { 'mcp-session-id': sessionHdr } : {});
-      return;
-    }
-
-    const { response, sessionId: initSessionId } = dispatchBoardMcpMessage(access, body, mcpSessionId);
-    if (!response) {
-      res.writeHead(202, { 'cache-control': 'no-store' });
-      res.end();
-      return;
-    }
-    sendJson(res, 200, response, initSessionId ? { 'mcp-session-id': initSessionId } : {});
-  });
+  const mcpSessionId = `${sessionId}-mcp`;
+  serveMcpHttp(req, res, maxPayloadBytes, (message) => dispatchBoardMcpMessage(access, message, mcpSessionId));
   return true;
 }

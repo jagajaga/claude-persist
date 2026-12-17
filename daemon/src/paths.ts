@@ -79,6 +79,10 @@ export function pendingTurnSessionIds(): string[] {
   }
 }
 
+/** Opt-in switch and key for the owner's assistant (see handsMcp.ts), and the jobs it asked for. */
+export const handsConfigPath = path.join(baseDir, 'hands.json');
+export const handsJobsPath = path.join(baseDir, 'hands-jobs.json');
+
 /** Opt-in switch for the mobile gateway: `{ "port": 7790 }`. */
 export const gatewayConfigPath = path.join(baseDir, 'gateway.json');
 

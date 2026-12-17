@@ -255,6 +255,27 @@ decisions waiting on you. The chat's main agent keeps it with a tool of its
 own; subagents are refused, and none of it is written to the chat. The phone
 follows it with `watchBoard`, without receiving the chat itself.
 
+#### Letting your own assistant ask for work
+
+An assistant you run yourself can use Claude Persist as its hands, over MCP. It
+can see your chats, ask for a job, guide a job once you started it, and read
+the result. A job starts only when you press **Start** on its card, and a
+message to a chat that is not one of its jobs needs a tap each time. It has no
+way to answer permissions or decisions, change accounts, or delete anything.
+
+Off unless `~/.claude-persist/hands.json` (mode 600) asks for it:
+
+```json
+{ "port": 7791, "host": "127.0.0.1", "key": "<at least 32 random characters>", "name": "Suslik" }
+```
+
+The assistant connects to `http://<host>:7791/mcp` with `Authorization: Bearer <key>`.
+That port answers nothing else. Keep it off the internet: `host` is for a
+private network the two share.
+
+Messages it sends to a job you started are not shown to you first, so treat
+**Start** as trusting it with that folder until you stop the job.
+
 #### When the machine is overloaded
 
 The phone is also the way back in when the host is swamped. `processes`

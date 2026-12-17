@@ -544,7 +544,7 @@ button.secondary {
   color: var(--vscode-badge-foreground);
   margin-bottom: 6px;
 }
-.q-text { font-weight: 600; margin-bottom: 8px; }
+.q-text { font-weight: 600; margin-bottom: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .q-options { display: flex; flex-wrap: wrap; gap: 8px; }
 .opt-btn {
   background: transparent;

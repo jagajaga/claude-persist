@@ -1880,6 +1880,35 @@ export class DaemonSession {
   }
 
   /**
+   * Put a question to the owner that did not come from the agent: the same
+   * card, answered the same way. `raise: false` only listens again for one
+   * already in the chat, after a server restart.
+   */
+  askOwner(
+    requestId: string,
+    questions: Extract<ChatEvent, { type: 'question_request' }>['questions'],
+    settle: (allow: boolean, answers?: Record<string, string>) => void,
+    raise = true,
+  ): void {
+    this.pendingPermissions.set(requestId, { isQuestion: true, settle: (allow, _message, answers) => settle(allow, answers) });
+    if (raise) this.appendEvent({ type: 'question_request', requestId, questions });
+  }
+
+  /** The cards in this chat still waiting for the owner, in words. */
+  get waitingOnOwner(): Array<{ requestId: string; text: string }> {
+    if (this.pendingPermissions.size === 0) return [];
+    return this.tail.flatMap(({ event }) => {
+      if (event.type === 'permission_request' && this.pendingPermissions.has(event.requestId)) {
+        return [{ requestId: event.requestId, text: `Allow ${event.toolName}?` }];
+      }
+      if (event.type === 'question_request' && this.pendingPermissions.has(event.requestId)) {
+        return [{ requestId: event.requestId, text: event.questions.map((q) => q.question).join(' / ') }];
+      }
+      return [];
+    });
+  }
+
+  /**
    * Full teardown; never rejects. Resolves once the SDK query has been asked to
    * close — the previous version dropped the activeQuery reference without
    * closing it, so on an upgrade kill cycle (SIGTERM, then an immediate

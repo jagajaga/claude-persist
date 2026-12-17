@@ -83,7 +83,9 @@ export function toRow(raw: unknown): McpServerRow | null {
     ...(status === 'connected' && tools !== undefined ? { tools } : {}),
     canSignIn: remote && !claudeAi && status !== 'disabled',
     canSignOut: remote && !claudeAi && status === 'connected',
-    canReconnect: !sdk && status !== 'disabled',
+    // A claude.ai connector nobody signed in to at claude.ai fails every
+    // reconnect the same way: offering one only produces an error.
+    canReconnect: !sdk && status !== 'disabled' && !(claudeAi && status === 'needs-auth'),
     canToggle: !sdk,
   };
   if (claudeAi && (status === 'needs-auth' || status === 'failed')) row.note = CLAUDE_AI_NOTE;
@@ -179,6 +181,12 @@ export interface McpOutcome {
   error?: string;
 }
 
+/** Claude Code's terse refusals, in words the owner can act on. */
+export function plainError(message: string): string {
+  if (/server status:\s*needs-auth/i.test(message)) return 'It still needs signing in, so it could not connect.';
+  return message;
+}
+
 /**
  * Do `act`, then answer the list. A reconnect or switch-on that cannot start
  * the server rejects with why ("Server status: needs-auth", ENOENT...), though
@@ -192,7 +200,7 @@ async function thenList(q: McpControl, act: () => Promise<unknown>): Promise<Mcp
   } catch (err) {
     const rows = await listServers(q).catch(() => null);
     if (!rows) throw err;
-    return { rows, error: err instanceof Error ? err.message : String(err) };
+    return { rows, error: plainError(err instanceof Error ? err.message : String(err)) };
   }
 }
 

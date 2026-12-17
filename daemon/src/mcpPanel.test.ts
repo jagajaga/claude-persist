@@ -15,6 +15,7 @@ import {
   signOut,
   sortRows,
   submitCallback,
+  plainError,
   summarize,
   toRow,
   type McpControl,
@@ -111,6 +112,8 @@ test('rows say what can be done: claude.ai connectors sign in at claude.ai, the 
   );
   assert.equal(by.Linear.canSignIn, false);
   assert.equal(by.Linear.note, CLAUDE_AI_NOTE);
+  assert.equal(by.Linear.canReconnect, false, 'reconnecting an unsigned claude.ai connector can only fail');
+  assert.equal(by['acme-docs'].canReconnect, true);
   // Known by its scope too, whatever transport a CLI reports for it.
   assert.equal(toRow({ name: 'z', status: 'needs-auth', scope: 'claudeai', config: { type: 'http', url: 'https://mcp.example.com/z' } })?.canSignIn, false);
   assert.equal(by.board.canToggle, false);
@@ -185,7 +188,7 @@ test('reconnect, switch off and on, and sign out answer the list as it now is', 
 
 test('reconnecting a server that still needs sign-in says so beside the list', async () => {
   const out = await reconnect(new FakeClaude(), 'acme-docs');
-  assert.equal(out.error, 'Server status: needs-auth');
+  assert.equal(out.error, 'It still needs signing in, so it could not connect.');
   assert.equal(out.rows.find((r) => r.name === 'acme-docs')?.status, 'needs-auth');
 });
 
@@ -226,4 +229,9 @@ test('a Gemini chat lists Antigravity’s configured servers, with nothing offer
   assert.ok(p.servers.every((r) => !r.canSignIn && !r.canToggle && !r.canReconnect));
   fs.writeFileSync(file, '{not json');
   assert.match(geminiPanel(file).note ?? '', /could not be read/);
+});
+
+test('a refusal for want of sign-in is said in plain words', () => {
+  assert.equal(plainError('Server status: needs-auth'), 'It still needs signing in, so it could not connect.');
+  assert.equal(plainError('spawn x ENOENT'), 'spawn x ENOENT');
 });

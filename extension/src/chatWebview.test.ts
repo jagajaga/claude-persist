@@ -3133,7 +3133,8 @@ const MCP_PANEL = {
   servers: [
     { name: 'files', status: 'connected', scope: 'user', transport: 'stdio', target: 'files-mcp', tools: 3, canSignIn: false, canSignOut: false, canReconnect: true, canToggle: true },
     { name: 'acme-docs', status: 'needs-auth', scope: 'user', transport: 'http', target: 'https://mcp.example.com/acme', canSignIn: true, canSignOut: false, canReconnect: true, canToggle: true },
-    { name: 'Linear', status: 'needs-auth', scope: 'claudeai', transport: 'claudeai-proxy', canSignIn: false, canSignOut: false, canReconnect: true, canToggle: true, note: 'Sign in to it on claude.ai, under Settings › Connectors.' },
+    { name: 'claude.ai Linear', status: 'needs-auth', scope: 'claudeai', transport: 'claudeai-proxy', canSignIn: false, canSignOut: false, canReconnect: false, canToggle: true, note: 'Sign in to it on claude.ai, under Settings › Connectors.' },
+    { name: 'claude.ai Notes', status: 'connected', scope: 'claudeai', transport: 'claudeai-proxy', tools: 4, canSignIn: false, canSignOut: false, canReconnect: true, canToggle: true },
     { name: 'broken', status: 'failed', scope: 'project', transport: 'stdio', error: 'ENOENT: no such file or directory', canSignIn: false, canSignOut: false, canReconnect: true, canToggle: true },
     { name: 'old', status: 'disabled', scope: 'local', transport: 'stdio', canSignIn: false, canSignOut: false, canReconnect: false, canToggle: true },
   ],
@@ -3174,18 +3175,49 @@ test('MCP sheet: servers grouped by what needs attention, actions as the daemon 
   typeAndSend(h, '/mcp');
   h.send({ type: 'mcpPanel', action: 'list', panel: MCP_PANEL });
   const groups = [...h.document.querySelectorAll('.mcp-group')].map((g: DomNode) => g.textContent);
-  assert.deepEqual(groups, ['Needs sign-in · 2', 'Failed · 1', 'Connected · 1', 'Disabled · 1']);
+  assert.deepEqual(groups, ['Needs sign-in · 1', 'Failed · 1', 'Connected · 2', 'Disabled · 1']);
   const order = [...h.document.querySelectorAll('.mcp-row')].map((r: DomNode) => r.dataset.server);
-  assert.deepEqual(order, ['acme-docs', 'Linear', 'broken', 'files', 'old']);
-  assert.equal(h.document.querySelector('.mcp-summary').textContent, '2 need sign-in · 1 failed · 1 connected · 1 disabled');
+  assert.deepEqual(order, ['acme-docs', 'broken', 'files', 'claude.ai Notes', 'old']);
+  assert.equal(h.document.querySelector('.mcp-summary').textContent, '1 needs sign-in · 1 failed · 2 connected · 1 disabled · 1 claude.ai not signed in');
   assert.deepEqual(buttons(mcpRow(h, 'acme-docs')), ['Sign in', 'Disable']);
-  // A claude.ai connector says where it signs in, and offers no button that cannot work.
-  assert.ok(!buttons(mcpRow(h, 'Linear')).includes('Sign in'));
-  assert.match(mcpRow(h, 'Linear').querySelector('.mcp-row-note').textContent, /on claude\.ai, under Settings › Connectors/);
   assert.equal(mcpRow(h, 'broken').querySelector('.mcp-err').textContent, 'ENOENT: no such file or directory');
   assert.deepEqual(buttons(mcpRow(h, 'broken')), ['Reconnect', 'Disable']);
   assert.deepEqual(buttons(mcpRow(h, 'old')), ['Enable']);
   assert.match(mcpRow(h, 'files').querySelector('.mcp-status').textContent, /Connected · 3 tools/);
+});
+
+test('MCP sheet: unsigned claude.ai connectors fold into one closed group at the end', () => {
+  const h = createHarness('mcp-fold');
+  typeAndSend(h, '/mcp');
+  const many = ['Gmail', 'Asana', 'Box', 'Canva'].map((n) => ({
+    name: `claude.ai ${n}`, status: 'needs-auth', scope: 'claudeai', transport: 'claudeai-proxy',
+    canSignIn: false, canSignOut: false, canReconnect: false, canToggle: true, note: 'Sign in to it on claude.ai, under Settings › Connectors.',
+  }));
+  h.send({ type: 'mcpPanel', action: 'list', panel: { ...MCP_PANEL, servers: [...MCP_PANEL.servers, ...many] } });
+  const list = h.document.querySelector('.mcp-list');
+  const fold = list.querySelector('.mcp-fold');
+  assert.equal(fold.textContent, 'claude.ai connectors, not signed in · 5');
+  assert.equal(list.lastElementChild, fold, 'last in the list, after Disabled');
+  assert.equal(fold.getAttribute('aria-expanded'), 'false');
+  assert.equal(mcpRow(h, 'claude.ai Gmail'), null, 'closed: no rows');
+  assert.equal(h.document.querySelector('.mcp-summary').textContent, '1 needs sign-in · 1 failed · 2 connected · 1 disabled · 5 claude.ai not signed in');
+
+  fold.click();
+  const open = h.document.querySelector('.mcp-fold');
+  assert.equal(open.getAttribute('aria-expanded'), 'true');
+  assert.equal(h.document.querySelectorAll('.mcp-fold-note').length, 1, 'the note once, under the heading');
+  assert.match(h.document.querySelector('.mcp-fold-note').textContent, /on claude\.ai, under Settings › Connectors/);
+  const rows = [...h.document.querySelectorAll('.mcp-compact')];
+  assert.deepEqual(rows.map((r: DomNode) => r.querySelector('.mcp-name').textContent), ['Asana', 'Box', 'Canva', 'Gmail', 'Linear']);
+  assert.equal(h.document.querySelectorAll('.mcp-compact .mcp-row-note').length, 0, 'no note repeated per row');
+  for (const row of rows) assert.deepEqual(buttons(row), ['Disable']);
+  mcpRow(h, 'claude.ai Gmail').querySelector('.mcp-actions button').click();
+  assert.deepEqual(lastPosted(h), { type: 'mcp', action: 'disable', server: 'claude.ai Gmail' });
+
+  h.document.querySelector('.mcp-close').click();
+  typeAndSend(h, '/mcp');
+  h.send({ type: 'mcpPanel', action: 'list', panel: { ...MCP_PANEL, servers: [...MCP_PANEL.servers, ...many] } });
+  assert.equal(h.document.querySelector('.mcp-fold').getAttribute('aria-expanded'), 'false', 'folded again on the next open');
 });
 
 test('MCP sheet: sign in opens the page, takes the pasted address, and closes the step once connected', () => {

@@ -1267,6 +1267,57 @@ button.secondary {
   text-transform: uppercase;
   color: var(--vscode-descriptionForeground);
 }
+.mcp-fold {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin: 18px 0 6px;
+  padding: 4px 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  text-align: left;
+  font: inherit;
+  font-size: 0.78em;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--vscode-descriptionForeground);
+  cursor: pointer;
+}
+.mcp-fold:hover { color: var(--vscode-foreground); background: transparent; }
+.mcp-fold:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
+.mcp-fold-chevron {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin: 0 4px 0 2px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 0.12s ease;
+}
+.mcp-fold[aria-expanded='true'] .mcp-fold-chevron { transform: translateY(-2px) rotate(45deg); }
+.mcp-fold-note { margin: 0 0 8px; color: var(--vscode-descriptionForeground); font-size: 0.88em; line-height: 1.45; }
+.mcp-fold-list {
+  border: 1px solid var(--vscode-editorWidget-border, rgba(128, 128, 128, 0.28));
+  border-radius: 6px;
+  background: var(--vscode-editor-background);
+  overflow: hidden;
+}
+.mcp-row.mcp-compact {
+  margin: 0;
+  padding: 5px 6px 5px 10px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.mcp-row.mcp-compact + .mcp-row.mcp-compact { border-top: 1px solid var(--vscode-editorWidget-border, rgba(128, 128, 128, 0.2)); }
+.mcp-compact .mcp-name { font-weight: 400; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mcp-compact .mcp-actions { margin: 0 0 0 auto; flex: none; }
+.mcp-compact .mcp-btn { padding: 1px 10px; }
+.mcp-compact .mcp-err { margin: 4px 0 2px; }
 .mcp-row {
   padding: 9px 10px 10px;
   border: 1px solid var(--vscode-editorWidget-border, rgba(128, 128, 128, 0.28));

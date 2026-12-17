@@ -2411,14 +2411,27 @@
     /** The sign-in waiting for its pasted address: { server, authUrl, redirectUri, status, sending }. */
     signIn: null,
     pollTimer: null,
+    /** Whether the folded claude.ai connectors are shown; folded again each time the sheet opens. */
+    foldOpen: false,
   };
 
   function isMcpCommand(text) {
     return /^\/mcp(\s|$)/i.test(text.trim());
   }
 
-  function mcpSummary(servers) {
-    if (!servers.length) return 'No MCP servers';
+  /**
+   * A claude.ai connector never signed in to at claude.ai: nothing here can sign
+   * it in, and an account can carry dozens, so they sit folded at the end
+   * instead of burying the servers that need you.
+   */
+  function isUnsignedConnector(server) {
+    return server.scope === 'claudeai' && server.status === 'needs-auth';
+  }
+
+  function mcpSummary(allServers) {
+    if (!allServers.length) return 'No MCP servers';
+    const servers = allServers.filter((s) => !isUnsignedConnector(s));
+    const unsigned = allServers.length - servers.length;
     const words = {
       'needs-auth': ['needs sign-in', 'need sign-in'],
       failed: ['failed', 'failed'],
@@ -2432,6 +2445,7 @@
       const n = servers.filter((s) => s.status === status).length;
       if (n) parts.push(`${n} ${words[status][n === 1 ? 0 : 1]}`);
     }
+    if (unsigned) parts.push(`${unsigned} claude.ai not signed in`);
     return parts.join(' · ');
   }
 
@@ -2452,6 +2466,7 @@
       mcp.sheet = sheet;
     }
     mcp.error = '';
+    mcp.foldOpen = false;
     requestMcp('list');
     renderMcp();
     mcp.sheet.querySelector('.mcp-close')?.focus();
@@ -2570,11 +2585,13 @@
     if (mcp.loading && !mcp.panel) list.appendChild(el('div', 'mcp-empty', 'Loading…'));
     else if (mcp.panel && !servers.length) list.appendChild(el('div', 'mcp-empty', 'This chat has no MCP servers.'));
     for (const [status, label] of MCP_GROUPS) {
-      const group = servers.filter((s) => s.status === status);
+      const group = servers.filter((s) => s.status === status && !isUnsignedConnector(s));
       if (!group.length) continue;
       list.appendChild(el('div', 'mcp-group', `${label} · ${group.length}`));
       for (const server of group) list.appendChild(renderMcpRow(server));
     }
+    const unsigned = servers.filter(isUnsignedConnector);
+    if (unsigned.length) renderMcpFold(list, unsigned);
     card.appendChild(list);
 
     const paste = card.querySelector('.mcp-paste-input');
@@ -2582,6 +2599,51 @@
       paste.value = typed || paste.value;
       if (hadFocus) paste.focus();
     }
+  }
+
+  /** The unsigned claude.ai connectors: one heading that opens to a compact list. */
+  function renderMcpFold(list, servers) {
+    const head = el('button', 'mcp-fold');
+    head.type = 'button';
+    head.setAttribute('aria-expanded', String(mcp.foldOpen));
+    head.appendChild(el('span', 'mcp-fold-chevron'));
+    head.appendChild(el('span', 'mcp-fold-label', `claude.ai connectors, not signed in · ${servers.length}`));
+    head.addEventListener('click', () => {
+      mcp.foldOpen = !mcp.foldOpen;
+      renderMcp();
+      mcp.sheet?.querySelector('.mcp-fold')?.focus();
+    });
+    list.appendChild(head);
+    if (!mcp.foldOpen) return;
+    list.appendChild(el('div', 'mcp-fold-note', 'Sign in to these on claude.ai, under Settings › Connectors.'));
+    const box = el('div', 'mcp-fold-list');
+    const byName = (s) => mcpConnectorName(s.name).toLowerCase();
+    for (const server of [...servers].sort((x, y) => byName(x).localeCompare(byName(y)))) box.appendChild(renderMcpCompactRow(server));
+    list.appendChild(box);
+  }
+
+  /** "claude.ai Gmail" is "Gmail" under a heading that already says claude.ai. */
+  function mcpConnectorName(name) {
+    return name.startsWith('claude.ai ') && name.length > 10 ? name.slice(10) : name;
+  }
+
+  function renderMcpCompactRow(server) {
+    const row = el('div', 'mcp-row mcp-compact');
+    row.dataset.server = server.name;
+    const top = el('div', 'mcp-row-head');
+    const name = el('span', 'mcp-name', mcpConnectorName(server.name));
+    name.title = server.name;
+    top.appendChild(name);
+    const busy = mcp.busy.get(server.name);
+    if (server.canToggle) {
+      const actions = el('div', 'mcp-actions');
+      actions.appendChild(mcpButton(busy === 'disable' ? 'Disabling…' : 'Disable', () => requestMcp('disable', server.name), { disabled: !!busy }));
+      top.appendChild(actions);
+    }
+    row.appendChild(top);
+    const failure = mcp.rowErrors.get(server.name);
+    if (failure) row.appendChild(mcpErrorText(failure));
+    return row;
   }
 
   function mcpStatusLabel(server) {

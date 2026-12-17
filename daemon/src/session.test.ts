@@ -1559,3 +1559,30 @@ test('a chat runs on the account the server says is its own', () => {
   assert.equal(session.account, '/accounts/second');
   assert.deepEqual(asked, [meta.id]);
 });
+
+// ---------- /mcp is answered by the daemon, never sent to Claude --------------
+
+test('/mcp typed in a chat is not sent to Claude Code; the chat lists the servers', async () => {
+  const session = makeSession(`mcp-${Date.now()}`);
+  const pushed: unknown[] = [];
+  const fakeQuery = {
+    mcpServerStatus: async () => [
+      { name: 'acme-docs', status: 'needs-auth', scope: 'user', config: { type: 'http', url: 'https://mcp.example.com/acme' } },
+      { name: 'files', status: 'connected', scope: 'user', config: { type: 'stdio', command: 'files-mcp' } },
+    ],
+  };
+  const internals = session as unknown as { activeQuery: unknown; input: { push(x: unknown): void } | null };
+  internals.activeQuery = fakeQuery;
+  internals.input = { push: (x) => pushed.push(x) };
+  assert.equal(session.sendMessage('/mcp'), true);
+  for (let i = 0; i < 50 && session.eventCount < 2; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(pushed, [], 'nothing went to Claude Code');
+  assert.equal(session.status, 'idle');
+  const events = session.eventsSince(0, 10).events.map((e) => e.event);
+  assert.equal(events[0].type, 'user_message');
+  const last = events[events.length - 1] as { type: string; detail?: string };
+  assert.equal(last.type, 'status');
+  assert.match(last.detail ?? '', /MCP servers: 1 needs sign-in · 1 connected\. Waiting for sign-in: acme-docs\./);
+  internals.activeQuery = null;
+  internals.input = null;
+});

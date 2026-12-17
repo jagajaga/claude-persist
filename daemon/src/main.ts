@@ -46,6 +46,7 @@ import { releaseLock } from './lock.js';
 import { claimOwnership } from './ownership.js';
 import { Registry } from './registry.js';
 import { DaemonSession } from './session.js';
+import { panel, reconnect as mcpReconnect, setEnabled as mcpSetEnabled, signIn as mcpSignIn, signOut as mcpSignOut, submitCallback as mcpSubmitCallback } from './mcpPanel.js';
 import { GEMINI_STATUS_TTL_MS, GeminiLogins, GeminiState, agyAcpCommand, agyBinary, geminiQuotaBack, splitGeminiModelId } from './gemini.js';
 import { GeminiAccountsStore, GeminiRotation, geminiAccountEmail, geminiAccountIdentity, shareGeminiConfig } from './geminiAccounts.js';
 import { fetchOpenIncidents } from './statusPage.js';
@@ -659,6 +660,7 @@ const callbacks = {
   onModels(models: unknown[]): void {
     cacheModels(models);
   },
+  geminiMcpConfig: (): string => path.join(path.dirname(accountsStore.dirs.claudeDir), '.gemini', 'config', 'mcp_config.json'),
   geminiCommand: (sessionId?: string) => agyAcpCommand(sessionId ? geminiAccountOf(sessionId) : geminiAccountsStore.active),
   geminiAvailable: (): boolean => geminiAccountsStore.list().some((a) => a.signedIn) || gemini.available,
   geminiQuotaBack(model?: string, sessionId?: string): number | null {
@@ -966,6 +968,22 @@ function recentFeed(limit = 200): Array<{ sessionId: string; title: string; even
   }
   out.sort((a, b) => b.event.ts - a.event.ts);
   return out.slice(0, Math.max(1, Math.min(1000, limit)));
+}
+
+/**
+ * One MCP action on a Claude chat's live query. Rows come back as the panel;
+ * anything else (a sign-in address) as it is. Logged without the callback
+ * URL, which carries a one-time code.
+ */
+async function mcpAction<T>(
+  sessionId: string,
+  what: string,
+  act: (q: import('./mcpPanel.js').McpControl) => Promise<T>,
+): Promise<T | import('@claude-persist/shared').McpPanel> {
+  const { q } = getSession(sessionId).mcpControl();
+  logLine(`session ${sessionId}: mcp ${what}`);
+  const result = await act(q);
+  return Array.isArray(result) ? panel('claude', result) : result;
 }
 
 function handleRequest(client: Client, req: Request): unknown | Promise<unknown> {
@@ -1289,6 +1307,27 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
       logins.cancel(req.loginId);
       return null;
     }
+    case 'mcpServers':
+      return getSession(req.sessionId).mcpPanel();
+    case 'mcpReconnect':
+      return mcpAction(req.sessionId, `reconnect ${req.server}`, async (q) => {
+        const { rows, error } = await mcpReconnect(q, req.server);
+        return panel('claude', rows, undefined, error);
+      });
+    case 'mcpSetEnabled':
+      return mcpAction(req.sessionId, `${req.enabled ? 'enable' : 'disable'} ${req.server}`, async (q) => {
+        const { rows, error } = await mcpSetEnabled(q, req.server, req.enabled);
+        return panel('claude', rows, undefined, error);
+      });
+    case 'mcpSignIn':
+      return mcpAction(req.sessionId, `sign in to ${req.server}`, (q) => mcpSignIn(q, req.server));
+    case 'mcpSignInCallback':
+      return mcpAction(req.sessionId, `finish sign-in to ${req.server}`, async (q) => {
+        const { rows, error } = await mcpSubmitCallback(q, req.server, req.callbackUrl);
+        return panel('claude', rows, undefined, error);
+      });
+    case 'mcpSignOut':
+      return mcpAction(req.sessionId, `sign out of ${req.server}`, (q) => mcpSignOut(q, req.server));
     case 'stopAgent':
       return getSession(req.sessionId).stopAgent(req.taskId);
     case 'listAccounts':

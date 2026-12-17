@@ -440,6 +440,71 @@ export interface AccountInfo {
   email?: string;
 }
 
+// ---------- MCP servers (/mcp) ----------------------------------------------
+
+/**
+ * Where an MCP server stands, as Claude Code reports it. 'configured' is for
+ * Antigravity's list, which is read from its config file: nothing there says
+ * whether a server is up.
+ */
+export type McpStatus = 'connected' | 'failed' | 'needs-auth' | 'pending' | 'disabled' | 'configured';
+
+/** One row of the /mcp panel. The daemon decides the actions, so every client offers the same. */
+export interface McpServerRow {
+  name: string;
+  status: McpStatus;
+  /** user, project, local, claudeai, managed, plugin, dynamic... as the CLI says it. */
+  scope?: string;
+  /** http, sse, stdio, ws, or claudeai-proxy. */
+  transport?: string;
+  /** The URL of a remote server, or the command line of a local one. */
+  target?: string;
+  error?: string;
+  /** How many tools it gives, when connected. */
+  tools?: number;
+  /** Sign-in can be started here (an http or sse server not from claude.ai). */
+  canSignIn: boolean;
+  /** Its stored sign-in can be forgotten here. */
+  canSignOut: boolean;
+  canReconnect: boolean;
+  canToggle: boolean;
+  /**
+   * Said on the row in place of an action it cannot have here: a claude.ai
+   * connector signs in at claude.ai, not through this server.
+   */
+  note?: string;
+}
+
+/** Answer to `mcpServers` and to every MCP action: the list as it now stands. */
+export interface McpPanel {
+  engine: Engine;
+  servers: McpServerRow[];
+  /** Said above the list: that Claude Code was started to ask, or that this is Antigravity's config. */
+  note?: string;
+  /**
+   * Why the action just asked for failed, when it did: a reconnect or a
+   * switch-on that could not start the server still answers the list.
+   */
+  error?: string;
+}
+
+/**
+ * Answer to `mcpSignIn`. Open `authUrl` in a browser; the server sends it on to
+ * `redirectUri` (a localhost address of the machine Claude Code runs on), and
+ * that address -- copied from the browser's address bar, even though the page
+ * did not load -- goes back in `mcpSignInCallback`.
+ */
+export interface McpSignIn {
+  server: string;
+  authUrl: string;
+  redirectUri?: string;
+  /**
+   * The port Claude Code itself listens on for that redirect. It finishes the
+   * sign-in by itself only when the browser runs on the same machine.
+   */
+  callbackPort?: number;
+}
+
 // ---------- task board ------------------------------------------------------
 
 export type BoardStatus = 'working' | 'waiting' | 'stuck' | 'done';
@@ -653,6 +718,22 @@ export type Request =
   | { id: number; op: 'startLogin'; name: string; purpose?: 'login' | 'token' }
   | { id: number; op: 'submitLoginCode'; loginId: string; code: string }
   | { id: number; op: 'cancelLogin'; loginId: string }
+  /**
+   * The chat's MCP servers, what `/mcp` shows in the terminal. A Claude chat
+   * with no Claude Code running starts one to ask (nothing is sent to Claude);
+   * a Gemini chat lists Antigravity's configured servers. Answers McpPanel.
+   */
+  | { id: number; op: 'mcpServers'; sessionId: string }
+  /** Answers McpPanel. */
+  | { id: number; op: 'mcpReconnect'; sessionId: string; server: string }
+  /** Switch a server off or on, as the terminal's /mcp does. Answers McpPanel. */
+  | { id: number; op: 'mcpSetEnabled'; sessionId: string; server: string; enabled: boolean }
+  /** Start signing in to a server. Answers McpSignIn. */
+  | { id: number; op: 'mcpSignIn'; sessionId: string; server: string }
+  /** The address the browser was sent to after signing in. Answers McpPanel. */
+  | { id: number; op: 'mcpSignInCallback'; sessionId: string; server: string; callbackUrl: string }
+  /** Forget a server's stored sign-in. Answers McpPanel. */
+  | { id: number; op: 'mcpSignOut'; sessionId: string; server: string }
   /** Stop one running subagent. Needs the SDK task id, not the tool_use id. */
   | { id: number; op: 'stopAgent'; sessionId: string; taskId: string }
   /** `configDir: null` switches back to the default account. */

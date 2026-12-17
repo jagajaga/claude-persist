@@ -10,6 +10,7 @@ import type {
   ChatEvent,
   Engine,
   EngineModel,
+  McpPanel,
   PersistedEvent,
   RateLimits,
   SessionStatus,
@@ -51,6 +52,7 @@ import { incidentNotice } from './statusPage.js';
 import type { AcpCommand } from './acp.js';
 import { GeminiRunner, type AcpBlock, type GeminiHost, type GeminiToolActivity, type GeminiTurnEnd } from './geminiRunner.js';
 import { BOARD_SERVER } from './boardMcp.js';
+import { geminiPanel, isMcpCommand, listServers, panel, summarize as summarizeMcp, type McpControl } from './mcpPanel.js';
 import { splitGeminiModelId } from './gemini.js';
 import { ENGINE_NAMES, buildHandoff } from './handoff.js';
 import type { StatusIncident } from './statusPage.js';
@@ -216,6 +218,8 @@ export interface SessionCallbacks {
   onAgents(sessionId: string, agents: Array<{ id: string; description: string }>): void;
   /** How to start Antigravity's ACP server (`agy acp`); null when it is not installed. */
   geminiCommand?(sessionId?: string): AcpCommand | null;
+  /** Where Antigravity keeps its MCP servers, for /mcp in a Gemini chat. */
+  geminiMcpConfig?(sessionId: string): string;
   /** Antigravity is installed and signed in: a Claude chat out of quota may offer to continue there. */
   geminiAvailable?(): boolean;
   /** The Gemini models an Antigravity session listed. */
@@ -386,6 +390,9 @@ function summarize(value: unknown, max = 2000): string {
   }
   return text.length > max ? `${text.slice(0, max)}\n… [truncated]` : text;
 }
+
+/** How long a Claude Code started for /mcp is given to finish connecting before the list is answered. */
+const MCP_SETTLE_MS = 6_000;
 
 export class DaemonSession {
   readonly meta: SessionMeta;
@@ -644,6 +651,14 @@ export class DaemonSession {
       ? `${text}\n\nAttached files (read them as needed):\n${filePaths.map((a) => a.path).join('\n')}`
       : text;
 
+    // Answered here, never sent: Claude Code's own answer is one line that
+    // points at a terminal the phone does not have. An app that knows /mcp
+    // opens its panel instead and never sends it; this is for one that doesn't.
+    if (isMcpCommand(text)) {
+      void this.answerMcpCommand();
+      return true;
+    }
+
     // A new message supersedes anything parked: the user is driving now, and
     // silently sending an old turn first would be a surprise.
     if (this.pending) this.cancelPendingRetry('superseded by a new message');
@@ -680,6 +695,47 @@ export class DaemonSession {
     this.setStatus('running');
     this.armStallWatchdog();
     return true;
+  }
+
+  /**
+   * The chat's live query, for its MCP controls. A Claude chat with none
+   * starts Claude Code to ask -- nothing is sent to Claude, so it costs no
+   * tokens -- and the query stays for the next message, as after any turn.
+   */
+  mcpControl(): { q: McpControl; started: boolean } {
+    if (this.engine !== 'claude') throw new Error('This chat runs on Gemini: Antigravity keeps its own MCP servers.');
+    if (this.activeQuery) return { q: this.activeQuery as unknown as McpControl, started: false };
+    if (!this.ensureQuery() || !this.activeQuery) {
+      throw new Error('Claude Code could not be started for this chat, so its MCP servers cannot be listed. The chat says why.');
+    }
+    return { q: this.activeQuery as unknown as McpControl, started: true };
+  }
+
+  /** The /mcp panel for this chat, on whichever engine it runs. */
+  async mcpPanel(): Promise<McpPanel> {
+    if (this.engine === 'gemini') {
+      const file = this.callbacks.geminiMcpConfig?.(this.meta.id) ?? path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json');
+      return geminiPanel(file);
+    }
+    const { q, started } = this.mcpControl();
+    // A Claude Code started just now still reads every remote server as connecting.
+    const rows = await listServers(q, started ? MCP_SETTLE_MS : 0);
+    return panel('claude', rows, started ? 'Claude Code was not running for this chat, so it was started to ask. Nothing was sent to Claude.' : undefined);
+  }
+
+  /** `/mcp` from an app that sends it: said in the chat, as the terminal would, with where to manage them. */
+  private async answerMcpCommand(): Promise<void> {
+    try {
+      const { servers } = await this.mcpPanel();
+      const waiting = servers.filter((r) => r.status === 'needs-auth').map((r) => r.name);
+      const detail =
+        `MCP servers: ${summarizeMcp(servers)}.` +
+        (waiting.length ? ` Waiting for sign-in: ${waiting.join(', ')}.` : '') +
+        ' Update Claude Persist to see them and sign in from here with /mcp.';
+      this.appendEvent({ type: 'status', status: this.status, detail });
+    } catch (err) {
+      this.appendEvent({ type: 'status', status: this.status, detail: `Could not list MCP servers: ${err instanceof Error ? err.message : String(err)}` });
+    }
   }
 
   /** What runs this chat's turns. */

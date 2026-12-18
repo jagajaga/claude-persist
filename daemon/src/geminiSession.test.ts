@@ -161,9 +161,10 @@ test('a Gemini turn becomes the same events a Claude turn makes', async (t) => {
     ['user_message', 'thinking', 'tool_use', 'tool_result', 'tool_use', 'permission_request', 'permission_resolved', 'tool_result', 'thinking', 'assistant_text', 'result'],
   );
   const write = h.events.find((e) => e.type === 'tool_use') as Extract<ChatEvent, { type: 'tool_use' }>;
-  assert.equal(write.toolName, 'write_file');
+  // Shown as Claude's Write, with Claude's argument names.
+  assert.equal(write.toolName, 'Write');
   assert.equal(write.toolUseId, 'call_4445742747467258796');
-  assert.deepEqual(write.input, { Content: 'hi', Overwrite: true, Path: '/tmp/gacp/work/hello.txt' });
+  assert.deepEqual(write.input, { file_path: '/tmp/gacp/work/hello.txt', content: 'hi' });
   const results = h.events.filter((e) => e.type === 'tool_result') as Array<Extract<ChatEvent, { type: 'tool_result' }>>;
   assert.equal(results[0].summary, 'Edited /tmp/gacp/work/hello.txt');
   assert.match(results[1].summary, /hello\.txt/);
@@ -757,7 +758,7 @@ test('Gemini invoke_subagent, swarm, and run_command drive live activity, board 
 
   assert.deepEqual(h.session.activity, { running: true, agents: 3, background: 1 });
   assert.ok(h.activityCalls > 0);
-  assert.equal(h.session.mainWork.lastTool, 'run_command');
+  assert.equal(h.session.mainWork.lastTool, 'Bash');
 
   // Verify [task:<id>/<stage>] extraction and taskWork placement.
   const work = taskWork(boards.get(h.session.meta.id), h.session.running);
@@ -786,7 +787,7 @@ test('Gemini invoke_subagent, swarm, and run_command drive live activity, board 
 
   // Task board tool calls were suppressed from chat transcript events; other tools were kept.
   const toolNames = h.events.filter((e) => e.type === 'tool_use').map((e) => (e as Extract<ChatEvent, { type: 'tool_use' }>).toolName);
-  assert.deepEqual(toolNames, ['invoke_subagent', 'swarm', 'run_command']);
+  assert.deepEqual(toolNames, ['invoke_subagent', 'swarm', 'Bash']);
 
   // Release the held turn and verify all live agents/commands clear cleanly.
   h.session.sendMessage('release');

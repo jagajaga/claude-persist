@@ -1006,10 +1006,9 @@ export class DaemonSession {
 
   /** A tool permission outside the SDK's canUseTool (Gemini's): the chat's mode decides, else the person. */
   private askToolPermission(toolName: string, input: Record<string, unknown>): Promise<boolean> {
-    if (this.meta.autoApprove) {
-      this.appendEvent({ type: 'status', status: this.status, detail: `Super bypass allowed: ${autoApprovedLine(toolName, input)}` });
-      return Promise.resolve(true);
-    }
+    // Antigravity asks for every step, so a line per step only repeated the
+    // tool card above it: allowed quietly, as Claude's bypass mode is.
+    if (this.meta.autoApprove) return Promise.resolve(true);
     if (this.meta.permissionMode === 'bypassPermissions') return Promise.resolve(true);
     const requestId = randomUUID();
     this.appendEvent({ type: 'permission_request', requestId, toolName, input });

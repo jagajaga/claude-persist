@@ -6,6 +6,7 @@
 // started on the first message in the chat's folder, its ACP session resumed
 // from meta.geminiSessionId, and what agy streams turned into the same
 // ChatEvents a Claude turn produces.
+import { asClaudeTool } from './geminiTools.js';
 import type { ChatEvent, EffortLevel, EngineModel } from '@claude-persist/shared';
 import type { SessionMeta } from './registry.js';
 import { AcpConnection, AcpError, type AcpCommand } from './acp.js';
@@ -750,11 +751,13 @@ export class GeminiRunner {
 
     if (!prev) {
       this.turn.started.set(id, { name, input, title });
+      // Drawn like Claude's tools: same names, same argument names.
+      const shown = asClaudeTool(name, input);
       this.host.append({
         type: 'tool_use',
         toolUseId: id,
-        toolName: name,
-        input,
+        toolName: shown.toolName,
+        input: shown.input,
       });
     } else {
       if (rawInput) prev.input = rawInput;

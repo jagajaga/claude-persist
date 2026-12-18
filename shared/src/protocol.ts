@@ -415,6 +415,8 @@ export interface AccountInfo {
    * which the menu shows so a stale number is never mistaken for a fresh one.
    */
   lastUsage?: { windows: RateLimits; at: number } | null;
+  /** The share of this account's plan kept unused, 0-90 %; at 100 minus it rotation treats the account as spent. */
+  reservePercent?: number;
   /**
    * Whether this account has credentials to use.
    *
@@ -740,6 +742,8 @@ export type Request =
   | { id: number; op: 'setAccount'; configDir: string | null }
   /** Move one chat to an account; every other chat stays where it is. */
   | { id: number; op: 'setSessionAccount'; sessionId: string; configDir: string | null }
+  /** Keep this share (0-90 %) of an account unused: at 100 minus it, chats move to an account with room. */
+  | { id: number; op: 'setAccountReserve'; configDir: string | null; percent: number }
   // ---- for the mobile client, served through the gateway ----
   /** CPU, memory, swap, load and disk of the machine the daemon runs on. */
   | { id: number; op: 'serverStats' }

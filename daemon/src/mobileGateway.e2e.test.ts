@@ -330,3 +330,19 @@ test('e2e: one chat moves to another account and the others stay where they are'
   const back = (await call('listSessions')).result as Array<{ id: string; accountDir?: string | null }>;
   assert.equal(back.find((s) => s.id === b.id)?.accountDir, null, 'and none keeps its own');
 });
+
+test('e2e: each account keeps the share of its plan it is told to', async () => {
+  const second = path.join(home, '.claude-accounts', 'second');
+  const set = await call('setAccountReserve', { configDir: second, percent: 20 });
+  assert.equal(set.ok, true, String(set.error));
+  const reserveOf = (list: unknown, dir: string | null) =>
+    (list as Array<{ configDir: string | null; reservePercent?: number }>).find((a) => a.configDir === dir)?.reservePercent;
+  assert.equal(reserveOf(set.result, second), 20);
+  const listed = (await call('listAccounts')).result;
+  assert.equal(reserveOf(listed, second), 20);
+  assert.equal(reserveOf(listed, null), 0, 'the others keep none');
+  // Out of range is brought into range; an account that does not exist is refused.
+  assert.equal(reserveOf((await call('setAccountReserve', { configDir: second, percent: 500 })).result, second), 90);
+  assert.equal((await call('setAccountReserve', { configDir: '/nowhere', percent: 10 })).ok, false);
+  await call('setAccountReserve', { configDir: second, percent: 0 });
+});

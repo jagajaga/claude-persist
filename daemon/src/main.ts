@@ -69,6 +69,7 @@ import {
   planAfterLimit,
   withLoginExpiry,
 } from './rotation.js';
+import { ReserveStore, reserveReachedUntil } from './reserve.js';
 
 /**
  * Group accounts by the login they share. Read fresh rather than cached: these
@@ -354,6 +355,7 @@ function accountsWithUsage(accounts: AccountInfo[] = accountsStore.list()): Acco
     return {
       ...account,
       lastUsage: accountUsage.get(accountKey(account.configDir)) ?? null,
+      reservePercent: reserves.get(accountKey(account.configDir)),
       ...(email ? { email } : {}),
     };
   });
@@ -384,6 +386,7 @@ async function readAllLimits(): Promise<void> {
     if (!token) continue;
     const windows = await fetchAccountLimits(token);
     if (windows && Object.keys(windows).length > 0 && accountUsage.record(accountKey(account.configDir), windows)) changed = true;
+    keepReserve(account.configDir);
   }
   if (changed) broadcastAll({ kind: 'accounts', accounts: accountsWithUsage() });
 }
@@ -466,6 +469,62 @@ const chatAccounts = new ChatAccounts({
   settleMs: SWITCH_SETTLE_MS,
 });
 const accountOf = (sessionId: string): string | null => chatAccounts.of(sessionId);
+
+/** The share of each account kept unused (see reserve.ts). */
+const reserves = new ReserveStore();
+/** The limits set by a reserve rather than a refusal, so lowering the reserve can lift them. */
+const reserveMarks = new Map<string, number>();
+
+/**
+ * An account's usage has been read: if it has reached its reserve, keep it
+ * aside until the window resets, and move what runs on it to an account with
+ * room. With nowhere to go, chats carry on where they are: better a turn on a
+ * reserve than no turn at all.
+ */
+function keepReserve(configDir: string | null): void {
+  const key = accountKey(configDir);
+  const account = accountsStore.list().find((a) => accountKey(a.configDir) === key);
+  if (!account) return;
+  const id = identityOf(account);
+  const now = Date.now();
+  const reserve = reserves.get(key);
+  const until = reserveReachedUntil(accountUsage.get(key)?.windows, reserve, now);
+  if (until === null) {
+    // Lowered or reset: lift the mark this set, never a real refusal.
+    const mark = reserveMarks.get(id);
+    if (mark !== undefined && rotation.limited.get(id) === mark) rotation.limited.delete(id);
+    reserveMarks.delete(id);
+    return;
+  }
+  if ((rotation.limited.get(id) ?? 0) < until) {
+    rotation.limited.set(id, until);
+    reserveMarks.set(id, until);
+    logLine(`account ${account.name} reached its ${reserve}% reserve; kept aside until ${new Date(until).toISOString()}`);
+  }
+  if (!options.switchAccountOnLimit) return;
+  const next = nextUsableAccount(accountsStore.list(), configDir, rotation, now, identityOf);
+  if (!next) return;
+  const reason = `${reserve}% kept in reserve on ${account.name}`;
+  // Chats with an account of their own move one by one.
+  for (const meta of registry.list()) {
+    if (meta.account !== undefined && accountKey(meta.account) === key) {
+      chatAccounts.move(meta.id, next.configDir, reason);
+    }
+  }
+  // The default moves, and the chats following it go with it; chats with their own account stay.
+  if (accountKey(accountsStore.active) === key) {
+    const accounts = accountsStore.setActive(next.configDir);
+    const resumeAt = now + SWITCH_SETTLE_MS;
+    for (const [sessionId, session] of sessions) {
+      if (registry.get(sessionId)?.account !== undefined) continue;
+      session.parkForAccountSwitch(resumeAt, next.name, reason);
+      session.disposeActiveQuery();
+    }
+    broadcastAccounts(accounts);
+    broadcastAll({ kind: 'sessions_changed' });
+    logLine(`switched to account ${next.name} (${reason})`);
+  }
+}
 
 /** Activate an account and tear down live queries, as a user switch would. */
 function activateAccount(configDir: string | null, reason: string): void {
@@ -722,6 +781,7 @@ const callbacks = {
     if (windows === before) return; // a kind we don't model
     windowsByAccount.set(key, windows);
     if (accountUsage.record(key, windows)) broadcastAccounts(accountsStore.list());
+    keepReserve(key === '' ? null : key);
     if (key !== accountKey(accountsStore.active)) return;
     usage = { ...usage, windows };
     broadcastUsage();
@@ -1404,6 +1464,14 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
       if (!accountsStore.list().some((a) => accountKey(a.configDir) === accountKey(req.configDir))) throw new Error('No such account');
       chatAccounts.move(req.sessionId, req.configDir, 'chosen');
       return sessionInfo(req.sessionId);
+    }
+    case 'setAccountReserve': {
+      if (!accountsStore.list().some((a) => accountKey(a.configDir) === accountKey(req.configDir))) throw new Error('No such account');
+      reserves.set(accountKey(req.configDir), req.percent);
+      keepReserve(req.configDir);
+      const accounts = accountsWithUsage();
+      broadcastAccounts(accountsStore.list());
+      return accounts;
     }
     case 'setAccount': {
       const accounts = accountsWithUsage(accountsStore.setActive(req.configDir));

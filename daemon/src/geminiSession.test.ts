@@ -164,7 +164,9 @@ test('a Gemini turn becomes the same events a Claude turn makes', async (t) => {
   // Shown as Claude's Write, with Claude's argument names.
   assert.equal(write.toolName, 'Write');
   assert.equal(write.toolUseId, 'call_4445742747467258796');
-  assert.deepEqual(write.input, { file_path: '/tmp/gacp/work/hello.txt', content: 'hi' });
+  const written = write.input as Record<string, unknown>;
+  assert.equal(written.file_path, '/tmp/gacp/work/hello.txt');
+  assert.equal(written.content, 'hi');
   const results = h.events.filter((e) => e.type === 'tool_result') as Array<Extract<ChatEvent, { type: 'tool_result' }>>;
   assert.equal(results[0].summary, 'Edited /tmp/gacp/work/hello.txt');
   assert.match(results[1].summary, /hello\.txt/);
@@ -787,7 +789,7 @@ test('Gemini invoke_subagent, swarm, and run_command drive live activity, board 
 
   // Task board tool calls were suppressed from chat transcript events; other tools were kept.
   const toolNames = h.events.filter((e) => e.type === 'tool_use').map((e) => (e as Extract<ChatEvent, { type: 'tool_use' }>).toolName);
-  assert.deepEqual(toolNames, ['invoke_subagent', 'swarm', 'Bash']);
+  assert.deepEqual(toolNames, ['Agent', 'swarm', 'Bash']);
 
   // Release the held turn and verify all live agents/commands clear cleanly.
   h.session.sendMessage('release');

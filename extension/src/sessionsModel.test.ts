@@ -112,3 +112,17 @@ test('sessionTooltip: includes Gemini engine indicator only for Gemini sessions'
   assert.ok(geminiTip.includes('/w/app'));
   assert.ok(geminiTip.includes('Engine: Gemini'));
 });
+
+test('sessionDescription: tags Codex sessions the way Gemini ones are tagged', () => {
+  assert.equal(sessionDescription(session({ engine: 'codex', status: 'idle' })), 'Codex · idle');
+  assert.equal(sessionDescription(session({ engine: 'codex', status: 'running' })), 'Codex · running…');
+  assert.ok(!sessionDescription(session({ engine: 'gemini', status: 'idle' })).includes('Codex'));
+});
+
+test('sessionTooltip: names Codex as the engine only for Codex sessions', () => {
+  const codexTip = sessionTooltip(session({ title: 'Try Codex', cwd: '/w/app', engine: 'codex', lastActivityAt: 1_700_000_000_000 }));
+  assert.ok(codexTip.includes('Engine: Codex'));
+  assert.ok(!codexTip.includes('Gemini'));
+  const claudeTip = sessionTooltip(session({ title: 'Fix bug', cwd: '/w/app', lastActivityAt: 1_700_000_000_000 }));
+  assert.ok(!claudeTip.includes('Engine:'));
+});

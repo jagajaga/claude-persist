@@ -1,5 +1,13 @@
 import * as vscode from 'vscode';
-import { formatAccountUsage, formatGeminiAccountUsage, formatGeminiQuotaCompact, isGeminiQuotaExhausted } from './rateLimits';
+import {
+  formatAccountUsage,
+  formatCodexAccountUsage,
+  formatCodexLimitCompact,
+  formatGeminiAccountUsage,
+  formatGeminiQuotaCompact,
+  isCodexLimitExhausted,
+  isGeminiQuotaExhausted,
+} from './rateLimits';
 import { resourceRootPaths } from './resourceRoots';
 import { DownloadServer } from './downloadServer';
 import * as fs from 'fs';
@@ -8,6 +16,9 @@ import * as path from 'path';
 import type {
   AccountInfo,
   Attachment,
+  CodexAccountInfo,
+  CodexLimit,
+  Engine,
   EngineModel,
   GeminiAccountInfo,
   ModelDescriptor,
@@ -251,6 +262,10 @@ export class ChatPanelManager {
   private lastGeminiModels: EngineModel[] = [];
   private lastGeminiInstalled = false;
   private lastGeminiAccounts: GeminiAccountInfo[] = [];
+  /** The same for Codex. */
+  private lastCodexModels: EngineModel[] = [];
+  private lastCodexInstalled = false;
+  private lastCodexAccounts: CodexAccountInfo[] = [];
   /** Serves a granted file to the browser; binds a port only once one is asked for. */
   private readonly downloads = new DownloadServer(() => resourceRootPaths(uploadsDir, (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath)));
 
@@ -311,6 +326,35 @@ export class ChatPanelManager {
                 ...(quotaLabel ? { quotaLabel } : {}),
                 exhausted,
               });
+            }
+          })
+          .catch(() => undefined);
+      }
+    }
+  }
+
+  /**
+   * Broadcast from the daemon whenever the active/known Codex accounts change.
+   * Also how a Codex sign-in finishes: the device-code login has no code to
+   * hand back, so the panel learns it worked from this push.
+   */
+  handleCodexAccounts(accounts: CodexAccountInfo[]): void {
+    this.lastCodexAccounts = accounts;
+    const summary = codexSummary(accounts, null, this.lastCodexInstalled);
+    for (const entry of this.panels.values()) {
+      this.post(entry, { type: 'codexAccounts', accounts: codexAccountsForPanel(accounts) });
+      this.post(entry, { type: 'codex', ...summary, models: this.lastCodexModels });
+    }
+    if (summary.ready && this.lastCodexModels.length === 0) {
+      const client = this.client();
+      if (client?.connected) {
+        void client
+          .listCodexModels()
+          .then((models) => {
+            if (!models.length) return;
+            this.lastCodexModels = models;
+            for (const entry of this.panels.values()) {
+              this.post(entry, { type: 'codex', ...summary, models });
             }
           })
           .catch(() => undefined);
@@ -500,6 +544,20 @@ export class ChatPanelManager {
         await this.addAccountInteractively(entry, typeof msg.account === 'string' ? msg.account : undefined, 'gemini');
         return;
       }
+      if (msg.type === 'addCodexAccount') {
+        await this.addAccountInteractively(entry, typeof msg.account === 'string' ? msg.account : undefined, 'codex');
+        return;
+      }
+      if (msg.type === 'copyText') {
+        // Through the host: a webview's navigator.clipboard needs a permission
+        // that code-server in Firefox does not grant.
+        const text = String(msg.text ?? '');
+        if (text) {
+          await vscode.env.clipboard.writeText(text);
+          void vscode.window.setStatusBarMessage(`Copied ${text}`, 3000);
+        }
+        return;
+      }
       if (msg.type === 'loginCode') {
         const client = await this.requireClient();
         if (!client) return;
@@ -553,6 +611,7 @@ export class ChatPanelManager {
         const client = await this.requireClient();
         const loginId = String(msg.loginId ?? '');
         if (msg.engine === 'gemini') void client?.cancelGeminiLogin(loginId).catch(() => undefined);
+        else if (msg.engine === 'codex') void client?.cancelCodexLogin(loginId).catch(() => undefined);
         else void client?.cancelLogin(loginId).catch(() => undefined);
         return;
       }
@@ -741,8 +800,28 @@ export class ChatPanelManager {
             this.setChatAccount(await client.setSessionGeminiAccount(sessionId, configDir));
             break;
           }
+          case 'setCodexAccount': {
+            const configDir = typeof msg.configDir === 'string' ? msg.configDir : null;
+            const accounts = await client.setCodexAccount(configDir);
+            this.handleCodexAccounts(accounts);
+            break;
+          }
+          case 'setSessionCodexAccount': {
+            const configDir = typeof msg.configDir === 'string' ? msg.configDir : null;
+            this.setChatAccount(await client.setSessionCodexAccount(sessionId, configDir));
+            break;
+          }
+          case 'setCodexAccountReserve': {
+            const configDir = typeof msg.configDir === 'string' ? msg.configDir : null;
+            const percent = msg.custom === true
+              ? await askReservePercent(typeof msg.name === 'string' ? msg.name : 'this account', msg.current)
+              : reservePercent(msg.percent);
+            if (percent === undefined) break;
+            this.handleCodexAccounts(await client.setCodexAccountReserve(configDir, percent));
+            break;
+          }
           case 'setEngine': {
-            if (msg.engine !== 'claude' && msg.engine !== 'gemini') break;
+            if (!isEngine(msg.engine)) break;
             this.setChatAccount(await client.setSessionEngine(sessionId, msg.engine));
             break;
           }
@@ -830,7 +909,7 @@ export class ChatPanelManager {
   setChatAccount(info: SessionInfo): void {
     const entry = this.panels.get(info.id);
     if (!entry) return;
-    // The engine too: a chat moves to Gemini from the phone, or from a limit notice.
+    // The engine too: a chat moves to Gemini or Codex from the phone, or from a limit notice.
     this.post(entry, {
       type: 'chatEngine',
       engine: info.engine ?? 'claude',
@@ -844,6 +923,29 @@ export class ChatPanelManager {
     if (typeof info.geminiAccount === 'string') {
       this.post(entry, { type: 'chatGeminiAccount', account: info.geminiAccount, accountDir: info.geminiAccountDir ?? null });
     }
+    if (typeof info.codexAccount === 'string') {
+      this.post(entry, { type: 'chatCodexAccount', account: info.codexAccount, accountDir: info.codexAccountDir ?? null });
+    }
+  }
+
+  /** Whether Codex is installed and signed in here, its limits/accounts, and its models, for the engine and model menus. */
+  private sendCodex(entry: PanelEntry, client: DaemonClient): void {
+    void Promise.all([
+      client.codexStatus().catch(() => null),
+      client.listCodexAccounts().catch(() => null),
+    ]).then(async ([status, accounts]) => {
+      if (!status && !accounts) return; // an older server: no Codex
+      const installed = status?.installed ?? (Array.isArray(accounts) && accounts.length > 0);
+      this.lastCodexInstalled = installed;
+      const summary = codexSummary(accounts ?? [], status, installed);
+      const models = summary.ready ? await client.listCodexModels().catch(() => []) : [];
+      if (models.length) this.lastCodexModels = models;
+      this.post(entry, { type: 'codex', ...summary, models });
+      if (accounts) {
+        this.lastCodexAccounts = accounts;
+        this.post(entry, { type: 'codexAccounts', accounts: codexAccountsForPanel(accounts) });
+      }
+    });
   }
 
   /** Whether Antigravity is signed in here, its quotas/accounts, and its models, for the engine and model menus. */
@@ -919,23 +1021,41 @@ export class ChatPanelManager {
   private async startLoginFor(
     entry: PanelEntry,
     name: string,
-    engine: 'claude' | 'gemini' = 'claude',
+    engine: Engine = 'claude',
   ): Promise<void> {
     const client = await this.requireClient();
     if (!client) {
       void vscode.window.showWarningMessage('Claude Persist: daemon not reachable — try again in a moment.');
       return;
     }
-    let login: { loginId: string; url: string };
+    let login: { loginId: string; url: string; userCode?: string };
     try {
       login = await vscode.window.withProgress(
         { location: vscode.ProgressLocation.Notification, title: `Preparing sign-in for "${name}"…` },
-        () => (engine === 'gemini' ? client.startGeminiLogin(name) : client.startLogin(name)),
+        () =>
+          engine === 'gemini'
+            ? client.startGeminiLogin(name)
+            : engine === 'codex'
+              ? client.startCodexLogin(name)
+              : client.startLogin(name),
       );
     } catch (err) {
       void vscode.window.showErrorMessage(
         `Could not start sign-in: ${err instanceof Error ? err.message : String(err)}`,
       );
+      return;
+    }
+    if (engine === 'codex') {
+      // A device code: the page asks for the code, so the panel shows it (with
+      // copy and open buttons) before any browser tab covers it up.
+      this.post(entry, {
+        type: 'loginPrompt',
+        engine,
+        loginId: login.loginId,
+        name,
+        url: login.url,
+        userCode: login.userCode ?? '',
+      });
       return;
     }
     // openExternal goes through the remote's port/URI forwarding, so it opens on
@@ -954,29 +1074,19 @@ export class ChatPanelManager {
   private async addAccountInteractively(
     entry: PanelEntry,
     renew?: string,
-    engine: 'claude' | 'gemini' = 'claude',
+    engine: Engine = 'claude',
   ): Promise<void> {
     if (renew) {
       await this.startLoginFor(entry, renew, engine);
       return;
     }
-    const isGemini = engine === 'gemini';
-    const title = isGemini ? 'Sign in to Gemini' : 'Sign in to Claude';
-    const DEFAULT_CHOICE = isGemini ? 'Default account  (~/.gemini)' : 'Default account  (~/.claude)';
+    const words = SIGN_IN_WORDS[engine];
+    const title = words.title;
+    const DEFAULT_CHOICE = words.defaultChoice;
     const choice = await vscode.window.showQuickPick(
       [
-        {
-          label: DEFAULT_CHOICE,
-          detail: isGemini
-            ? 'The Google account Antigravity itself uses on this machine'
-            : 'The account Claude Code itself uses on this machine',
-        },
-        {
-          label: 'New named account…',
-          detail: isGemini
-            ? 'A separate Google login, kept under ~/.gemini-accounts'
-            : 'A separate login, kept under ~/.claude-accounts',
-        },
+        { label: DEFAULT_CHOICE, detail: words.defaultDetail },
+        { label: 'New named account…', detail: words.namedDetail },
       ],
       { title, placeHolder: 'Which account?' },
     );
@@ -1054,6 +1164,7 @@ export class ChatPanelManager {
       })
       .catch(() => undefined);
     this.sendGemini(entry, client);
+    this.sendCodex(entry, client);
     // Same for the account list — fetched lazily rather than on every push.
     void client
       .listAccounts()
@@ -1281,4 +1392,80 @@ export class ChatPanelManager {
 </body>
 </html>`;
   }
+}
+
+/** What the sign-in pickers say for each engine. */
+const SIGN_IN_WORDS: Record<Engine, { title: string; defaultChoice: string; defaultDetail: string; namedDetail: string }> = {
+  claude: {
+    title: 'Sign in to Claude',
+    defaultChoice: 'Default account  (~/.claude)',
+    defaultDetail: 'The account Claude Code itself uses on this machine',
+    namedDetail: 'A separate login, kept under ~/.claude-accounts',
+  },
+  gemini: {
+    title: 'Sign in to Gemini',
+    defaultChoice: 'Default account  (~/.gemini)',
+    defaultDetail: 'The Google account Antigravity itself uses on this machine',
+    namedDetail: 'A separate Google login, kept under ~/.gemini-accounts',
+  },
+  codex: {
+    title: 'Sign in to Codex',
+    defaultChoice: 'Default account  (~/.codex)',
+    defaultDetail: 'The ChatGPT account Codex itself uses on this machine',
+    namedDetail: 'A separate ChatGPT login, kept under ~/.codex-accounts',
+  },
+};
+
+function isEngine(value: unknown): value is Engine {
+  return value === 'claude' || value === 'gemini' || value === 'codex';
+}
+
+/** A reserve the panel picked from its fixed choices (Off, 50 %, 70 %), or undefined when it is not one. */
+function reservePercent(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 90 ? value : undefined;
+}
+
+/** A custom reserve, 1-90 %, typed by hand; undefined when dismissed. */
+async function askReservePercent(name: string, current: unknown): Promise<number | undefined> {
+  const typed = await vscode.window.showInputBox({
+    title: `Codex reserve on "${name}"`,
+    prompt: 'Share of the plan to keep unused, 1-90 %. At 100 minus it, chats move to an account with room.',
+    value: typeof current === 'number' && current > 0 ? String(current) : '',
+    validateInput: (value) => (/^\d+$/.test(value.trim()) && Number(value) >= 1 && Number(value) <= 90
+      ? undefined
+      : 'A whole number from 1 to 90'),
+  });
+  if (typed === undefined) return undefined;
+  const n = Number(typed.trim());
+  return Number.isInteger(n) && n >= 1 && n <= 90 ? n : undefined;
+}
+
+/** Codex accounts as the picker shows them: each with its limit label and whether it is used up. */
+export function codexAccountsForPanel(
+  accounts: CodexAccountInfo[],
+  now: number = Date.now(),
+): Array<CodexAccountInfo & { usageLabel: string | null; exhausted: boolean }> {
+  return accounts.map((account) => ({
+    ...account,
+    usageLabel: formatCodexAccountUsage(account.lastUsage ?? null, now, account.active),
+    exhausted: isCodexLimitExhausted(account.lastUsage?.limits),
+  }));
+}
+
+/** Whether Codex can take a chat, and the label beside it in the engine menu. */
+export function codexSummary(
+  accounts: CodexAccountInfo[],
+  status: { installed: boolean; signedIn: boolean; limits: CodexLimit[] } | null,
+  installedBefore: boolean,
+): { ready: boolean; installed: boolean; quotaLabel?: string; exhausted: boolean } {
+  const ready = Boolean((status?.installed && status?.signedIn) || accounts.some((a) => a.signedIn));
+  const activeAcc = accounts.find((a) => a.active && a.signedIn) ?? accounts.find((a) => a.signedIn);
+  const limits = activeAcc?.lastUsage?.limits ?? status?.limits;
+  const quotaLabel = formatCodexLimitCompact(limits);
+  return {
+    ready,
+    installed: installedBefore || ready || status?.installed === true,
+    ...(quotaLabel ? { quotaLabel } : {}),
+    exhausted: isCodexLimitExhausted(limits),
+  };
 }

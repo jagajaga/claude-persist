@@ -22,15 +22,29 @@ export function isWorkspaceGroup(node: TreeNode): node is WorkspaceGroup {
 
 const normalize = (p: string): string => p.replace(/\/+$/, '') || '/';
 
-/** Sidebar tree item description: status, tagged "Gemini" for Gemini sessions. */
+/** What a chat not on Claude says it runs on; null for Claude, which goes untagged. */
+export function engineTag(session: SessionInfo): string | null {
+  switch (session.engine) {
+    case 'gemini':
+      return 'Gemini';
+    case 'codex':
+      return 'Codex';
+    default:
+      return null;
+  }
+}
+
+/** Sidebar tree item description: status, tagged "Gemini" or "Codex" for chats on those engines. */
 export function sessionDescription(session: SessionInfo): string {
   const status = session.status === 'running' ? 'running…' : session.status;
-  return session.engine === 'gemini' ? `Gemini · ${status}` : status;
+  const tag = engineTag(session);
+  return tag ? `${tag} · ${status}` : status;
 }
 
 /** Markdown tooltip source for a sidebar session tree item. */
 export function sessionTooltip(session: SessionInfo): string {
-  const engineLine = session.engine === 'gemini' ? '\n\nEngine: Gemini' : '';
+  const tag = engineTag(session);
+  const engineLine = tag ? `\n\nEngine: ${tag}` : '';
   return `**${session.title}**\n\n${session.cwd}${engineLine}\n\nLast activity: ${new Date(session.lastActivityAt).toLocaleString()}`;
 }
 

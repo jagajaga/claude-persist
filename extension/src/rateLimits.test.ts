@@ -1,7 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  codexWindowLabel,
   formatAccountUsage,
+  formatCodexAccountUsage,
+  formatCodexLimitCompact,
+  isCodexLimitExhausted,
+  tightestCodexLimit,
   formatAge,
   formatGeminiAccountUsage,
   formatGeminiQuotaCompact,
@@ -440,4 +445,46 @@ test('formatGeminiAccountUsage omits age for the active account and shows age wh
   assert.equal(formatGeminiAccountUsage(reading, NOW, false), '7d 75% left · 2h ago');
   assert.equal(formatGeminiAccountUsage(null, NOW, true), null);
   assert.equal(formatGeminiAccountUsage({ quotas: [], at: NOW }, NOW, false), null);
+});
+
+const cLimit = (window: string, usedPercent: number, resetsAt: number | null = null) => ({
+  window,
+  label: window,
+  usedPercent,
+  resetsAt,
+});
+
+test('codexWindowLabel shortens Codex window ids like Claude and Gemini labels', () => {
+  assert.equal(codexWindowLabel('five_hour'), '5h');
+  assert.equal(codexWindowLabel('weekly'), '7d');
+  assert.equal(codexWindowLabel('minutes_90'), '90m');
+  assert.equal(codexWindowLabel('minutes_120'), '2h');
+  assert.equal(codexWindowLabel('minutes_2880'), '2d');
+  assert.equal(codexWindowLabel('monthly'), 'monthly');
+});
+
+test('tightestCodexLimit and formatCodexLimitCompact pick the most used window', () => {
+  assert.equal(tightestCodexLimit([]), null);
+  assert.equal(formatCodexLimitCompact(null), null);
+  const limits = [cLimit('weekly', 21.4), cLimit('five_hour', 64.6)];
+  assert.equal(tightestCodexLimit(limits)?.window, 'five_hour');
+  assert.equal(formatCodexLimitCompact(limits), '5h 65%');
+  // A tie goes to the window that resets first.
+  const tie = [cLimit('weekly', 50, NOW + 3 * 86_400_000), cLimit('five_hour', 50, NOW + 3600_000)];
+  assert.equal(tightestCodexLimit(tie)?.window, 'five_hour');
+});
+
+test('isCodexLimitExhausted flags a window that is used up', () => {
+  assert.equal(isCodexLimitExhausted([]), false);
+  assert.equal(isCodexLimitExhausted([cLimit('weekly', 99)]), false);
+  assert.equal(isCodexLimitExhausted([cLimit('five_hour', 100), cLimit('weekly', 30)]), true);
+  assert.equal(isCodexLimitExhausted([cLimit('weekly', 99.6)]), true);
+});
+
+test('formatCodexAccountUsage omits age for the active account and shows age when inactive', () => {
+  const reading = { limits: [cLimit('weekly', 75)], at: NOW - 2 * 3600_000 };
+  assert.equal(formatCodexAccountUsage(reading, NOW, true), '7d 75%');
+  assert.equal(formatCodexAccountUsage(reading, NOW, false), '7d 75% · 2h ago');
+  assert.equal(formatCodexAccountUsage(null, NOW, true), null);
+  assert.equal(formatCodexAccountUsage({ limits: [], at: NOW }, NOW, false), null);
 });

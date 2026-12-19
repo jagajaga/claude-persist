@@ -138,6 +138,7 @@ async function doConnect(context: vscode.ExtensionContext): Promise<DaemonClient
     },
     onAccounts: (accounts) => panels.handleAccounts(accounts),
     onGeminiAccounts: (accounts) => panels.handleGeminiAccounts(accounts),
+    onCodexAccounts: (accounts) => panels.handleCodexAccounts(accounts),
     onDisconnect: () => {
       client = null;
       statusItem.text = '$(debug-disconnect) Claude Persist';
@@ -210,23 +211,29 @@ async function applyDefaultModel(c: DaemonClient, info: SessionInfo): Promise<Se
 }
 
 /**
- * Claude, or Gemini when Antigravity is signed in on the server. Asked only
- * when there is a choice: without Antigravity every chat is Claude, as before.
+ * Claude, or Gemini / Codex when they are signed in on the server. Asked only
+ * when there is a choice: with neither, every chat is Claude, as before.
  */
 async function pickEngine(c: DaemonClient): Promise<Engine | undefined> {
-  const [status, accounts] = await Promise.all([
+  const [geminiStatus, geminiAccounts, codexStatus, codexAccounts] = await Promise.all([
     c.geminiStatus().catch(() => null),
     c.listGeminiAccounts().catch(() => null),
+    c.codexStatus().catch(() => null),
+    c.listCodexAccounts().catch(() => null),
   ]);
-  const ready = Boolean((status?.installed && status?.signedIn) || accounts?.some((a) => a.signedIn));
-  if (!ready) return 'claude';
-  const picked = await vscode.window.showQuickPick(
-    [
-      { label: 'Claude', description: 'Claude Code', engine: 'claude' as const },
-      { label: 'Gemini', description: 'Google Antigravity', engine: 'gemini' as const },
-    ],
-    { title: 'Run this chat on' },
+  const geminiReady = Boolean(
+    (geminiStatus?.installed && geminiStatus?.signedIn) || geminiAccounts?.some((a) => a.signedIn),
   );
+  const codexReady = Boolean(
+    (codexStatus?.installed && codexStatus?.signedIn) || codexAccounts?.some((a) => a.signedIn),
+  );
+  const choices: Array<{ label: string; description: string; engine: Engine }> = [
+    { label: 'Claude', description: 'Claude Code', engine: 'claude' },
+  ];
+  if (geminiReady) choices.push({ label: 'Gemini', description: 'Google Antigravity', engine: 'gemini' });
+  if (codexReady) choices.push({ label: 'Codex', description: 'OpenAI Codex', engine: 'codex' });
+  if (choices.length === 1) return 'claude';
+  const picked = await vscode.window.showQuickPick(choices, { title: 'Run this chat on' });
   return picked?.engine;
 }
 
@@ -298,8 +305,8 @@ export function activate(context: vscode.ExtensionContext): void {
         const engine = await pickEngine(c);
         if (!engine) return;
         const created = await c.createSession(cwd, sessionTitleFromInput(raw, base) || undefined, engine);
-        // defaultModel names a Claude model; a Gemini chat starts on Antigravity's default.
-        const info = engine === 'gemini' ? created : await applyDefaultModel(c, created);
+        // defaultModel names a Claude model; a Gemini or Codex chat starts on that engine's default.
+        const info = engine !== 'claude' ? created : await applyDefaultModel(c, created);
         await panels.openSession(info);
       } catch (err) {
         void vscode.window.showErrorMessage(

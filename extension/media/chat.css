@@ -1402,3 +1402,35 @@ button.secondary {
   overflow: hidden;
   cursor: pointer;
 }
+
+/* ---------- Codex device-code sign-in ---------------------------------------- */
+
+.codex-login .login-row + .login-row { margin-top: 8px; }
+
+/* The code is what gets typed on the page: large, monospaced, easy to read off. */
+.login-code {
+  flex: 0 1 auto;
+  padding: 4px 10px;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.35));
+  border-radius: 4px;
+  background: var(--vscode-textCodeBlock-background, rgba(128, 128, 128, 0.12));
+  user-select: all;
+}
+
+/* The link gives way first on a narrow panel; the buttons beside it stay whole. */
+.login-url {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  opacity: 0.85;
+}
+
+.login-url-row { flex-wrap: wrap; }
+.login-url-row .login-url { flex-basis: 100%; }

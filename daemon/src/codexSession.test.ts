@@ -328,6 +328,8 @@ test('a chat Codex ran before resumes its thread, with the chosen model and effo
   assert.equal(turn.effort, 'high');
   assert.equal(h.session.meta.codexThreadId, KNOWN_THREAD);
   assert.equal(h.session.codexActiveModel, 'gpt-6.2-sol');
+  // What the reopened thread used before is not this turn's.
+  assert.equal(of(h, 'result')[0].turnTokens, undefined);
 });
 
 test('a lost Codex thread starts afresh and is told the chat so far', async (t) => {
@@ -693,4 +695,42 @@ test('an install that fails is retried as a launch that failed', async (t) => {
   h.session.sendMessage('go');
   await until('parked', () => h.session.retryAt !== null);
   assert.match(of(h, 'status').at(-1)!.detail ?? '', /^Codex could not be started for this turn/);
+});
+
+test('the real recorded Codex turn plays out as Claude’s cards, its two approvals put to the person', async (t) => {
+  const h = harness({ env: { FAKE_CODEX_REPLAY: '1' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('list, write hello.txt, touch a file outside');
+  await until('the file permission', () => !!pendingAsk(h));
+  const write = pendingAsk(h)!;
+  assert.equal(write.toolName, 'Write');
+  assert.equal((write.input as Record<string, unknown>).file_path, '/home/user/.cache/cxreal-work/hello.txt');
+  assert.equal((write.input as Record<string, unknown>).content, 'hi\n');
+  h.session.resolvePermission(write.requestId, true);
+  await until('the command permission', () => !!pendingAsk(h));
+  const touch = pendingAsk(h)!;
+  assert.equal(touch.toolName, 'Bash');
+  assert.equal((touch.input as Record<string, unknown>).command, "/bin/bash -lc 'touch /home/user/.cache/cxreal-outside.txt'");
+  assert.match(String((touch.input as Record<string, unknown>).reason), /outside the workspace/);
+  h.session.resolvePermission(touch.requestId, true);
+  await done(h);
+  assert.deepEqual(of(h, 'tool_use').map((u) => u.toolName), ['LS', 'Write', 'Bash']);
+  const results = of(h, 'tool_result');
+  // The sandbox could not start on the recording host: a failed command, shown as one.
+  assert.equal(results[0].isError, true);
+  assert.match(results[0].summary, /^bwrap: /);
+  assert.deepEqual(results.slice(1).map((r) => [r.summary, r.isError]), [
+    ['Created /home/user/.cache/cxreal-work/hello.txt', false],
+    ['Done', false],
+  ]);
+  assert.deepEqual(of(h, 'assistant_text').map((a) => a.text), [
+    'I’ll list the folder, create `hello.txt`, then request approval for the outside-workspace `touch` command.',
+    'Done.',
+  ]);
+  const result = of(h, 'result')[0];
+  assert.equal(result.summary, 'Done.');
+  assert.equal(result.contextTokens, 16377);
+  assert.equal(result.contextWindow, 258400);
+  assert.equal(result.turnTokens, 13585);
+  assert.deepEqual(answers(h), [{ decision: 'accept' }, { decision: 'accept' }]);
 });

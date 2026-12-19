@@ -576,6 +576,8 @@ export class CodexRunner {
       if (!id) throw new Error('Codex did not start a thread');
       opened = started;
       meta.codexThreadId = id;
+      // A new thread has used nothing yet; a reopened one's total is unknown until its first turn reports.
+      this.threadTokens = 0;
       this.host.metaChanged();
     }
     this.threadId = meta.codexThreadId ?? null;
@@ -748,7 +750,7 @@ export class CodexRunner {
       return;
     }
     const start = this.turn.tokensAtStart;
-    const turnTokens = this.threadTokens !== undefined ? this.threadTokens - (start ?? 0) : undefined;
+    const turnTokens = this.threadTokens !== undefined && start !== undefined ? this.threadTokens - start : undefined;
     this.host.turnEnded({
       stopReason: status === 'interrupted' ? 'cancelled' : compacting ? 'compacted' : 'end_turn',
       text: this.turn.lastText,

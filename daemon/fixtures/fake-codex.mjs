@@ -24,7 +24,12 @@
 //   FAKE_CODEX_OVERLOAD     a turn fails: serverOverloaded
 //   FAKE_CODEX_CRASH        exit at once, as a launch that fails does
 //   FAKE_CODEX_QUESTION     a turn asks the person a question (item/tool/requestUserInput) first
+//   FAKE_CODEX_REPLAY       a turn replays the real recorded one (codex-app-server-recording.jsonl:
+//                           gpt-5.6-luna listing a folder, writing hello.txt and touching a file
+//                           outside the workspace, both asked for), waiting for our answers
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 if (process.env.FAKE_CODEX_CRASH) {
   process.stderr.write('codex: failed to start\n');
@@ -265,6 +270,43 @@ async function runTurn(threadId, turnId, input, cwd) {
   end('completed');
 }
 
+/** The real turn as recorded: everything Codex sent after our turn/start, up to its turn/completed. */
+function recordedTurn() {
+  const lines = fs
+    .readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'codex-app-server-recording.jsonl'), 'utf8')
+    .split('\n')
+    .filter((l) => l.trim())
+    .map((l) => ({ dir: l.slice(0, 2), msg: JSON.parse(l.slice(3)) }));
+  const startAt = lines.findIndex((l) => l.dir === '>>' && l.msg.method === 'turn/start');
+  const startId = lines[startAt].msg.id;
+  const answer = lines.findIndex((l, i) => i > startAt && l.dir === '<<' && l.msg.id === startId && !l.msg.method);
+  const turnId = lines[answer].msg.result.turn.id;
+  const threadId = lines[startAt].msg.params.threadId;
+  const out = [];
+  for (const l of lines.slice(answer + 1)) {
+    if (l.dir !== '<<') continue;
+    out.push(l.msg);
+    if (l.msg.method === 'turn/completed') break;
+  }
+  return { threadId, turnId, messages: out };
+}
+
+async function replayTurn(threadId, turnId) {
+  const rec = recordedTurn();
+  const swap = (m) => JSON.parse(JSON.stringify(m).split(rec.threadId).join(threadId).split(rec.turnId).join(turnId));
+  active = { threadId, turnId, interrupt: () => undefined };
+  for (const raw of rec.messages) {
+    const m = swap(raw);
+    if (m.method && m.id !== undefined) {
+      await ask(m.method, m.params);
+      continue;
+    }
+    if (m.method === 'turn/completed') active = null;
+    out(m);
+    await sleep(1);
+  }
+}
+
 async function runCompaction(threadId) {
   const turnId = uuid();
   notify('turn/started', { threadId, turn: turnObj(turnId, 'inProgress') });
@@ -344,7 +386,8 @@ async function handle(msg) {
       if (!threads.has(params.threadId)) return refuse(`thread not found: ${params.threadId}`);
       const turnId = uuid();
       reply({ turn: turnObj(turnId, 'inProgress') });
-      void runTurn(params.threadId, turnId, params.input, process.cwd());
+      if (process.env.FAKE_CODEX_REPLAY) void replayTurn(params.threadId, turnId);
+      else void runTurn(params.threadId, turnId, params.input, process.cwd());
       return;
     }
     case 'turn/steer': {

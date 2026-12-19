@@ -3124,6 +3124,267 @@ test('a chat on Gemini never shows its Claude account ticked among the Google ac
   assert.ok(!tickedRows.some((t) => t.includes('defaultone@example.com')));
 });
 
+// ---------- Codex: the third engine ------------------------------------------
+
+const CODEX_MODELS = [
+  { value: 'gpt-6-codex', displayName: 'GPT-6 Codex', effortLevels: ['low', 'medium', 'high', 'xhigh'] },
+  { value: 'gpt-6-codex-mini', displayName: 'GPT-6 Codex Mini', effortLevels: ['low', 'medium'] },
+];
+
+const CODEX_ACCOUNTS = [
+  { name: 'default', configDir: null, active: true, signedIn: true, email: 'me@example.com', usageLabel: '5h 21%', exhausted: false, reservePercent: 0 },
+  { name: 'work', configDir: '/home/u/.codex-accounts/work', active: false, signedIn: true, email: 'work@example.com', usageLabel: '7d 80% · 1h ago', exhausted: false, reservePercent: 30 },
+];
+
+function menuLabels(h: Harness): string[] {
+  return [...h.document.querySelectorAll('.model-menu .menu-item')].map((i: DomNode) => i.textContent.replace('✓', '').trim());
+}
+
+function click(h: Harness, node: DomNode): void {
+  node.dispatchEvent(new h.window.MouseEvent('click', { bubbles: true }));
+}
+
+test('engine menu: three engines, and a Claude chat can move to Codex', () => {
+  const h = createHarness('codex-engine-move');
+  h.send({ type: 'models', models: MODELS });
+  sendInfo(h, { model: 'sonnet', engine: 'claude' });
+  h.send({ type: 'gemini', ready: true, models: GEMINI_MODELS });
+  h.send({ type: 'codex', ready: true, installed: true, models: CODEX_MODELS, quotaLabel: '5h 21%' });
+  openModelMenu(h);
+  assert.equal(menuTitles(h)[0], 'Engine');
+  const labels = menuLabels(h);
+  assert.deepEqual(labels.slice(0, 3), ['Claude', 'Gemini', 'Codex · 5h 21%']);
+  clickItem(h, 'Codex · 5h 21%');
+  assert.deepEqual(plain(h.posted.filter((m) => m.type === 'setEngine')), [{ type: 'setEngine', engine: 'codex' }]);
+});
+
+test('engine menu: Codex alone is enough to offer the choice, and Gemini stays out of it', () => {
+  const h = createHarness('codex-engine-only');
+  h.send({ type: 'models', models: MODELS });
+  sendInfo(h, { model: 'sonnet', engine: 'claude' });
+  h.send({ type: 'codex', ready: true, installed: true, models: CODEX_MODELS });
+  openModelMenu(h);
+  const labels = menuLabels(h);
+  assert.equal(menuTitles(h)[0], 'Engine');
+  assert.ok(labels.includes('Codex'), labels.join(' | '));
+  assert.ok(!labels.some((l) => l.startsWith('Gemini')), 'Gemini listed with no Antigravity on the server');
+});
+
+test('engine menu: Codex installed but signed out offers the sign-in', () => {
+  const h = createHarness('codex-engine-unsigned');
+  h.send({ type: 'codex', ready: false, installed: true, models: [] });
+  sendInfo(h, { engine: 'claude' });
+  openModelMenu(h);
+  const row = findMenuRow(h, 'Codex — not signed in');
+  assert.ok(row, 'installed unsigned Codex offers direct sign-in in the Engine menu');
+  click(h, row);
+  assert.deepEqual(plain(h.posted.find((m) => m.type === 'addCodexAccount')), { type: 'addCodexAccount' });
+});
+
+test('engine menu: a used-up Codex limit is marked', () => {
+  const h = createHarness('codex-engine-exhausted');
+  h.send({ type: 'codex', ready: true, installed: true, models: CODEX_MODELS, quotaLabel: '5h 100%', exhausted: true });
+  sendInfo(h, { engine: 'claude' });
+  openModelMenu(h);
+  assert.ok(findMenuRow(h, 'Codex · 5h 100%').classList.contains('quota-exhausted'));
+});
+
+test('on Codex the models and effort are Codex’s, never Claude’s or Gemini’s', () => {
+  const h = createHarness('codex-models');
+  h.send({ type: 'models', models: MODELS });
+  h.send({ type: 'gemini', ready: true, models: GEMINI_MODELS });
+  h.send({ type: 'codex', ready: true, installed: true, models: CODEX_MODELS });
+  sendInfo(h, { engine: 'codex', model: 'gpt-6-codex', effort: 'xhigh' });
+  assert.equal(pill(h), 'GPT-6 Codex · xhigh');
+  openModelMenu(h);
+  const labels = menuLabels(h);
+  assert.deepEqual(menuTitles(h), ['Engine', 'Model', 'Effort']);
+  assert.ok(labels.includes('GPT-6 Codex Mini'), labels.join(' | '));
+  assert.ok(!labels.includes('Sonnet'), 'a Claude model offered on a Codex chat');
+  assert.ok(!labels.includes('Gemini 4 Neon'), 'a Gemini model offered on a Codex chat');
+  // The mini stops at medium: xhigh goes, and the menu stays open for effort.
+  clickItem(h, 'GPT-6 Codex Mini');
+  assert.deepEqual(plain(h.posted.filter((m) => m.type === 'setOptions').at(-1)), { type: 'setOptions', model: 'gpt-6-codex-mini' });
+  assert.equal(pill(h), 'GPT-6 Codex Mini');
+  assert.ok(!menuLabels(h).includes('xhigh'), 'the mini stops at medium');
+  clickItem(h, 'medium');
+  assert.deepEqual(plain(h.posted.filter((m) => m.type === 'setOptions').at(-1)), { type: 'setOptions', effort: 'medium' });
+  assert.equal(pill(h), 'GPT-6 Codex Mini · medium');
+});
+
+test('engine: a move to Codex made elsewhere switches the pill to Codex’s model', () => {
+  const h = createHarness('codex-engine-follow');
+  h.send({ type: 'models', models: MODELS });
+  h.send({ type: 'codex', ready: true, installed: true, models: CODEX_MODELS });
+  sendInfo(h, { engine: 'claude', model: 'sonnet' });
+  h.send({ type: 'chatEngine', engine: 'codex', model: '', activeModel: 'gpt-6-codex', effort: 'high' });
+  assert.equal(pill(h), 'GPT-6 Codex · high');
+  h.send({ type: 'chatEngine', engine: 'codex', model: '', activeModel: '', effort: '' });
+  assert.equal(pill(h), 'Codex');
+});
+
+test('Codex accounts: per-chat and every-chat switching, and adding a ChatGPT account', () => {
+  const h = createHarness('codex-accounts-menu');
+  h.send({ type: 'codex', ready: true, installed: true, models: CODEX_MODELS, quotaLabel: '5h 21%' });
+  h.send({ type: 'codexAccounts', accounts: CODEX_ACCOUNTS });
+  sendInfo(h, { engine: 'codex', codexAccount: 'default', codexAccountDir: null });
+  openModelMenu(h);
+  assert.ok(menuTitles(h).includes('Account for this chat'));
+  assert.ok(ticked(h).some((t) => t.includes('defaultme@example.com')));
+  assert.ok(findMenuRow(h, '7d 80% · 1h ago'), 'each account carries its limit label');
+
+  click(h, findMenuRow(h, 'workwork@example.com'));
+  assert.deepEqual(
+    plain(h.posted.find((m) => m.type === 'setSessionCodexAccount')),
+    { type: 'setSessionCodexAccount', configDir: '/home/u/.codex-accounts/work' },
+  );
+  h.send({ type: 'chatCodexAccount', account: 'work', accountDir: '/home/u/.codex-accounts/work' });
+  openModelMenu(h);
+  assert.ok(ticked(h).some((t) => t.includes('workwork@example.com')));
+
+  click(h, findMenuRow(h, 'Every chat on work'));
+  assert.deepEqual(
+    plain(h.posted.find((m) => m.type === 'setCodexAccount')),
+    { type: 'setCodexAccount', configDir: '/home/u/.codex-accounts/work' },
+  );
+
+  openModelMenu(h);
+  click(h, findMenuRow(h, 'Log in to another ChatGPT account'));
+  assert.deepEqual(plain(h.posted.filter((m) => m.type === 'addCodexAccount')), [{ type: 'addCodexAccount' }]);
+  assert.ok(!h.posted.some((m) => m.type === 'setSessionGeminiAccount' || m.type === 'addGeminiAccount'));
+});
+
+test('Codex accounts: a chat on Codex never ticks its Google account among the ChatGPT ones', () => {
+  const h = createHarness('codex-accounts-no-borrow');
+  h.send({ type: 'codex', ready: true, installed: true, models: CODEX_MODELS });
+  h.send({ type: 'codexAccounts', accounts: CODEX_ACCOUNTS });
+  sendInfo(h, { engine: 'codex', geminiAccount: 'work', geminiAccountDir: '/home/u/.gemini-accounts/work' });
+  openModelMenu(h);
+  assert.ok(menuTitles(h).includes('Account'), 'no per-chat Codex account known: the server-wide list');
+  assert.ok(ticked(h).some((t) => t.includes('defaultme@example.com')));
+  assert.ok(!ticked(h).some((t) => t.includes('workwork@example.com')));
+});
+
+test('Codex reserve: Off, 50%, 70% and Custom for the chat’s account', () => {
+  const h = createHarness('codex-reserve');
+  h.send({ type: 'codex', ready: true, installed: true, models: CODEX_MODELS });
+  h.send({ type: 'codexAccounts', accounts: CODEX_ACCOUNTS });
+  sendInfo(h, { engine: 'codex', codexAccount: 'default', codexAccountDir: null });
+  openModelMenu(h);
+  assert.ok(menuTitles(h).includes('Reserve on default'), menuTitles(h).join(' | '));
+  const labels = menuLabels(h);
+  for (const choice of ['Off', '50%', '70%', 'Custom…']) assert.ok(labels.includes(choice), labels.join(' | '));
+  assert.ok(ticked(h).includes('Off'), ticked(h).join(' | '));
+  clickItem(h, '70%');
+  assert.deepEqual(
+    plain(h.posted.filter((m) => m.type === 'setCodexAccountReserve')),
+    [{ type: 'setCodexAccountReserve', configDir: null, percent: 70 }],
+  );
+
+  // On "work", whose 30% is none of the fixed choices: Custom says so, and asks the host.
+  h.send({ type: 'chatCodexAccount', account: 'work', accountDir: '/home/u/.codex-accounts/work' });
+  openModelMenu(h);
+  assert.ok(menuTitles(h).includes('Reserve on work'));
+  assert.ok(ticked(h).includes('Custom (30%)…'), ticked(h).join(' | '));
+  assert.ok(!ticked(h).includes('Off'));
+  clickItem(h, 'Custom (30%)…');
+  assert.deepEqual(
+    plain(h.posted.filter((m) => m.type === 'setCodexAccountReserve').at(-1)),
+    { type: 'setCodexAccountReserve', configDir: '/home/u/.codex-accounts/work', custom: true, name: 'work', current: 30 },
+  );
+});
+
+test('Codex reserve: absent on Claude and Gemini chats', () => {
+  const h = createHarness('codex-reserve-elsewhere');
+  h.send({ type: 'models', models: MODELS });
+  h.send({ type: 'codex', ready: true, installed: true, models: CODEX_MODELS });
+  h.send({ type: 'codexAccounts', accounts: CODEX_ACCOUNTS });
+  sendInfo(h, { engine: 'claude', model: 'sonnet' });
+  openModelMenu(h);
+  assert.ok(!menuTitles(h).some((t) => t.startsWith('Reserve')), menuTitles(h).join(' | '));
+});
+
+test('out of Claude everywhere: the notice offers to continue on Codex', () => {
+  const h = createHarness('codex-fallback');
+  h.send(liveEvent({ type: 'status', status: 'error', detail: 'Rate limit reached on every account.', action: 'codex' }));
+  const button = h.document.querySelector('.notice-action');
+  assert.equal(button?.textContent, 'Continue on Codex');
+  click(h, button);
+  assert.deepEqual(plain(h.posted.filter((m) => m.type === 'setEngine')), [{ type: 'setEngine', engine: 'codex' }]);
+  assert.equal(button.disabled, true);
+});
+
+test('an expired Codex login offers to sign in to that Codex account', () => {
+  const h = createHarness('codex-signin-notice');
+  h.send(liveEvent({ type: 'status', status: 'error', detail: 'The Codex login for "work" has expired.', action: 'codexSignin', account: 'work' }));
+  const button = h.document.querySelector('.notice-action');
+  assert.equal(button?.textContent, 'Sign in to Codex "work"');
+  click(h, button);
+  assert.deepEqual(plain(h.posted.filter((m) => m.type === 'addCodexAccount')), [{ type: 'addCodexAccount', account: 'work' }]);
+  assert.ok(!h.posted.some((m) => m.type === 'addAccount'), 'a Codex login is not a Claude one');
+
+  const d = createHarness('codex-signin-notice-default');
+  d.send(liveEvent({ type: 'status', status: 'error', detail: 'Codex is not signed in.', action: 'codexSignin' }));
+  assert.equal(d.document.querySelector('.notice-action')?.textContent, 'Sign in to Codex');
+});
+
+test('a chat moving to Codex says so in the thread', () => {
+  const h = createHarness('codex-engine-move-notice');
+  h.send(liveEvent({ type: 'status', status: 'idle', detail: 'Now on Codex.' }));
+  const notes = [...h.document.querySelectorAll('.engine-move')].map((n: DomNode) => n.textContent);
+  assert.deepEqual(notes, ['Now on Codex.']);
+});
+
+test('empty state: a Codex chat offers the Codex sign-in', () => {
+  const h = createHarness('codex-empty');
+  sendInfo(h, { engine: 'codex' });
+  assert.match(h.document.querySelector('.empty-title').textContent, /Ask Codex/);
+  click(h, h.document.querySelector('.empty-action'));
+  assert.ok(h.posted.some((m) => m.type === 'addCodexAccount'));
+});
+
+test('Codex device-code card: shows the code, copies and opens, and closes once signed in', () => {
+  const h = createHarness('codex-login-card');
+  h.send({
+    type: 'loginPrompt',
+    engine: 'codex',
+    loginId: 'cx-1',
+    name: 'work',
+    url: 'https://auth.openai.com/codex/device',
+    userCode: 'ABCD-1234',
+  });
+  assert.match(h.document.querySelector('.login-title').textContent, /Codex "work"/);
+  assert.equal(h.document.querySelector('.login-code').textContent, 'ABCD-1234');
+  assert.equal(h.document.querySelector('.login-input'), null, 'a device code has nothing to paste back');
+  const button = (label: string) =>
+    [...h.document.querySelectorAll('.login-card button')].find((b: DomNode) => b.textContent === label) as DomNode;
+  click(h, button('Copy code'));
+  click(h, button('Copy link'));
+  click(h, button('Open page'));
+  assert.deepEqual(plain(h.posted.filter((m) => m.type === 'copyText' || m.type === 'openExternal')), [
+    { type: 'copyText', text: 'ABCD-1234' },
+    { type: 'copyText', text: 'https://auth.openai.com/codex/device' },
+    { type: 'openExternal', url: 'https://auth.openai.com/codex/device' },
+  ]);
+
+  // A push where the account is still signed out leaves the card waiting.
+  h.send({ type: 'codexAccounts', accounts: [{ name: 'work', configDir: '/c/work', active: false, signedIn: false }] });
+  assert.ok(h.document.querySelector('.login-code'), 'closed before the sign-in finished');
+  // The push that shows it signed in is the answer.
+  h.send({ type: 'codexAccounts', accounts: [{ name: 'work', configDir: '/c/work', active: true, signedIn: true, email: 'work@example.com' }] });
+  assert.equal(h.document.querySelector('.login-code'), null);
+  assert.match(h.document.querySelector('.login-card').textContent, /Signed in to Codex as work@example.com/);
+});
+
+test('Codex device-code card: cancelling tells the host which engine to stop', () => {
+  const h = createHarness('codex-login-cancel');
+  h.send({ type: 'loginPrompt', engine: 'codex', loginId: 'cx-2', name: 'default', url: 'https://auth.openai.com/codex/device', userCode: 'WXYZ-9876' });
+  const cancel = [...h.document.querySelectorAll('.login-card button')].find((b: DomNode) => b.textContent === 'Cancel') as DomNode;
+  click(h, cancel);
+  assert.deepEqual(plain(h.posted.find((m) => m.type === 'loginCancel')), { type: 'loginCancel', loginId: 'cx-2', engine: 'codex' });
+  assert.equal(h.document.querySelector('.login-card'), null);
+});
+
 // ---------------------------------------------------------------------------
 // /mcp: the chat's MCP servers, in a sheet instead of Claude Code's one line
 // ---------------------------------------------------------------------------

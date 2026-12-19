@@ -5,6 +5,17 @@
 // ring that compacts the conversation on click.
 (function () {
   const vscode = acquireVsCodeApi();
+
+  /** What a chat can run on, and how each is named on screen. */
+  const ENGINE_NAMES = { claude: 'Claude', gemini: 'Gemini', codex: 'Codex' };
+  /** The engines past Claude, in the order the engine menu lists them. */
+  const OTHER_ENGINES = ['gemini', 'codex'];
+  /** The message that starts a sign-in to each engine. */
+  const ADD_ACCOUNT_MESSAGE = { claude: 'addAccount', gemini: 'addGeminiAccount', codex: 'addCodexAccount' };
+  /** An engine name from the server; anything unknown (or absent, from an older one) is Claude. */
+  function normEngine(value) {
+    return value === 'gemini' || value === 'codex' ? value : 'claude';
+  }
   const sessionId = document.body.dataset.sessionId;
   vscode.setState({ sessionId });
 
@@ -1294,9 +1305,8 @@
    */
   function renderEmptyState() {
     if (threadEl.childElementCount) return;
-    const isGemini = chatEngine === 'gemini';
     const box = el('div', 'empty-state');
-    box.appendChild(el('div', 'empty-title', `Ask ${isGemini ? 'Gemini' : 'Claude'} anything about this folder.`));
+    box.appendChild(el('div', 'empty-title', `Ask ${ENGINE_NAMES[chatEngine]} anything about this folder.`));
     box.appendChild(
       el(
         'div',
@@ -1308,10 +1318,14 @@
     const signIn = el(
       'button',
       'empty-action',
-      isGemini ? 'Not signed in to Gemini? Add a Google account' : 'Not signed in to Claude? Add an account',
+      chatEngine === 'gemini'
+        ? 'Not signed in to Gemini? Add a Google account'
+        : chatEngine === 'codex'
+          ? 'Not signed in to Codex? Add a ChatGPT account'
+          : 'Not signed in to Claude? Add an account',
     );
     signIn.addEventListener('click', () =>
-      vscode.postMessage({ type: isGemini ? 'addGeminiAccount' : 'addAccount' }),
+      vscode.postMessage({ type: ADD_ACCOUNT_MESSAGE[chatEngine] }),
     );
     box.appendChild(signIn);
     threadEl.appendChild(box);
@@ -1688,7 +1702,7 @@
           settleThinking();
           setRunning(false);
           // A chat moving between engines is said in the thread, where the answers change voice.
-          if (event.status !== 'error' && /^(Now|Back) on (Claude|Gemini)\b/.test(event.detail || '')) {
+          if (event.status !== 'error' && /^(Now|Back) on (Claude|Gemini|Codex)\b/.test(event.detail || '')) {
             threadEl.appendChild(el('div', 'meta engine-move', event.detail));
           }
           if (event.status === 'error') {
@@ -1705,11 +1719,20 @@
               });
               notice.appendChild(button);
             }
-            // Out of Claude everywhere, with Antigravity signed in: offered, never done for you.
-            // Out of Claude everywhere (or of Gemini, with a Claude account free): offered, never done for you.
-            if (event.action === 'gemini' || event.action === 'claude') {
+            // A Codex login that lapsed: the same one click, on the Codex account.
+            if (event.action === 'codexSignin') {
+              const button = el('button', 'notice-action',
+                event.account ? `Sign in to Codex "${event.account}"` : 'Sign in to Codex');
+              button.addEventListener('click', () => {
+                button.disabled = true;
+                vscode.postMessage({ type: 'addCodexAccount', account: event.account ?? null });
+              });
+              notice.appendChild(button);
+            }
+            // Out of one engine everywhere, with another signed in: offered, never done for you.
+            if (event.action === 'gemini' || event.action === 'claude' || event.action === 'codex') {
               const target = event.action;
-              const button = el('button', 'notice-action', target === 'gemini' ? 'Continue on Gemini' : 'Continue on Claude');
+              const button = el('button', 'notice-action', `Continue on ${ENGINE_NAMES[target]}`);
               button.addEventListener('click', () => {
                 button.disabled = true;
                 vscode.postMessage({ type: 'setEngine', engine: target });
@@ -1755,41 +1778,50 @@
   // ---------- dynamic model / effort options (from the SDK, never hardcoded) --
 
   const ALL_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+  /** The fixed reserve choices beside Custom; 0 is Off. */
+  const RESERVE_CHOICES = [0, 50, 70];
   let modelInfos = [];
-  /** What runs this chat: 'claude' or 'gemini' (Antigravity). */
+  /** What runs this chat: 'claude', 'gemini' (Antigravity) or 'codex' (OpenAI Codex). */
   let chatEngine = 'claude';
-  /** Antigravity is signed in on the server, so a chat may move to Gemini. */
-  let geminiReady = false;
-  /** Antigravity binary is installed on the server (even if not signed in yet). */
-  let geminiInstalled = false;
-  /** Tightest quota summary for the active Gemini account (e.g. "7d 100% left"). */
-  let geminiQuotaLabel = '';
-  let geminiExhausted = false;
-  /** Gemini models as Antigravity lists them: [{ value, displayName }]. */
-  let geminiModels = [];
+  /**
+   * The engines other than Claude, as the server reports them. Each: signed in
+   * (`ready`, so a chat may move there), installed (even if not signed in),
+   * the tightest limit of its active account (`quotaLabel`, e.g. "7d 100% left"
+   * or "5h 21%") and whether that is used up, its models
+   * ([{ value, displayName, effortLevels }]), its accounts (null when an older
+   * server does not list them) and the account this chat runs on there
+   * (`{ name, dir }`, null when the server does not say).
+   */
+  const engines = {
+    gemini: { ready: false, installed: false, quotaLabel: '', exhausted: false, models: [], accounts: null, chatAccount: null },
+    codex: { ready: false, installed: false, quotaLabel: '', exhausted: false, models: [], accounts: null, chatAccount: null },
+  };
   let currentModel = '';
   /** What the SDK says is answering, which the preference does not decide. */
   let activeModel = '';
   let currentEffort = '';
   let accountInfos = [];
-  /** Gemini accounts from server, or null when older server lacks listGeminiAccounts. */
-  let geminiAccountInfos = null;
   /**
    * The account this chat runs on, as the server says: `{ name, dir }`, dir
    * null for the default. Null when the server does not say (older than
    * per-chat accounts), and the menu then keeps the server-wide switch.
    */
   let chatAccount = null;
-  let chatGeminiAccount = null;
   function setChatAccount(info) {
     chatAccount = info && typeof info.account === 'string'
       ? { name: info.account, dir: info.accountDir ?? null }
       : null;
   }
-  /** The Google account this chat runs on, from session info (`geminiAccount`); null when the server does not say. */
-  function setChatGeminiAccount(info) {
-    chatGeminiAccount = info && typeof info.geminiAccount === 'string'
+  /**
+   * The Google and ChatGPT accounts this chat runs on, from session info
+   * (`geminiAccount`, `codexAccount`); null when the server does not say.
+   */
+  function setEngineAccounts(info) {
+    engines.gemini.chatAccount = info && typeof info.geminiAccount === 'string'
       ? { name: info.geminiAccount, dir: info.geminiAccountDir ?? null }
+      : null;
+    engines.codex.chatAccount = info && typeof info.codexAccount === 'string'
+      ? { name: info.codexAccount, dir: info.codexAccountDir ?? null }
       : null;
   }
 
@@ -1813,9 +1845,10 @@
   });
 
   function modelLabel(value) {
-    if (chatEngine === 'gemini') {
-      const find = (v) => geminiModels.find((m) => m.value === v);
-      if (!value) return activeModel ? (find(activeModel)?.displayName || activeModel) : 'Gemini';
+    if (chatEngine !== 'claude') {
+      const list = engines[chatEngine].models;
+      const find = (v) => list.find((m) => m.value === v);
+      if (!value) return activeModel ? (find(activeModel)?.displayName || activeModel) : ENGINE_NAMES[chatEngine];
       return find(value)?.displayName || value;
     }
     if (!value) {
@@ -1840,11 +1873,12 @@
 
   /** Effort levels the selected model supports; empty when the model has none (e.g. Gemini Orchestrator). */
   function effortLevels() {
-    if (chatEngine === 'gemini') {
-      const effective = currentModel || activeModel || (geminiModels[0] && geminiModels[0].value) || '';
-      const info = geminiModels.find((m) => m.value === effective);
+    if (chatEngine !== 'claude') {
+      const list = engines[chatEngine].models;
+      const effective = currentModel || activeModel || (list[0] && list[0].value) || '';
+      const info = list.find((m) => m.value === effective);
       if (info && Array.isArray(info.effortLevels)) return info.effortLevels;
-      return geminiModels.some((m) => Array.isArray(m.effortLevels)) ? ['low', 'medium', 'high', 'xhigh'] : [];
+      return list.some((m) => Array.isArray(m.effortLevels)) ? ['low', 'medium', 'high', 'xhigh'] : [];
     }
     const info = modelInfos.find((m) => m.value === currentModel);
     return info && Array.isArray(info.effortLevels) && info.effortLevels.length
@@ -1861,7 +1895,7 @@
       modelPillLabel.appendChild(el('span', 'pill-effort', ` · ${currentEffort}`));
     }
     modelPill.title =
-      chatEngine === 'gemini' && effortLevels().length === 0 && !currentEffort
+      chatEngine !== 'claude' && effortLevels().length === 0 && !currentEffort
         ? `Model: ${modelLabel(currentModel)}`
         : `Model: ${modelLabel(currentModel)} — Effort: ${currentEffort || 'default'}`;
   }
@@ -1877,9 +1911,17 @@
     return btn;
   }
 
-  /** Engine choice, offered once Antigravity is installed/signed in (or the chat is already on it). */
+  /**
+   * Engine choice, offered once Antigravity or Codex is installed/signed in (or
+   * the chat is already on one). Each engine past Claude is listed only when
+   * it is there: installed but signed out, it offers the sign-in instead.
+   */
   function renderEngineSection() {
-    if (!geminiReady && !geminiInstalled && chatEngine !== 'gemini') return;
+    const shown = OTHER_ENGINES.filter((name) => {
+      const engine = engines[name];
+      return engine.ready || engine.installed || chatEngine === name;
+    });
+    if (shown.length === 0) return;
     modelMenu.appendChild(el('div', 'menu-title', 'Engine'));
     modelMenu.appendChild(
       menuChoice('Claude', chatEngine === 'claude', () => {
@@ -1887,33 +1929,54 @@
         if (chatEngine !== 'claude') vscode.postMessage({ type: 'setEngine', engine: 'claude' });
       }),
     );
-    if (!geminiReady && chatEngine !== 'gemini') {
-      const item = menuChoice('Gemini — not signed in', false, () => {
+    for (const name of shown) {
+      const engine = engines[name];
+      if (!engine.ready && chatEngine !== name) {
+        const item = menuChoice(`${ENGINE_NAMES[name]} — not signed in`, false, () => {
+          modelMenu.hidden = true;
+          vscode.postMessage({ type: ADD_ACCOUNT_MESSAGE[name] });
+        });
+        item.classList.add('account-unauthed');
+        item.appendChild(el('span', 'account-usage', 'Sign in…'));
+        modelMenu.appendChild(item);
+        continue;
+      }
+      const label = engine.quotaLabel ? `${ENGINE_NAMES[name]} · ${engine.quotaLabel}` : ENGINE_NAMES[name];
+      const item = menuChoice(label, chatEngine === name, () => {
         modelMenu.hidden = true;
-        vscode.postMessage({ type: 'addGeminiAccount' });
+        if (chatEngine !== name) vscode.postMessage({ type: 'setEngine', engine: name });
       });
-      item.classList.add('account-unauthed');
-      item.appendChild(el('span', 'account-usage', 'Sign in…'));
+      if (engine.exhausted) item.classList.add('quota-exhausted');
       modelMenu.appendChild(item);
-      return;
     }
-    const geminiLabel = geminiQuotaLabel ? `Gemini · ${geminiQuotaLabel}` : 'Gemini';
-    const geminiItem = menuChoice(geminiLabel, chatEngine === 'gemini', () => {
-      modelMenu.hidden = true;
-      if (chatEngine !== 'gemini') vscode.postMessage({ type: 'setEngine', engine: 'gemini' });
-    });
-    if (geminiExhausted) geminiItem.classList.add('quota-exhausted');
-    modelMenu.appendChild(geminiItem);
   }
 
-  /** On Gemini: base models, their thinking levels (when supported), and Gemini accounts. */
-  function renderGeminiModels() {
+  /** What each engine's account section says and sends. */
+  const ENGINE_ACCOUNTS = {
+    gemini: {
+      setSession: 'setSessionGeminiAccount',
+      setAll: 'setGeminiAccount',
+      addAnotherLabel: 'Log in to another Google account…',
+      addFirstLabel: 'Sign in to Gemini…',
+    },
+    codex: {
+      setSession: 'setSessionCodexAccount',
+      setAll: 'setCodexAccount',
+      addAnotherLabel: 'Log in to another ChatGPT account…',
+      addFirstLabel: 'Sign in to Codex…',
+    },
+  };
+
+  /** On Gemini or Codex: its models, their thinking levels (when supported), and its accounts. */
+  function renderEngineModels(name) {
+    const engine = engines[name];
+    const list = engine.models;
     modelMenu.appendChild(el('div', 'menu-title', 'Model'));
-    const activeLabel = activeModel ? (geminiModels.find((m) => m.value === activeModel)?.displayName || activeModel) : '';
+    const activeLabel = activeModel ? (list.find((m) => m.value === activeModel)?.displayName || activeModel) : '';
     const models = [
       { value: '', label: activeLabel && !currentModel ? `default (${activeLabel})` : 'default' },
     ].concat(
-      geminiModels.map((m) => ({ value: m.value, label: m.displayName || m.value })),
+      list.map((m) => ({ value: m.value, label: m.displayName || m.value })),
     );
     if (currentModel && !models.some((m) => m.value === currentModel)) {
       models.push({ value: currentModel, label: currentModel });
@@ -1947,24 +2010,60 @@
         );
       }
     }
-    if (geminiAccountInfos !== null) {
+    if (engine.accounts !== null) {
+      const words = ENGINE_ACCOUNTS[name];
       renderAccountSection({
-        accounts: geminiAccountInfos,
-        chatAcc: chatGeminiAccount,
+        accounts: engine.accounts,
+        chatAcc: engine.chatAccount,
         showEmail: true,
         onSetSession: (account) => {
-          vscode.postMessage({ type: 'setSessionGeminiAccount', configDir: account.configDir });
-          chatGeminiAccount = { name: account.name, dir: account.configDir ?? null };
+          vscode.postMessage({ type: words.setSession, configDir: account.configDir });
+          engine.chatAccount = { name: account.name, dir: account.configDir ?? null };
         },
-        onSetAll: (configDir) => vscode.postMessage({ type: 'setGeminiAccount', configDir }),
-        onAdd: (name) => vscode.postMessage({ type: 'addGeminiAccount', ...(name ? { account: name } : {}) }),
-        addAnotherLabel: 'Log in to another Google account…',
-        addFirstLabel: 'Sign in to Gemini…',
+        onSetAll: (configDir) => vscode.postMessage({ type: words.setAll, configDir }),
+        onAdd: (account) => vscode.postMessage({ type: ADD_ACCOUNT_MESSAGE[name], ...(account ? { account } : {}) }),
+        addAnotherLabel: words.addAnotherLabel,
+        addFirstLabel: words.addFirstLabel,
       });
+      if (name === 'codex') renderReserveSection(engine);
     }
   }
 
-  /** Shared Account section renderer for both Claude and Gemini accounts. */
+  /**
+   * How much of the chat's Codex account to keep unused: Off, 50 %, 70 %, or a
+   * custom 1-90 % the host asks for. Per account, as Claude's reserve is: it is
+   * set on the account this chat runs on (or the active one when the server
+   * does not say), and moving the chat shows the next account's.
+   */
+  function renderReserveSection(engine) {
+    const accounts = engine.accounts || [];
+    const account = engine.chatAccount
+      ? accounts.find((a) => (a.configDir ?? null) === engine.chatAccount.dir)
+      : accounts.find((a) => a.active);
+    if (!account || account.signedIn === false) return;
+    const current = typeof account.reservePercent === 'number' ? account.reservePercent : 0;
+    modelMenu.appendChild(el('div', 'menu-title', `Reserve on ${account.name}`));
+    const set = (extra) => {
+      modelMenu.hidden = true;
+      vscode.postMessage({ type: 'setCodexAccountReserve', configDir: account.configDir ?? null, ...extra });
+    };
+    for (const choice of RESERVE_CHOICES) {
+      modelMenu.appendChild(
+        menuChoice(choice === 0 ? 'Off' : `${choice}%`, current === choice, () => {
+          if (current !== choice) set({ percent: choice });
+          else modelMenu.hidden = true;
+        }),
+      );
+    }
+    const custom = current > 0 && !RESERVE_CHOICES.includes(current);
+    modelMenu.appendChild(
+      menuChoice(custom ? `Custom (${current}%)…` : 'Custom…', custom, () =>
+        set({ custom: true, name: account.name, current }),
+      ),
+    );
+  }
+
+  /** Shared Account section renderer for Claude, Gemini and Codex accounts. */
   function renderAccountSection(cfg) {
     const { accounts, chatAcc, showEmail, onSetSession, onSetAll, onAdd, addAnotherLabel, addFirstLabel } = cfg;
     modelMenu.appendChild(el('div', 'menu-title', chatAcc ? 'Account for this chat' : 'Account'));
@@ -2023,8 +2122,8 @@
   function renderModelMenu() {
     modelMenu.replaceChildren();
     renderEngineSection();
-    if (chatEngine === 'gemini') {
-      renderGeminiModels();
+    if (chatEngine !== 'claude') {
+      renderEngineModels(chatEngine);
       return;
     }
     modelMenu.appendChild(el('div', 'menu-title', 'Model'));
@@ -2307,6 +2406,10 @@
   let loginCard = null;
   function showLoginPrompt(msg) {
     dismissLoginPrompt();
+    if (msg.engine === 'codex') {
+      showCodexLoginPrompt(msg);
+      return;
+    }
     const isGemini = msg.engine === 'gemini';
     const card = el('div', 'login-card');
     card.appendChild(el('div', 'login-title', `Finish signing in to ${isGemini ? 'Gemini ' : ''}"${msg.name}"`));
@@ -2374,6 +2477,70 @@
     threadEl.appendChild(card);
     card.scrollIntoView({ block: 'nearest' });
     input.focus();
+  }
+
+  /**
+   * Codex signs in with a device code: open the page, sign in with ChatGPT,
+   * type the code shown here. There is nothing to paste back, so the card
+   * waits for the codexAccounts push that shows the account signed in.
+   */
+  function showCodexLoginPrompt(msg) {
+    const card = el('div', 'login-card codex-login');
+    card.appendChild(el('div', 'login-title', `Sign in to Codex "${msg.name}"`));
+    card.appendChild(el('div', 'login-hint', 'Open the page, sign in with your ChatGPT account, and enter this code:'));
+
+    const codeRow = el('div', 'login-row');
+    const code = el('code', 'login-code', msg.userCode || '');
+    code.title = 'The one-time code to enter on the page';
+    const copyCode = el('button', 'login-cancel login-copy', 'Copy code');
+    copyCode.addEventListener('click', () => {
+      vscode.postMessage({ type: 'copyText', text: msg.userCode || '' });
+      status.textContent = 'Code copied. Waiting for the sign-in…';
+    });
+    codeRow.appendChild(code);
+    codeRow.appendChild(copyCode);
+    card.appendChild(codeRow);
+
+    const urlRow = el('div', 'login-row login-url-row');
+    const url = el('span', 'login-url', msg.url);
+    url.title = msg.url;
+    const open = el('button', 'login-submit login-open', 'Open page');
+    open.addEventListener('click', () => vscode.postMessage({ type: 'openExternal', url: msg.url }));
+    const copyUrl = el('button', 'login-cancel login-copy', 'Copy link');
+    copyUrl.addEventListener('click', () => vscode.postMessage({ type: 'copyText', text: msg.url }));
+    const cancel = el('button', 'login-cancel', 'Cancel');
+    cancel.addEventListener('click', () => {
+      vscode.postMessage({ type: 'loginCancel', loginId: msg.loginId, engine: 'codex' });
+      dismissLoginPrompt();
+    });
+    urlRow.appendChild(url);
+    urlRow.appendChild(open);
+    urlRow.appendChild(copyUrl);
+    urlRow.appendChild(cancel);
+    card.appendChild(urlRow);
+
+    const status = el('div', 'login-status', 'Waiting for the sign-in…');
+    card.appendChild(status);
+
+    loginCard = { card, status, engine: 'codex', name: msg.name };
+    threadEl.appendChild(card);
+    card.scrollIntoView({ block: 'nearest' });
+    open.focus();
+  }
+
+  /** A codexAccounts push that shows the account being signed in now signed in closes its card. */
+  function noticeCodexSignIn(accounts) {
+    if (!loginCard || loginCard.engine !== 'codex') return;
+    const done = accounts.find((a) => a.name === loginCard.name && a.signedIn !== false && !a.loginExpired);
+    if (!done) return;
+    const who = done.email ? ` as ${done.email}` : '';
+    loginCard.card.replaceChildren(el('div', 'login-title', `Signed in to Codex${who}.`));
+    // Done: later pushes have nothing more to say to this card.
+    loginCard.engine = 'done';
+    const finished = loginCard;
+    setTimeout(() => {
+      if (loginCard === finished) dismissLoginPrompt();
+    }, 6000);
   }
 
   function dismissLoginPrompt() {
@@ -2778,7 +2945,7 @@
   }
 
   function showLoginResult(msg) {
-    if (!loginCard) return;
+    if (!loginCard || !loginCard.input) return;
     if (msg.ok) {
       loginCard.card.replaceChildren(
         el('div', 'login-title', 'Signed in — this account is now active.'),
@@ -2906,10 +3073,10 @@
           currentModel = msg.info.model || '';
           activeModel = msg.info.activeModel || '';
           currentEffort = msg.info.effort || '';
-          chatEngine = msg.info.engine === 'gemini' ? 'gemini' : 'claude';
+          chatEngine = normEngine(msg.info.engine);
           if (typeof msg.info.imageCount === 'number') conversationImages = msg.info.imageCount;
           setChatAccount(msg.info);
-          setChatGeminiAccount(msg.info);
+          setEngineAccounts(msg.info);
           renderPill();
         }
         // Nothing at all in this session: say something rather than showing a
@@ -2988,21 +3155,28 @@
         if (!modelMenu.hidden) renderModelMenu();
         break;
       case 'geminiAccounts':
-        geminiAccountInfos = Array.isArray(msg.accounts) ? msg.accounts : [];
+      case 'codexAccounts': {
+        const name = msg.type === 'codexAccounts' ? 'codex' : 'gemini';
+        engines[name].accounts = Array.isArray(msg.accounts) ? msg.accounts : [];
+        if (name === 'codex') noticeCodexSignIn(engines.codex.accounts);
         if (!modelMenu.hidden) renderModelMenu();
         break;
+      }
       case 'gemini':
-        geminiReady = msg.ready === true;
-        geminiInstalled = msg.installed === true || geminiReady;
-        geminiQuotaLabel = typeof msg.quotaLabel === 'string' ? msg.quotaLabel : '';
-        geminiExhausted = msg.exhausted === true;
-        geminiModels = Array.isArray(msg.models) ? msg.models : [];
+      case 'codex': {
+        const engine = engines[msg.type];
+        engine.ready = msg.ready === true;
+        engine.installed = msg.installed === true || engine.ready;
+        engine.quotaLabel = typeof msg.quotaLabel === 'string' ? msg.quotaLabel : '';
+        engine.exhausted = msg.exhausted === true;
+        engine.models = Array.isArray(msg.models) ? msg.models : [];
         renderPill();
         if (!modelMenu.hidden) renderModelMenu();
         break;
+      }
       case 'chatEngine': {
         // The model menu and pill change with the engine or when options change elsewhere.
-        const engine = msg.engine === 'gemini' ? 'gemini' : 'claude';
+        const engine = normEngine(msg.engine);
         const nextModel = msg.model || '';
         const nextActive = msg.activeModel || '';
         const nextEffort = msg.effort || '';
@@ -3022,9 +3196,14 @@
         if (!modelMenu.hidden) renderModelMenu();
         break;
       case 'chatGeminiAccount':
-        setChatGeminiAccount({ geminiAccount: msg.account, geminiAccountDir: msg.accountDir });
+      case 'chatCodexAccount': {
+        const name = msg.type === 'chatCodexAccount' ? 'codex' : 'gemini';
+        engines[name].chatAccount = typeof msg.account === 'string'
+          ? { name: msg.account, dir: msg.accountDir ?? null }
+          : null;
         if (!modelMenu.hidden) renderModelMenu();
         break;
+      }
       case 'branch':
         renderBranch(msg.name, msg.worktree, msg.path, msg.places);
         break;

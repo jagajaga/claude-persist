@@ -1,4 +1,4 @@
-import type { GeminiQuota, RateLimitWindowKind } from '@claude-persist/shared';
+import type { CodexLimit, GeminiQuota, RateLimitWindowKind } from '@claude-persist/shared';
 
 /**
  * No `vscode` import here — this module is unit tested directly (see
@@ -319,6 +319,67 @@ export function formatGeminiAccountUsage(
   isActive: boolean,
 ): string | null {
   const label = formatGeminiQuotaCompact(reading?.quotas);
+  if (!label || !reading) return null;
+  return isActive ? label : `${label} · ${formatAge(reading.at, now)}`;
+}
+
+/**
+ * "five_hour" -> "5h", "weekly" -> "7d", "minutes_90" -> "90m": Codex's window
+ * ids in the same short form as Claude's and Gemini's labels.
+ */
+export function codexWindowLabel(window: string): string {
+  const w = window.trim().toLowerCase();
+  if (w === 'five_hour') return '5h';
+  if (w === 'weekly' || w === 'seven_day') return '7d';
+  const minutes = /^minutes_(\d+)$/.exec(w);
+  if (minutes) {
+    const n = Number(minutes[1]);
+    if (n > 0 && n % 1440 === 0) return `${n / 1440}d`;
+    if (n > 0 && n % 60 === 0) return `${n / 60}h`;
+    return `${n}m`;
+  }
+  return window.trim() || 'limit';
+}
+
+/** The Codex window nearest its limit (most used; a tie goes to the one resetting first), or null. */
+export function tightestCodexLimit(limits: ReadonlyArray<CodexLimit> | null | undefined): CodexLimit | null {
+  if (!limits || limits.length === 0) return null;
+  let best: CodexLimit | null = null;
+  for (const limit of limits) {
+    if (typeof limit.usedPercent !== 'number' || !Number.isFinite(limit.usedPercent)) continue;
+    if (
+      !best ||
+      limit.usedPercent > best.usedPercent ||
+      (limit.usedPercent === best.usedPercent && resetsSooner(limit.resetsAt, best.resetsAt))
+    ) {
+      best = limit;
+    }
+  }
+  return best;
+}
+
+const clampPercent = (n: number): number => Math.round(Math.max(0, Math.min(100, n)));
+
+/** "5h 21%", "7d 80%": the tightest Codex window and how much of it is used, as Claude's limits read. */
+export function formatCodexLimitCompact(limits: ReadonlyArray<CodexLimit> | null | undefined): string | null {
+  const limit = tightestCodexLimit(limits);
+  if (!limit) return null;
+  return `${codexWindowLabel(limit.window)} ${clampPercent(limit.usedPercent)}%`;
+}
+
+/** True when a Codex window is used up. */
+export function isCodexLimitExhausted(limits: ReadonlyArray<CodexLimit> | null | undefined): boolean {
+  const limit = tightestCodexLimit(limits);
+  return !!limit && clampPercent(limit.usedPercent) >= 100;
+}
+
+/** Short limit label beside a Codex account in the picker, carrying its age when not the active one. */
+export function formatCodexAccountUsage(
+  reading: { limits: CodexLimit[]; at: number } | null | undefined,
+  now: number,
+  isActive: boolean,
+): string | null {
+  const label = formatCodexLimitCompact(reading?.limits);
   if (!label || !reading) return null;
   return isActive ? label : `${label} · ${formatAge(reading.at, now)}`;
 }

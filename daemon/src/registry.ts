@@ -39,6 +39,11 @@ export interface SessionMeta {
    * ~/.gemini). Absent: whichever Gemini account is the default for new chats.
    */
   geminiAccount?: string | null;
+  /**
+   * The Codex account this chat runs on, as a CODEX_HOME (null: the default
+   * ~/.codex). Absent: whichever Codex account is the default for new chats.
+   */
+  codexAccount?: string | null;
   /** The Gemini model chosen for this chat; absent is Antigravity's default. */
   geminiModel?: string;
   /** The Gemini thinking level chosen for this chat; absent is the model's default. */
@@ -222,6 +227,7 @@ export class Registry {
     if (source.geminiEffort) meta.geminiEffort = source.geminiEffort;
     // agy keeps its conversations per account: the fork branches it where it lives.
     if (source.geminiAccount !== undefined) meta.geminiAccount = source.geminiAccount;
+    if (source.codexAccount !== undefined) meta.codexAccount = source.codexAccount;
     // The log is copied as is, so its positions mean the same in the fork.
     if (source.engineSeen) meta.engineSeen = { ...source.engineSeen };
     if (source.clearedAt !== undefined) meta.clearedAt = source.clearedAt;

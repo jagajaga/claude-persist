@@ -314,3 +314,47 @@ export function geminiPanel(configPath: string): McpPanel {
       'Servers copied from Claude use Claude’s sign-in: sign in from a Claude chat’s /mcp.',
   );
 }
+
+/**
+ * A Codex chat's MCP servers: the ones its threads are given (Claude's
+ * user-scope servers and its task board), with the startup state Codex last
+ * reported for each while it runs the chat. Codex owns their connections, so
+ * there is no sign-in or switch here.
+ */
+export function codexPanel(
+  servers: Record<string, unknown>,
+  status?: ReadonlyMap<string, { status: string; error?: string }>,
+): McpPanel {
+  const rows: McpServerRow[] = Object.entries(servers).map(([name, raw]) => {
+    const c = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+    const url = str(c.url);
+    const live = status?.get(name);
+    const state: McpStatus =
+      c.enabled === false
+        ? 'disabled'
+        : live?.status === 'ready'
+          ? 'connected'
+          : live?.status === 'failed'
+            ? 'failed'
+            : live?.status === 'starting'
+              ? 'pending'
+              : 'configured';
+    const target = targetOf(url ? { url } : c);
+    return {
+      name,
+      status: state,
+      transport: url ? 'http' : 'stdio',
+      ...(target ? { target } : {}),
+      ...(state === 'failed' && live?.error ? { error: live.error } : {}),
+      canSignIn: false,
+      canSignOut: false,
+      canReconnect: false,
+      canToggle: false,
+    };
+  });
+  return panel(
+    'codex',
+    sortRows(rows),
+    'Codex runs these itself. Servers copied from Claude use Claude’s sign-in: sign in from a Claude chat’s /mcp.',
+  );
+}

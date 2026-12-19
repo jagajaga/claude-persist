@@ -1,0 +1,1046 @@
+// Runs a chat's turns on OpenAI's Codex (`codex app-server`).
+//
+// The chat itself -- its event log, permissions, status, parking for limits
+// and restarts -- stays in DaemonSession, as for Gemini. This is only the seam
+// where a Claude chat would have its SDK query: one long-lived app-server per
+// active Codex chat, started in the chat's folder under the chat's Codex
+// account (CODEX_HOME), its thread resumed from meta.codexThreadId, and what
+// Codex streams turned into the same ChatEvents a Claude turn produces.
+//
+// Codex speaks JSON-RPC over stdio (newline-delimited, as ACP is), so the
+// connection is AcpConnection's. The protocol is Codex's own: threads and
+// turns, typed thread items, and approvals it asks of us as server requests.
+import type { ChatEvent, CodexLimit, EffortLevel, EngineModel } from '@claude-persist/shared';
+import type { SessionMeta } from './registry.js';
+import { AcpConnection, AcpError } from './acp.js';
+import type { CodexCommand } from './codexCommand.js';
+import { BOARD_INSTRUCTIONS, BOARD_SERVER } from './boardMcp.js';
+import { codexThreadConfig } from './codexSetup.js';
+import { codexItemResult, codexItemTools, planAsTodos, type CodexShownTool } from './codexTools.js';
+import type { GeminiToolActivity, GeminiToolActivityItem } from './geminiRunner.js';
+
+/** A Codex chat nobody has written to for this long gives its app-server back. */
+export const CODEX_IDLE_MS = 20 * 60_000;
+
+/** One part of a message to Codex (its UserInput). */
+export type CodexInput =
+  | { type: 'text'; text: string; text_elements: never[] }
+  | { type: 'image'; url: string }
+  | { type: 'localImage'; path: string };
+
+/** How a turn on Codex ended, for the session to record. */
+export interface CodexTurnEnd {
+  /** 'cancelled' when interrupted; 'compacted' for a /compact. */
+  stopReason: 'end_turn' | 'cancelled' | 'compacted';
+  /** The last thing the model said this turn, for the result's summary. */
+  text: string;
+  /** Context in use after the turn. */
+  contextTokens?: number;
+  contextWindow?: number;
+  /** Tokens this turn consumed, not counting cached reads. */
+  turnTokens?: number;
+}
+
+/** What a failure means for the chat: wait out a limit, move off a dead login, ask again later, or say so. */
+export type CodexFailureKind = 'limit' | 'auth' | 'overload' | 'other';
+
+export interface CodexTurnFailure {
+  message: string;
+  kind: CodexFailureKind;
+  /** When the used-up window comes back (epoch ms), as Codex last reported it; null when it has not said. */
+  resetAt?: number | null;
+  /** Codex failed before a thread was up, so the model never saw the message. */
+  opening?: boolean;
+}
+
+export type CodexToolActivity = GeminiToolActivity;
+export type CodexToolActivityItem = GeminiToolActivityItem;
+
+/** A question Codex asks the person (`item/tool/requestUserInput`), as a question card shows it. */
+export interface CodexQuestion {
+  question: string;
+  header: string;
+  multiSelect?: boolean;
+  options: Array<{ label: string; description?: string }>;
+}
+
+/** What the runner needs from the chat it runs. */
+export interface CodexHost {
+  readonly meta: SessionMeta;
+  workingDirectory(): string;
+  /** The MCP servers this chat's threads get (Claude's user servers and its task board), as Codex config. */
+  mcpServers?(): Record<string, unknown>;
+  append(event: ChatEvent): void;
+  delta(text: string): void;
+  thinkingDelta(text: string): void;
+  metaChanged(): void;
+  /** Codex named the thread. */
+  retitle(title: string): void;
+  /** May this tool run? Asks the person unless the chat's permissions say. */
+  askPermission(toolName: string, input: Record<string, unknown>): Promise<boolean>;
+  /** Put Codex's questions to the person; answers keyed by question text, null when dismissed. */
+  askQuestions?(questions: CodexQuestion[]): Promise<Record<string, string> | null>;
+  /** Anything still waiting for an answer is moot: answer it no. */
+  cancelPermissions(): void;
+  /** Codex said something: the turn is alive (for the stall watchdog). */
+  touch(): void;
+  /** A subagent or command started or finished. */
+  toolActivity?(update: CodexToolActivity): void;
+  /** All live tool activities ended (turn ended, stopped, or Codex exited). */
+  toolsCleared?(): void;
+  /** Codex's thread could not be reopened (or, for a fork, branched); a new one is starting. */
+  contextLost(previousId: string, why: 'reopen' | 'fork'): void;
+  turnEnded(end: CodexTurnEnd): void;
+  turnFailed(failure: CodexTurnFailure): void;
+  /** The models `model/list` offered. */
+  models?(models: EngineModel[]): void;
+  /** Codex reported the account's usage windows (`account/rateLimits/updated`). */
+  rateLimits?(limits: CodexLimit[]): void;
+  log(message: string): void;
+}
+
+type Json = Record<string, unknown>;
+
+function str(v: unknown): string | undefined {
+  return typeof v === 'string' && v ? v : undefined;
+}
+
+function obj(v: unknown): Json | undefined {
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Json) : undefined;
+}
+
+function num(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+}
+
+// ---------------------------------------------------------------- permissions
+
+export type CodexApprovalPolicy = 'never' | 'on-request' | 'untrusted';
+export type CodexSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
+
+/**
+ * How a chat's permission mode runs on Codex. Bypass runs unsandboxed and is
+ * never asked about; plan is a read-only sandbox; default and acceptEdits work
+ * in the folder and ask (on-request) for anything past it, the asking routed
+ * to the person by codexApprovalRoute.
+ */
+export function codexPolicy(
+  mode: SessionMeta['permissionMode'],
+  autoApprove?: boolean,
+): { approvalPolicy: CodexApprovalPolicy; sandbox: CodexSandboxMode; sandboxPolicy: Json } {
+  if (autoApprove || mode === 'bypassPermissions') {
+    return { approvalPolicy: 'never', sandbox: 'danger-full-access', sandboxPolicy: { type: 'dangerFullAccess' } };
+  }
+  if (mode === 'plan') {
+    return { approvalPolicy: 'on-request', sandbox: 'read-only', sandboxPolicy: { type: 'readOnly', networkAccess: false } };
+  }
+  return {
+    approvalPolicy: 'on-request',
+    sandbox: 'workspace-write',
+    sandboxPolicy: { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false },
+  };
+}
+
+/** What kind of thing Codex asks to be allowed. */
+export type CodexApprovalKind = 'command' | 'fileChange' | 'permissions' | 'mcp';
+
+/**
+ * Who answers an approval: allowed outright (bypass, super bypass, and file
+ * edits under acceptEdits), refused outright (file edits in plan mode, as
+ * Claude's plan mode refuses them), or put to the person.
+ */
+export function codexApprovalRoute(kind: CodexApprovalKind, mode: SessionMeta['permissionMode'], autoApprove?: boolean): 'allow' | 'deny' | 'ask' {
+  if (autoApprove || mode === 'bypassPermissions') return 'allow';
+  if (kind === 'fileChange') {
+    if (mode === 'acceptEdits') return 'allow';
+    if (mode === 'plan') return 'deny';
+  }
+  return 'ask';
+}
+
+// ---------------------------------------------------------------- models and limits
+
+const EFFORT_ORDER: readonly EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/** `model/list`'s answer as the model menu lists it; efforts the menu has no name for (minimal, ultra) are left out. */
+export function codexModelsOf(result: Json | undefined): EngineModel[] {
+  const data = Array.isArray(result?.data) ? result.data : [];
+  return data
+    .map(obj)
+    .filter((m): m is Json => !!m && !m.hidden && !!(str(m.id) ?? str(m.model)))
+    .map((m) => {
+      const levels = new Set(
+        (Array.isArray(m.supportedReasoningEfforts) ? m.supportedReasoningEfforts : [])
+          .map((e) => str(obj(e)?.reasoningEffort) ?? str(e))
+          .filter((e): e is string => !!e),
+      );
+      const value = (str(m.id) ?? str(m.model)) as string;
+      return { value, displayName: str(m.displayName) ?? value, effortLevels: EFFORT_ORDER.filter((l) => levels.has(l)) };
+    });
+}
+
+function windowName(mins: number | undefined): { window: string; label: string } {
+  if (mins === 300) return { window: 'five_hour', label: '5 hour limit' };
+  if (mins === 10_080) return { window: 'weekly', label: 'Weekly limit' };
+  if (mins === undefined) return { window: 'unknown', label: 'Usage limit' };
+  if (mins % 1440 === 0) return { window: `minutes_${mins}`, label: `${mins / 1440} day limit` };
+  if (mins % 60 === 0) return { window: `minutes_${mins}`, label: `${mins / 60} hour limit` };
+  return { window: `minutes_${mins}`, label: `${mins} minute limit` };
+}
+
+/** A RateLimitSnapshot's windows (primary, secondary) as CodexLimits; resetsAt comes in seconds. */
+export function codexLimitsOf(snapshot: Json | undefined): CodexLimit[] {
+  const out: CodexLimit[] = [];
+  for (const key of ['primary', 'secondary']) {
+    const w = obj(snapshot?.[key]);
+    const used = num(w?.usedPercent);
+    if (!w || used === undefined) continue;
+    const resets = num(w.resetsAt);
+    out.push({ ...windowName(num(w.windowDurationMins)), usedPercent: used, resetsAt: resets !== undefined ? resets * 1000 : null });
+  }
+  return out;
+}
+
+/** When a used-up account can work again: the latest reset among the windows that are full; null when none is known full. */
+export function codexResetAt(limits: CodexLimit[]): number | null {
+  const full = limits.filter((l) => l.usedPercent >= 100 && l.resetsAt !== null).map((l) => l.resetsAt as number);
+  return full.length ? Math.max(...full) : null;
+}
+
+/** What a Codex error means: its codexErrorInfo first, its words second. */
+export function classifyCodexError(error: Json | undefined): CodexFailureKind {
+  const info = error?.codexErrorInfo;
+  const message = `${str(error?.message) ?? ''} ${str(error?.additionalDetails) ?? ''}`;
+  if (typeof info === 'string') {
+    if (info === 'usageLimitExceeded' || info === 'rateLimitExceeded') return 'limit';
+    if (info === 'unauthorized') return 'auth';
+    if (info === 'serverOverloaded' || info === 'internalServerError') return 'overload';
+  } else {
+    const inner = obj(Object.values(obj(info) ?? {})[0]);
+    const status = num(inner?.httpStatusCode);
+    if (status === 401 || status === 403) return 'auth';
+    if (status === 429) return 'limit';
+    if (status !== undefined && status >= 500) return 'overload';
+  }
+  if (/usage limit|rate.?limit|too many requests|\b429\b/i.test(message)) return 'limit';
+  if (/\b401\b|unauthori[sz]ed|not (?:signed|logged) in|log ?in again|token (?:has )?expired|refresh token/i.test(message)) return 'auth';
+  if (/overloaded|\b50[23]\b|temporarily unavailable|high demand/i.test(message)) return 'overload';
+  return 'other';
+}
+
+// ---------------------------------------------------------------- the runner
+
+/** One queued message, or a /compact. */
+type Queued = { kind: 'input'; build: () => CodexInput[] } | { kind: 'compact' };
+
+/** What one turn has streamed so far. */
+class TurnState {
+  message = '';
+  thought = '';
+  lastText = '';
+  /** Cards shown, by card id. */
+  readonly shown = new Set<string>();
+  readonly finished = new Set<string>();
+  /** Items seen at item/started, for an approval that names only the item. */
+  readonly items = new Map<string, Json>();
+  plans = 0;
+  tokensAtStart: number | undefined;
+}
+
+export class CodexRunner {
+  private conn: AcpConnection | null = null;
+  private threadId: string | null = null;
+  private opening: Promise<AcpConnection> | null = null;
+  /** Bumped by stop(), so a turn cut off on purpose is not reported as a failure. */
+  private generation = 0;
+  private readonly queue: Queued[] = [];
+  /** Messages Codex would not steer into the live turn: they start the next one. */
+  private readonly held: CodexInput[][] = [];
+  private pumping = false;
+  /** The turn under way, once Codex has named it. */
+  private turnId: string | null = null;
+  /** A turn/start is in flight. */
+  private startingTurn = false;
+  /** A compaction was asked for and its turn has not started yet. */
+  private awaitingTurn = false;
+  private compacting = false;
+  private interruptWanted = false;
+  private readonly finishedTurns = new Set<string>();
+  private turn = new TurnState();
+  /** The last error Codex reported that it will not retry, for a turn that fails without one. */
+  private lastError: Json | undefined;
+  private contextTokens: number | undefined;
+  private contextWindow: number | undefined;
+  /** Tokens used by the thread so far, uncached, for this turn's share. */
+  private threadTokens: number | undefined;
+  private idleTimer: NodeJS.Timeout | null = null;
+  /** Windows Codex last reported for this account, by window. */
+  private readonly limits = new Map<string, CodexLimit>();
+  /** MCP servers' startup states, as Codex reported them. */
+  readonly mcpStatus = new Map<string, { status: string; error?: string }>();
+  /** The model Codex says the thread runs. */
+  currentModel: string | undefined;
+  /** The reasoning effort Codex says the thread runs. */
+  currentEffort: string | undefined;
+  /** Live subagents and commands, by card id. */
+  private readonly activeTools = new Map<string, string[]>();
+
+  constructor(
+    private readonly host: CodexHost,
+    private readonly command: CodexCommand,
+    private readonly idleMs = CODEX_IDLE_MS,
+  ) {}
+
+  /** A turn is being sent, run, or waited for. */
+  get running(): boolean {
+    return this.turnId !== null || this.startingTurn || this.awaitingTurn || this.queue.length > 0 || this.held.length > 0;
+  }
+
+  /** Messages waiting for a turn. */
+  get queued(): number {
+    return this.queue.length + this.held.length;
+  }
+
+  /** Is an app-server up for this chat? */
+  get live(): boolean {
+    return !!this.conn?.alive;
+  }
+
+  /** The account's windows as Codex last reported them. */
+  get lastLimits(): CodexLimit[] {
+    return [...this.limits.values()];
+  }
+
+  /**
+   * Send a message. Into the live turn when there is one (Codex's turn/steer,
+   * as a Claude or Gemini chat takes a message mid-turn), else as a new turn.
+   * `build` runs when it is sent, so what it says about a lost thread is known.
+   */
+  send(build: () => CodexInput[]): void {
+    this.clearIdle();
+    this.queue.push({ kind: 'input', build });
+    void this.pump();
+  }
+
+  /** Compact the thread's context (thread/compact/start); it runs as a turn of its own. */
+  compact(): void {
+    this.clearIdle();
+    this.queue.push({ kind: 'compact' });
+    void this.pump();
+  }
+
+  /** Stop the turn under way (turn/interrupt); messages waiting for a turn are dropped. */
+  cancel(): void {
+    this.queue.length = 0;
+    this.held.length = 0;
+    this.host.cancelPermissions();
+    if (this.turnId && this.conn && this.threadId) {
+      this.conn.request('turn/interrupt', { threadId: this.threadId, turnId: this.turnId }).catch(() => undefined);
+    } else if (this.startingTurn || this.awaitingTurn) {
+      this.interruptWanted = true;
+    }
+  }
+
+  /** Stop the app-server. The thread stays in the Codex home; the next send resumes it. */
+  async stop(): Promise<void> {
+    this.generation++;
+    this.queue.length = 0;
+    this.held.length = 0;
+    this.turnId = null;
+    this.startingTurn = false;
+    this.awaitingTurn = false;
+    this.compacting = false;
+    this.interruptWanted = false;
+    this.clearIdle();
+    this.clearActiveTools();
+    this.host.cancelPermissions();
+    const conn = this.conn;
+    this.conn = null;
+    this.threadId = null;
+    this.opening = null;
+    await conn?.close();
+  }
+
+  private clearActiveTools(): void {
+    if (this.activeTools.size === 0) return;
+    this.activeTools.clear();
+    this.host.toolsCleared?.();
+  }
+
+  private clearIdle(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private armIdle(): void {
+    this.clearIdle();
+    if (!this.conn) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.running) return;
+      this.host.log(`session ${this.host.meta.id} idle: stopping its Codex app-server`);
+      void this.stop();
+    }, this.idleMs);
+    this.idleTimer.unref();
+  }
+
+  private async pump(): Promise<void> {
+    if (this.pumping) return;
+    this.pumping = true;
+    this.clearIdle();
+    const gen = this.generation;
+    /** Waiting on Codex (a turn to be named, or to end): whatever does that pumps again. */
+    let blocked = false;
+    try {
+      const conn = await this.ensureThread();
+      while (this.queue.length && gen === this.generation && conn.alive) {
+        if (this.startingTurn || this.awaitingTurn) {
+          blocked = true; // resumed once the turn has a name
+          break;
+        }
+        const head = this.queue[0];
+        if (this.turnId) {
+          if (head.kind === 'compact') {
+            blocked = true; // after this turn
+            break;
+          }
+          this.queue.shift();
+          const input = head.build();
+          try {
+            await conn.request('turn/steer', { threadId: this.threadId, input, expectedTurnId: this.turnId });
+          } catch (err) {
+            if (!(err instanceof AcpError) || !conn.alive) throw err;
+            // Not steerable (a compaction, or the turn just ended): it starts the next turn.
+            this.held.push(input);
+          }
+          continue;
+        }
+        if (head.kind === 'compact') {
+          this.queue.shift();
+          await this.startCompaction(conn);
+          continue;
+        }
+        const inputs: CodexInput[] = [];
+        while (this.queue.length && this.queue[0].kind === 'input') {
+          inputs.push(...(this.queue.shift() as Extract<Queued, { kind: 'input' }>).build());
+        }
+        await this.startTurn(conn, inputs);
+      }
+    } catch (err) {
+      if (gen !== this.generation) return;
+      const message = err instanceof Error ? err.message : String(err);
+      this.queue.length = 0;
+      this.held.length = 0;
+      if (this.turnId === null && !this.awaitingTurn) {
+        this.flush();
+        this.clearActiveTools();
+        this.host.turnFailed({ message, kind: classifyCodexError({ message }), resetAt: codexResetAt(this.lastLimits), opening: !this.threadId });
+        this.armIdle();
+      }
+    } finally {
+      this.pumping = false;
+      if (!blocked && this.queue.length && gen === this.generation && !this.startingTurn && !this.awaitingTurn) void this.pump();
+    }
+  }
+
+  private newTurn(): void {
+    this.turn = new TurnState();
+    this.turn.tokensAtStart = this.threadTokens;
+    this.lastError = undefined;
+  }
+
+  private async startTurn(conn: AcpConnection, input: CodexInput[]): Promise<void> {
+    const meta = this.host.meta;
+    const policy = codexPolicy(meta.permissionMode, meta.autoApprove);
+    this.newTurn();
+    this.startingTurn = true;
+    const gen = this.generation;
+    try {
+      const res = await conn.request('turn/start', {
+        threadId: this.threadId,
+        input,
+        approvalPolicy: policy.approvalPolicy,
+        sandboxPolicy: policy.sandboxPolicy,
+        ...(meta.codexModel ? { model: meta.codexModel } : {}),
+        ...(meta.codexEffort ? { effort: meta.codexEffort } : {}),
+      });
+      if (gen !== this.generation) return;
+      const id = str(obj(res.turn)?.id);
+      if (id && !this.turnId && !this.finishedTurns.has(id)) this.turnId = id;
+    } finally {
+      if (gen === this.generation) this.startingTurn = false;
+    }
+    this.afterStart();
+  }
+
+  private async startCompaction(conn: AcpConnection): Promise<void> {
+    this.newTurn();
+    this.compacting = true;
+    this.awaitingTurn = true;
+    try {
+      await conn.request('thread/compact/start', { threadId: this.threadId });
+    } catch (err) {
+      this.awaitingTurn = false;
+      this.compacting = false;
+      throw err;
+    }
+  }
+
+  /** A turn now has its name: an interrupt asked for while it had none is sent. */
+  private afterStart(): void {
+    if (this.interruptWanted && this.turnId && this.conn && this.threadId) {
+      this.interruptWanted = false;
+      this.conn.request('turn/interrupt', { threadId: this.threadId, turnId: this.turnId }).catch(() => undefined);
+    }
+  }
+
+  private async ensureThread(): Promise<AcpConnection> {
+    if (this.conn?.alive && this.threadId) return this.conn;
+    if (!this.opening) {
+      this.opening = this.open().finally(() => {
+        this.opening = null;
+      });
+    }
+    return this.opening;
+  }
+
+  private threadParams(cwd: string): Json {
+    const meta = this.host.meta;
+    const policy = codexPolicy(meta.permissionMode, meta.autoApprove);
+    const servers = this.host.mcpServers?.() ?? {};
+    return {
+      cwd,
+      approvalPolicy: policy.approvalPolicy,
+      sandbox: policy.sandbox,
+      config: codexThreadConfig(servers),
+      ...(BOARD_SERVER in servers ? { developerInstructions: BOARD_INSTRUCTIONS } : {}),
+      ...(meta.codexModel ? { model: meta.codexModel } : {}),
+    };
+  }
+
+  private async open(): Promise<AcpConnection> {
+    const meta = this.host.meta;
+    const cwd = this.host.workingDirectory();
+    const conn = new AcpConnection(
+      this.command,
+      cwd,
+      {
+        notification: (method, params) => {
+          if (this.conn !== conn) return;
+          this.onNotification(method, params);
+        },
+        request: (method, params) => {
+          if (this.conn !== conn) return Promise.reject(new Error('stale'));
+          this.host.touch();
+          return this.onServerRequest(method, params);
+        },
+        exit: (code, signal) => {
+          if (this.conn !== conn) return;
+          this.host.log(`session ${meta.id} Codex exited (code ${String(code)}, signal ${String(signal)})`);
+          const wasRunning = this.turnId !== null || this.awaitingTurn;
+          this.conn = null;
+          this.threadId = null;
+          this.turnId = null;
+          this.awaitingTurn = false;
+          this.compacting = false;
+          this.held.length = 0;
+          this.host.cancelPermissions();
+          this.flush();
+          this.clearActiveTools();
+          if (wasRunning) {
+            // Whatever was awaiting Codex for this turn is moot: it is reported once, here.
+            this.generation++;
+            this.queue.length = 0;
+            this.host.turnFailed({
+              message: `Codex stopped${code !== null ? ` (exit ${code})` : signal ? ` (${signal})` : ''}`,
+              kind: 'other',
+            });
+          }
+        },
+      },
+      { CLAUDE_PERSIST_SESSION: meta.id, ...(this.command.env ?? {}) },
+      'Codex',
+    );
+    this.conn = conn;
+    this.contextTokens = undefined;
+    this.contextWindow = undefined;
+    this.threadTokens = undefined;
+    await conn.request('initialize', {
+      clientInfo: { name: 'claude_persist', title: 'Claude Persist', version: process.env.CLAUDE_PERSIST_VERSION ?? '0' },
+      capabilities: { experimentalApi: true, requestAttestation: false },
+    });
+    conn.notify('initialized');
+    const params = this.threadParams(cwd);
+    let opened: Json | undefined;
+    const previous = meta.codexThreadId;
+    if (previous && meta.codexForkPending) {
+      // A fork's first turn: branch the original's thread, leaving it as it was.
+      try {
+        const forked = await conn.request('thread/fork', { threadId: previous, excludeTurns: true, ...params });
+        const id = str(obj(forked.thread)?.id);
+        if (!id) throw new AcpError('Codex did not name the forked thread', null);
+        opened = forked;
+        meta.codexThreadId = id;
+      } catch (err) {
+        if (!(err instanceof AcpError) || !conn.alive) throw err;
+        this.host.log(`session ${meta.id} could not fork Codex thread ${previous}: ${err.message}`);
+        delete meta.codexThreadId;
+        this.host.contextLost(previous, 'fork');
+      }
+      delete meta.codexForkPending;
+      this.host.metaChanged();
+    } else if (previous) {
+      try {
+        opened = await conn.request('thread/resume', { threadId: previous, excludeTurns: true, ...params });
+      } catch (err) {
+        if (!(err instanceof AcpError) || !conn.alive) throw err;
+        this.host.log(`session ${meta.id} could not reopen Codex thread ${previous}: ${err.message}`);
+        delete meta.codexThreadId;
+        this.host.metaChanged();
+        this.host.contextLost(previous, 'reopen');
+      }
+    }
+    if (!opened) {
+      const started = await conn.request('thread/start', params);
+      const id = str(obj(started.thread)?.id);
+      if (!id) throw new Error('Codex did not start a thread');
+      opened = started;
+      meta.codexThreadId = id;
+      this.host.metaChanged();
+    }
+    this.threadId = meta.codexThreadId ?? null;
+    this.currentModel = str(opened.model) ?? str(obj(opened.thread)?.model);
+    this.currentEffort = str(opened.reasoningEffort) ?? undefined;
+    void conn
+      .request('model/list', {})
+      .then((res) => {
+        const models = codexModelsOf(res);
+        if (models.length) this.host.models?.(models);
+      })
+      .catch(() => undefined);
+    return conn;
+  }
+
+  // ------------------------------------------------------------ streaming
+
+  private flushThought(): void {
+    const text = this.turn.thought.trim();
+    this.turn.thought = '';
+    if (text) this.host.append({ type: 'thinking', text });
+  }
+
+  private flushMessage(): void {
+    const text = this.turn.message;
+    this.turn.message = '';
+    if (text.trim()) {
+      this.turn.lastText = text;
+      this.host.append({ type: 'assistant_text', text });
+    }
+  }
+
+  private flush(): void {
+    this.flushThought();
+    this.flushMessage();
+  }
+
+  private ours(params: Json): boolean {
+    const thread = str(params.threadId);
+    return !thread || thread === this.threadId;
+  }
+
+  private onNotification(method: string, params: Json): void {
+    if (method === 'account/rateLimits/updated') {
+      for (const l of codexLimitsOf(obj(params.rateLimits))) this.limits.set(l.window, l);
+      this.host.rateLimits?.(this.lastLimits);
+      return;
+    }
+    if (method === 'mcpServer/startupStatus/updated') {
+      const name = str(params.name);
+      if (name) this.mcpStatus.set(name, { status: str(params.status) ?? 'unknown', ...(str(params.error) ? { error: str(params.error) } : {}) });
+      return;
+    }
+    // Any sign of life counts, a subagent's thread's included: the main turn may be waiting on it.
+    this.host.touch();
+    if (!this.ours(params)) return;
+    switch (method) {
+      case 'turn/started': {
+        const id = str(obj(params.turn)?.id);
+        if (id && !this.turnId && !this.finishedTurns.has(id)) {
+          if (!this.startingTurn && !this.awaitingTurn) this.newTurn();
+          this.turnId = id;
+          this.awaitingTurn = false;
+          this.afterStart();
+          if (this.queue.length) void this.pump();
+        }
+        return;
+      }
+      case 'turn/completed': {
+        const turn = obj(params.turn);
+        const id = str(turn?.id);
+        if (!turn || !id || this.finishedTurns.has(id)) return;
+        if (this.turnId !== null && this.turnId !== id) return;
+        this.finishTurn(id, turn);
+        return;
+      }
+      case 'item/started':
+        this.onItem(obj(params.item), false);
+        return;
+      case 'item/completed':
+        this.onItem(obj(params.item), true);
+        return;
+      case 'item/agentMessage/delta': {
+        const delta = str(params.delta);
+        if (!delta) return;
+        if (this.turn.thought) this.flushThought();
+        this.turn.message += delta;
+        this.host.delta(delta);
+        return;
+      }
+      case 'item/reasoning/summaryTextDelta':
+      case 'item/reasoning/textDelta': {
+        const delta = str(params.delta);
+        if (!delta) return;
+        if (this.turn.message) this.flushMessage();
+        this.turn.thought += delta;
+        this.host.thinkingDelta(delta);
+        return;
+      }
+      case 'item/reasoning/summaryPartAdded':
+        if (this.turn.thought) {
+          this.turn.thought += '\n\n';
+          this.host.thinkingDelta('\n\n');
+        }
+        return;
+      case 'turn/plan/updated': {
+        const plan = Array.isArray(params.plan) ? params.plan : [];
+        const id = `${str(params.turnId) ?? 'turn'}-plan-${this.turn.plans++}`;
+        this.flush();
+        this.host.append({ type: 'tool_use', toolUseId: id, toolName: 'TodoWrite', input: planAsTodos(plan, str(params.explanation)) });
+        this.host.append({ type: 'tool_result', toolUseId: id, summary: 'Updated the plan', isError: false });
+        return;
+      }
+      case 'thread/name/updated': {
+        const name = str(params.threadName)?.trim();
+        if (name) this.host.retitle(name);
+        return;
+      }
+      case 'thread/tokenUsage/updated': {
+        const usage = obj(params.tokenUsage);
+        const last = obj(usage?.last);
+        const total = obj(usage?.total);
+        const lastTotal = num(last?.totalTokens);
+        if (lastTotal !== undefined) this.contextTokens = lastTotal;
+        const window = num(usage?.modelContextWindow);
+        if (window !== undefined) this.contextWindow = window;
+        if (total) this.threadTokens = (num(total.inputTokens) ?? 0) - (num(total.cachedInputTokens) ?? 0) + (num(total.outputTokens) ?? 0);
+        return;
+      }
+      case 'thread/settings/updated': {
+        const s = obj(params.threadSettings);
+        if (str(s?.model)) this.currentModel = str(s?.model);
+        if (s && 'effort' in s) this.currentEffort = str(s.effort);
+        return;
+      }
+      case 'model/rerouted':
+        this.host.log(`session ${this.host.meta.id} Codex rerouted ${String(params.fromModel)} -> ${String(params.toModel)}`);
+        if (str(params.toModel)) this.currentModel = str(params.toModel);
+        return;
+      case 'error': {
+        if (params.willRetry === true) return;
+        this.lastError = obj(params.error);
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  private finishTurn(id: string, turn: Json): void {
+    this.finishedTurns.add(id);
+    this.turnId = null;
+    this.awaitingTurn = false;
+    this.interruptWanted = false;
+    const compacting = this.compacting;
+    this.compacting = false;
+    this.flush();
+    this.clearActiveTools();
+    const status = str(turn.status);
+    if (status === 'failed') {
+      const error = obj(turn.error) ?? this.lastError ?? { message: 'Codex failed' };
+      this.queue.length = 0;
+      this.held.length = 0;
+      this.host.turnFailed({
+        message: str(error.message) ?? 'Codex failed',
+        kind: classifyCodexError(error),
+        resetAt: codexResetAt(this.lastLimits),
+      });
+      this.armIdle();
+      return;
+    }
+    const start = this.turn.tokensAtStart;
+    const turnTokens = this.threadTokens !== undefined ? this.threadTokens - (start ?? 0) : undefined;
+    this.host.turnEnded({
+      stopReason: status === 'interrupted' ? 'cancelled' : compacting ? 'compacted' : 'end_turn',
+      text: this.turn.lastText,
+      ...(this.contextTokens !== undefined ? { contextTokens: this.contextTokens } : {}),
+      ...(this.contextWindow !== undefined ? { contextWindow: this.contextWindow } : {}),
+      ...(turnTokens ? { turnTokens } : {}),
+    });
+    if (this.held.length) {
+      const next = this.held.splice(0).flat();
+      this.queue.unshift({ kind: 'input', build: () => next });
+    }
+    if (this.queue.length) void this.pump();
+    else this.armIdle();
+  }
+
+  private showTools(item: Json): CodexShownTool[] {
+    const tools = codexItemTools(item);
+    for (const t of tools) {
+      if (this.turn.shown.has(t.id)) continue;
+      this.turn.shown.add(t.id);
+      this.host.append({ type: 'tool_use', toolUseId: t.id, toolName: t.toolName, input: t.input });
+    }
+    return tools;
+  }
+
+  private onItem(item: Json | undefined, completed: boolean): void {
+    const id = str(item?.id);
+    if (!item || !id) return;
+    switch (item.type) {
+      case 'agentMessage': {
+        if (!completed) return;
+        if (this.turn.thought) this.flushThought();
+        const text = typeof item.text === 'string' && item.text.trim() ? item.text : this.turn.message;
+        this.turn.message = '';
+        if (text.trim()) {
+          this.turn.lastText = text;
+          this.host.append({ type: 'assistant_text', text });
+        }
+        return;
+      }
+      case 'reasoning': {
+        if (!completed) return;
+        if (this.turn.message) this.flushMessage();
+        const parts = (Array.isArray(item.summary) && item.summary.length ? item.summary : Array.isArray(item.content) ? item.content : []).filter(
+          (p): p is string => typeof p === 'string' && !!p.trim(),
+        );
+        const text = parts.length ? parts.join('\n\n') : this.turn.thought;
+        this.turn.thought = '';
+        if (text.trim()) this.host.append({ type: 'thinking', text: text.trim() });
+        return;
+      }
+      case 'userMessage':
+      case 'hookPrompt':
+      case 'contextCompaction':
+      case 'enteredReviewMode':
+      case 'exitedReviewMode':
+      case 'functionCallOutput':
+      case 'sleep':
+        return;
+      case 'plan': {
+        if (!completed) return;
+        const text = str(item.text);
+        if (!text) return;
+        this.flush();
+        this.host.append({ type: 'tool_use', toolUseId: id, toolName: 'ExitPlanMode', input: { plan: text } });
+        this.host.append({ type: 'tool_result', toolUseId: id, summary: 'Plan ready', isError: false });
+        return;
+      }
+      case 'subAgentActivity': {
+        const thread = str(item.agentThreadId);
+        if (thread && (item.kind === 'completed' || item.kind === 'interrupted')) this.endActivity(`agent:${thread}`);
+        return;
+      }
+      default:
+        break;
+    }
+    this.flush();
+    this.turn.items.set(id, item);
+    const tools = this.showTools(item);
+    if (!completed) {
+      this.startActivity(item, id);
+      return;
+    }
+    tools.forEach((t, i) => {
+      if (this.turn.finished.has(t.id)) return;
+      this.turn.finished.add(t.id);
+      const { summary, isError } = codexItemResult(item, i);
+      this.host.append({ type: 'tool_result', toolUseId: t.id, summary, isError });
+    });
+    this.endActivity(id);
+    if (item.type === 'collabAgentToolCall') this.collabDone(item);
+  }
+
+  private startActivity(item: Json, id: string): void {
+    let items: CodexToolActivityItem[] = [];
+    if (item.type === 'commandExecution') {
+      const description = str(item.command) ?? 'Command';
+      items = [{ id, kind: 'command', description, prompt: description }];
+    } else if (item.type === 'collabAgentToolCall' && item.tool === 'spawnAgent') {
+      const prompt = str(item.prompt);
+      items = [{ id, kind: 'agent', description: prompt?.split('\n')[0]?.slice(0, 120) || 'Subagent', ...(prompt ? { prompt } : {}) }];
+    }
+    if (!items.length) return;
+    this.activeTools.set(id, items.map((i) => i.id));
+    this.host.toolActivity?.({ state: 'running', callId: id, items });
+  }
+
+  private endActivity(callId: string): void {
+    const itemIds = this.activeTools.get(callId);
+    if (!itemIds) return;
+    this.activeTools.delete(callId);
+    this.host.toolActivity?.({ state: 'ended', callId, itemIds });
+  }
+
+  /** A spawned agent goes on after its spawn call: tracked by its thread until Codex says it is done. */
+  private collabDone(item: Json): void {
+    const receivers = (Array.isArray(item.receiverThreadIds) ? item.receiverThreadIds : []).filter((r): r is string => typeof r === 'string');
+    if (item.tool === 'spawnAgent' && item.status === 'completed') {
+      const prompt = str(item.prompt);
+      for (const thread of receivers) {
+        const key = `agent:${thread}`;
+        if (this.activeTools.has(key)) continue;
+        const items: CodexToolActivityItem[] = [
+          { id: key, kind: 'agent', description: prompt?.split('\n')[0]?.slice(0, 120) || 'Subagent', ...(prompt ? { prompt } : {}) },
+        ];
+        this.activeTools.set(key, [key]);
+        this.host.toolActivity?.({ state: 'running', callId: key, items });
+      }
+    }
+    const states = obj(item.agentsStates) ?? {};
+    for (const [thread, state] of Object.entries(states)) {
+      const status = str(obj(state)?.status);
+      if (status && status !== 'running' && status !== 'pendingInit') this.endActivity(`agent:${thread}`);
+    }
+    if (item.tool === 'closeAgent' || item.tool === 'interruptAgent') for (const thread of receivers) this.endActivity(`agent:${thread}`);
+  }
+
+  // ------------------------------------------------------------ approvals
+
+  private async decide(kind: CodexApprovalKind, toolName: string, input: Json): Promise<boolean> {
+    const meta = this.host.meta;
+    const route = codexApprovalRoute(kind, meta.permissionMode, meta.autoApprove);
+    if (route === 'allow') return true;
+    if (route === 'deny') return false;
+    return this.host.askPermission(toolName, input);
+  }
+
+  /** The card an approval is about, shown first in case Codex asks before announcing the item. */
+  private cardFor(itemId: string | undefined, fallback: Json): { toolName: string; input: Json } {
+    const known = itemId ? this.turn.items.get(itemId) : undefined;
+    const item = known ?? fallback;
+    this.flush();
+    if (itemId) this.turn.items.set(itemId, item);
+    const tools = this.showTools(item);
+    if (tools.length > 1) {
+      return { toolName: tools[0].toolName, input: { ...tools[0].input, files: tools.map((t) => t.input.file_path).filter(Boolean) } };
+    }
+    return tools[0] ?? { toolName: 'tool', input: fallback };
+  }
+
+  private async onServerRequest(method: string, params: Json): Promise<unknown> {
+    switch (method) {
+      case 'item/commandExecution/requestApproval': {
+        const itemId = str(params.itemId);
+        const fallback: Json = {
+          type: 'commandExecution',
+          id: itemId ?? 'approval',
+          command: str(params.command) ?? '',
+          cwd: params.cwd,
+          commandActions: params.commandActions ?? [],
+        };
+        const card = this.cardFor(itemId, fallback);
+        const allow = await this.decide('command', card.toolName, { ...card.input, ...(str(params.reason) ? { reason: params.reason } : {}) });
+        return { decision: allow ? 'accept' : 'decline' };
+      }
+      case 'item/fileChange/requestApproval': {
+        const itemId = str(params.itemId);
+        const card = this.cardFor(itemId, { type: 'fileChange', id: itemId ?? 'approval', changes: [] });
+        const allow = await this.decide('fileChange', card.toolName, { ...card.input, ...(str(params.reason) ? { reason: params.reason } : {}) });
+        return { decision: allow ? 'accept' : 'decline' };
+      }
+      case 'item/permissions/requestApproval': {
+        const requested = obj(params.permissions) ?? {};
+        const allow = await this.decide('permissions', 'Sandbox', {
+          description: str(params.reason) ?? 'Codex asks for more access than its sandbox gives',
+          ...requested,
+        });
+        const granted: Json = {};
+        if (allow) for (const [k, v] of Object.entries(requested)) if (v !== null && v !== undefined) granted[k] = v;
+        return { permissions: granted, scope: 'turn' };
+      }
+      case 'item/tool/requestUserInput': {
+        const raw = (Array.isArray(params.questions) ? params.questions : []).map(obj).filter((q): q is Json => !!q);
+        const questions: CodexQuestion[] = raw.map((q) => ({
+          question: str(q.question) ?? '',
+          header: str(q.header) ?? '',
+          multiSelect: false,
+          options: (Array.isArray(q.options) ? q.options : [])
+            .map(obj)
+            .filter((o): o is Json => !!o && typeof o.label === 'string')
+            .map((o) => ({ label: o.label as string, ...(str(o.description) ? { description: o.description as string } : {}) })),
+        }));
+        const answers = questions.length && this.host.askQuestions ? await this.host.askQuestions(questions) : null;
+        const out: Json = {};
+        if (answers) {
+          raw.forEach((q, i) => {
+            const a = answers[questions[i].question];
+            if (typeof a === 'string' && str(q.id)) out[q.id as string] = { answers: [a] };
+          });
+        }
+        return { answers: out };
+      }
+      case 'mcpServer/elicitation/request': {
+        const schema = obj(params.requestedSchema);
+        const fields = obj(schema?.properties) ?? {};
+        // Only a plain "may I?" can be answered here: a form with fields needs the person at Codex.
+        if (params.mode === 'url' || Object.keys(fields).length > 0) return { action: 'decline', content: null, _meta: null };
+        const server = str(params.serverName) ?? 'mcp';
+        const allow = await this.decide('mcp', `mcp__${server}`, { message: str(params.message) ?? '' });
+        return allow ? { action: 'accept', content: {}, _meta: null } : { action: 'decline', content: null, _meta: null };
+      }
+      case 'execCommandApproval':
+      case 'applyPatchApproval': {
+        const isPatch = method === 'applyPatchApproval';
+        const command = Array.isArray(params.command) ? params.command.join(' ') : str(params.command) ?? '';
+        const allow = await this.decide(isPatch ? 'fileChange' : 'command', isPatch ? 'Edit' : 'Bash', isPatch ? { file_path: Object.keys(obj(params.fileChanges) ?? {})[0] ?? '' } : { command });
+        return { decision: allow ? 'approved' : { denied: { rejection: 'The person declined.' } } };
+      }
+      default:
+        throw new Error(`unsupported: ${method}`);
+    }
+  }
+}
+
+/**
+ * The models Codex offers this account, asked of a short-lived app-server
+ * (`model/list` needs no thread and costs no usage). Empty when Codex will not
+ * answer within `timeoutMs`.
+ */
+export async function fetchCodexModels(command: CodexCommand, cwd: string, timeoutMs = 20_000): Promise<EngineModel[]> {
+  const conn = new AcpConnection(command, cwd, { notification: () => undefined, request: () => Promise.reject(new Error('unsupported')), exit: () => undefined }, command.env ?? {}, 'Codex');
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Codex did not list its models in time')), timeoutMs);
+      timer.unref();
+    });
+    const ask = (async () => {
+      await conn.request('initialize', {
+        clientInfo: { name: 'claude_persist', title: 'Claude Persist', version: process.env.CLAUDE_PERSIST_VERSION ?? '0' },
+        capabilities: { experimentalApi: true, requestAttestation: false },
+      });
+      conn.notify('initialized');
+      return codexModelsOf(await conn.request('model/list', {}));
+    })();
+    return await Promise.race([ask, timeout]);
+  } catch {
+    return [];
+  } finally {
+    if (timer) clearTimeout(timer);
+    await conn.close();
+  }
+}

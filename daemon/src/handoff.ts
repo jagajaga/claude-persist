@@ -12,7 +12,7 @@ export const HANDOFF_MAX_CHARS = 12_000;
 /** Any one message is cut to this, so one long answer cannot crowd out the rest. */
 const PER_MESSAGE_CHARS = 2_000;
 
-export const ENGINE_NAMES: Record<Engine, string> = { claude: 'Claude', gemini: 'Gemini' };
+export const ENGINE_NAMES: Record<Engine, string> = { claude: 'Claude', gemini: 'Gemini', codex: 'Codex' };
 
 function oneMessage(text: string): string {
   const t = text.trim();
@@ -53,6 +53,8 @@ export function buildHandoff(
   to: Engine,
   maxChars = HANDOFF_MAX_CHARS,
   kind: 'switch' | 'fresh' = 'switch',
+  /** The engine that ran the part `to` missed; absent: the other of Claude and Gemini, as before Codex. */
+  from?: Engine,
 ): string | null {
   const lines = handoffLines(events.map((e) => e.event));
   if (!lines.length) return null;
@@ -65,7 +67,7 @@ export function buildHandoff(
     total += line.length + 1;
   }
   if (!kept.length) kept.push(lines[lines.length - 1].slice(-maxChars));
-  const other = to === 'gemini' ? ENGINE_NAMES.claude : ENGINE_NAMES.gemini;
+  const other = ENGINE_NAMES[from && from !== to ? from : to === 'claude' ? 'gemini' : 'claude'];
   const cut = kept.length < lines.length ? '(earlier messages omitted)\n' : '';
   const intro =
     kind === 'fresh'

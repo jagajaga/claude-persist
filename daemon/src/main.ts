@@ -50,6 +50,10 @@ import { DaemonSession } from './session.js';
 import { panel, reconnect as mcpReconnect, setEnabled as mcpSetEnabled, signIn as mcpSignIn, signOut as mcpSignOut, submitCallback as mcpSubmitCallback } from './mcpPanel.js';
 import { GEMINI_STATUS_TTL_MS, GeminiLogins, GeminiState, agyAcpCommand, agyBinary, geminiQuotaBack, splitGeminiModelId } from './gemini.js';
 import { GeminiAccountsStore, GeminiRotation, geminiAccountEmail, geminiAccountIdentity, shareGeminiConfig } from './geminiAccounts.js';
+// codex-core: the Codex engine's runner side (see the "Codex core wiring" block).
+import { codexAppServerCommand } from './codexCommand.js';
+import { codexHomes, codexMcpServers, syncCodexSetup } from './codexSetup.js';
+import { fetchCodexModels } from './codexRunner.js';
 import { fetchOpenIncidents } from './statusPage.js';
 import type { StatusIncident } from './statusPage.js';
 import { importClaudeSession, listClaudeSessions } from './importer.js';
@@ -413,6 +417,7 @@ function syncSharedSetup(dirs: { claudeDir: string; accountsDir: string }): void
   } catch (err) {
     logLine(`syncing Gemini setup failed: ${String(err)}`);
   }
+  syncCodexHomes(dirs.claudeDir); // codex-core
 }
 
 function pollAccounts(): void {
@@ -577,6 +582,45 @@ async function fetchUsageFrom(activeQuery: unknown): Promise<void> {
   }
 }
 
+// ---------- Codex core wiring (codex-core) ----------------------------------
+// The least the Codex engine needs to run chats, to be merged with the Codex
+// accounts work (codexAccounts.ts: login, limits, rotation), which owns the
+// rest. Until rotation exists, a chat's Codex account is meta.codexAccount
+// (absent: the default ~/.codex).
+
+let codexModelsCache: EngineModel[] = [];
+const codexHomeOf = (sessionId: string): string | null => registry.get(sessionId)?.codexAccount ?? null;
+
+const codexCallbacks = {
+  codexCommand: (sessionId?: string) => codexAppServerCommand(sessionId ? codexHomeOf(sessionId) : null),
+  codexMcpServers: (): Record<string, unknown> => {
+    const { claudeDir, accountsDir } = accountsStore.dirs;
+    return codexMcpServers({ claudeDir, accountsDir, defaultClaudeJson: path.join(path.dirname(claudeDir), '.claude.json') });
+  },
+  codexModels: (): EngineModel[] => codexModelsCache,
+  onCodexModels(models: EngineModel[]): void {
+    codexModelsCache = models;
+  },
+};
+
+async function listCodexModels(): Promise<EngineModel[]> {
+  if (codexModelsCache.length) return codexModelsCache;
+  const command = codexAppServerCommand(null);
+  if (!command) return [];
+  const models = await fetchCodexModels(command, os.homedir());
+  if (models.length) codexModelsCache = models;
+  return models;
+}
+
+/** CLAUDE.md and Claude's skills into every Codex home (AGENTS.md, skills/). */
+function syncCodexHomes(claudeDir: string): void {
+  try {
+    syncCodexSetup({ claudeDir, codexHomes: codexHomes() }, logLine);
+  } catch (err) {
+    logLine(`syncing Codex setup failed: ${String(err)}`);
+  }
+}
+
 // ---------- Gemini (Antigravity) -------------------------------------------
 
 const geminiAccountsStore = new GeminiAccountsStore();
@@ -720,6 +764,7 @@ function boardAccess(sessionId: string): BoardAccess {
 }
 
 const callbacks = {
+  ...codexCallbacks, // codex-core
   onModels(models: unknown[]): void {
     cacheModels(models);
   },
@@ -976,11 +1021,12 @@ function sessionInfo(id: string): SessionInfo {
   const geminiDir = geminiAccountOf(id);
   const geminiAccount = geminiAccountsStore.list().find((a) => accountKey(a.configDir) === accountKey(geminiDir));
   const onGemini = meta.engine === 'gemini';
+  const onCodex = meta.engine === 'codex'; // codex-core
   // On Gemini, `model`, `activeModel` and `effort` are Gemini's: legacy flat ids split cleanly.
   const splitGemini = onGemini && meta.geminiModel ? splitGeminiModelId(meta.geminiModel) : undefined;
-  const model = onGemini ? splitGemini?.model : meta.model;
-  const activeModel = onGemini ? live?.geminiActiveModel : meta.activeModel;
-  const effort = onGemini ? (meta.geminiEffort ?? splitGemini?.effort) : meta.effort;
+  const model = onCodex ? meta.codexModel : onGemini ? splitGemini?.model : meta.model;
+  const activeModel = onCodex ? live?.codexActiveModel : onGemini ? live?.geminiActiveModel : meta.activeModel;
+  const effort = onCodex ? meta.codexEffort : onGemini ? (meta.geminiEffort ?? splitGemini?.effort) : meta.effort;
   return {
     id: meta.id,
     title: meta.title,
@@ -1131,19 +1177,21 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
       return registry.list().map((meta) => sessionInfo(meta.id));
     case 'createSession': {
       const meta = registry.create(req.cwd, req.title);
-      if (req.engine === 'gemini') {
-        meta.engine = 'gemini';
+      if (req.engine === 'gemini' || req.engine === 'codex') {
+        meta.engine = req.engine;
         registry.save();
       }
       broadcastAll({ kind: 'sessions_changed' });
       return sessionInfo(meta.id);
     }
     case 'setSessionEngine': {
-      if (req.engine !== 'claude' && req.engine !== 'gemini') throw new Error(`Unknown engine: ${String(req.engine)}`);
+      if (req.engine !== 'claude' && req.engine !== 'gemini' && req.engine !== 'codex') throw new Error(`Unknown engine: ${String(req.engine)}`);
       getSession(req.sessionId).setEngine(req.engine);
       broadcastAll({ kind: 'sessions_changed' });
       return sessionInfo(req.sessionId);
     }
+    case 'listCodexModels': // codex-core
+      return listCodexModels();
     case 'listGeminiModels':
       return gemini.listModels(activeGeminiStatusAccount());
     case 'geminiStatus':

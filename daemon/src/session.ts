@@ -7,6 +7,7 @@ import type {
   AgentLog,
   AttachmentRef,
   ChatActivity,
+  CodexLimit,
   ChatEvent,
   Engine,
   EngineModel,
@@ -51,8 +52,10 @@ import {
 import { incidentNotice } from './statusPage.js';
 import type { AcpCommand } from './acp.js';
 import { GeminiRunner, type AcpBlock, type GeminiHost, type GeminiToolActivity, type GeminiTurnEnd } from './geminiRunner.js';
+import { CodexRunner, type CodexHost, type CodexInput, type CodexTurnFailure } from './codexRunner.js';
+import type { CodexCommand } from './codexCommand.js';
 import { BOARD_SERVER } from './boardMcp.js';
-import { geminiPanel, isMcpCommand, listServers, panel, summarize as summarizeMcp, type McpControl } from './mcpPanel.js';
+import { codexPanel, geminiPanel, isMcpCommand, listServers, panel, summarize as summarizeMcp, type McpControl } from './mcpPanel.js';
 import { splitGeminiModelId } from './gemini.js';
 import { ENGINE_NAMES, buildHandoff } from './handoff.js';
 import type { StatusIncident } from './statusPage.js';
@@ -244,7 +247,36 @@ export interface SessionCallbacks {
   onGeminiTurnFinished?(sessionId: string): void;
   /** Some Claude account has room now: a Gemini chat out of quota may offer to go back. */
   claudeHasRoom?(): boolean;
+  /** How to start Codex's app-server (`codex app-server`) under this chat's Codex account; null when Codex is not installed. */
+  codexCommand?(sessionId?: string): CodexCommand | null;
+  /**
+   * Claude's user-scope MCP servers as Codex config (`mcp_servers`), for
+   * this chat's Codex threads; the chat's task board is added to them here.
+   */
+  codexMcpServers?(sessionId: string): Record<string, unknown>;
+  /** Codex is installed and signed in: a Claude chat out of quota may offer to continue there. */
+  codexAvailable?(): boolean;
+  /** The Codex models `model/list` gave. */
+  onCodexModels?(models: EngineModel[]): void;
+  /** The last known Codex models, to drop an effort a newly chosen model does not support. */
+  codexModels?(): EngineModel[];
+  /** Codex reported the usage windows of this chat's account (`account/rateLimits/updated`). */
+  onCodexRateLimits?(sessionId: string, limits: CodexLimit[]): void;
+  /**
+   * This chat's Codex account is used up until `ownResetAt`. Record it and
+   * rotate to another Codex account with room if enabled and one exists.
+   */
+  onCodexLimited?(ownResetAt: number, sessionId: string): { retryAt: number; switchedTo: string | null; why: string };
+  /** A Codex login stopped working: mark it unusable and move on if another account works. */
+  onCodexAuthFailure?(sessionId: string): { retryAt: number; switchedTo: string | null };
+  /** About to fire a queued Codex retry; may switch to a Codex account with room. */
+  beforeCodexRetry?(sessionId: string): string | null;
+  /** A Codex turn completed; refresh that account's usage in background if due. */
+  onCodexTurnFinished?(sessionId: string): void;
 }
+
+/** What starts each engine, as the person would know it. */
+const LAUNCHER_NAMES: Record<Engine, string> = { claude: 'Claude Code', gemini: 'Antigravity (agy)', codex: 'Codex' };
 
 /** Antigravity refused a turn because the quota is used up. */
 export function isGeminiQuota(message: string): boolean {
@@ -358,7 +390,7 @@ function limitNotice(
       // later, and sent someone hunting a dynamic loader they do not need.
       const secs = Math.round(LAUNCH_RETRY_MS / 1000);
       return (
-        `${engine === 'gemini' ? 'Antigravity (agy)' : 'Claude Code'} could not be started for this turn. Nothing was sent, so nothing is half-done. ` +
+        `${LAUNCHER_NAMES[engine]} could not be started for this turn. Nothing was sent, so nothing is half-done. ` +
         `This is usually momentary rather than a broken install -- retrying in ${secs} seconds, ` +
         `up to ${MAX_LAUNCH_ATTEMPTS} times.`
       );
@@ -472,6 +504,8 @@ export class DaemonSession {
   private lastCallUsage: Record<string, unknown> | null = null;
   /** Runs this chat's turns while it is on Gemini; created on its first message there. */
   private gemini: GeminiRunner | null = null;
+  /** Runs this chat's turns while it is on Codex; created on its first message there. */
+  private codex: CodexRunner | null = null;
   /** Engines whose own conversation was lost: their next message is told the recent chat. */
   private readonly lostContext = new Set<Engine>();
 
@@ -667,6 +701,10 @@ export class DaemonSession {
       this.sendToGemini(fullText, attachments, seq);
       return true;
     }
+    if (this.engine === 'codex') {
+      this.sendToCodex(fullText, attachments, seq);
+      return true;
+    }
 
     // Nothing to send into: the session already said why, and pushing anyway
     // would leave it "running" forever against a query that never started.
@@ -703,7 +741,9 @@ export class DaemonSession {
    * tokens -- and the query stays for the next message, as after any turn.
    */
   mcpControl(): { q: McpControl; started: boolean } {
-    if (this.engine !== 'claude') throw new Error('This chat runs on Gemini: Antigravity keeps its own MCP servers.');
+    if (this.engine !== 'claude') {
+      throw new Error(`This chat runs on ${ENGINE_NAMES[this.engine]}: ${this.engine === 'gemini' ? 'Antigravity' : 'Codex'} keeps its own MCP servers.`);
+    }
     if (this.activeQuery) return { q: this.activeQuery as unknown as McpControl, started: false };
     if (!this.ensureQuery() || !this.activeQuery) {
       throw new Error('Claude Code could not be started for this chat, so its MCP servers cannot be listed. The chat says why.');
@@ -717,6 +757,7 @@ export class DaemonSession {
       const file = this.callbacks.geminiMcpConfig?.(this.meta.id) ?? path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json');
       return geminiPanel(file);
     }
+    if (this.engine === 'codex') return codexPanel(this.codexServers(), this.codex?.mcpStatus);
     const { q, started } = this.mcpControl();
     // A Claude Code started just now still reads every remote server as connecting.
     const rows = await listServers(q, started ? MCP_SETTLE_MS : 0);
@@ -748,6 +789,16 @@ export class DaemonSession {
     return this.gemini?.currentModel;
   }
 
+  /** The Codex model the app-server reports running, while it runs this chat. */
+  get codexActiveModel(): string | undefined {
+    return this.codex?.currentModel;
+  }
+
+  /** Codex's usage windows for this chat's account, as the app-server last reported them. */
+  get codexLimits(): CodexLimit[] {
+    return this.codex?.lastLimits ?? [];
+  }
+
   /** Record that `engine` has seen everything before `seq`. */
   private markSeen(engine: Engine, seq: number): void {
     if (this.meta.engineSeen?.[engine] === seq) return;
@@ -764,9 +815,10 @@ export class DaemonSession {
    * the engine has now seen up to this message.
    */
   private takeHandoff(engine: Engine, seq: number): string | null {
-    const other: Engine = engine === 'claude' ? 'gemini' : 'claude';
     const seen = this.meta.engineSeen?.[engine];
-    const otherSeen = this.meta.engineSeen?.[other];
+    // The engine that ran here most recently of the others is the one to name.
+    const other = this.latestOther(engine);
+    const otherSeen = other ? this.meta.engineSeen?.[other] : undefined;
     const lost = this.lostContext.delete(engine);
     const due = lost || (otherSeen !== undefined && otherSeen > (seen ?? -1));
     this.markSeen(engine, seq + 1);
@@ -779,7 +831,29 @@ export class DaemonSession {
     const tailStart = this.totalCount - this.tail.length;
     const events =
       from >= tailStart ? this.tail.slice(from - tailStart, seq - tailStart) : readRange(allLogFiles(this.meta.id), from, seq);
-    return buildHandoff(events, engine, undefined, lost ? 'fresh' : 'switch');
+    return buildHandoff(events, engine, undefined, lost ? 'fresh' : 'switch', other);
+  }
+
+  /** Of the engines other than `engine`, the one that has seen the most of this chat; undefined when none has run. */
+  private latestOther(engine: Engine): Engine | undefined {
+    let best: Engine | undefined;
+    for (const e of ['claude', 'gemini', 'codex'] as const) {
+      if (e === engine) continue;
+      const at = this.meta.engineSeen?.[e];
+      if (at !== undefined && (best === undefined || at > (this.meta.engineSeen?.[best] ?? -1))) best = e;
+    }
+    return best;
+  }
+
+  /**
+   * After a turn on `engine`: it has seen the chat up to here -- unless an
+   * account of another engine's part is still owed (held back from a slash
+   * command), which marking it seen now would drop.
+   */
+  private markTurnSeen(engine: Engine): void {
+    const seen = this.meta.engineSeen ?? {};
+    const other = this.latestOther(engine);
+    if (!other || (seen[other] ?? -1) <= (seen[engine] ?? -1)) this.markSeen(engine, this.totalCount);
   }
 
   private sendToGemini(text: string, attachments: Attachment[], seq: number): void {
@@ -973,6 +1047,14 @@ export class DaemonSession {
   }
 
   private geminiTurnEnded(end: GeminiTurnEnd): void {
+    this.runnerTurnEnded('gemini', end);
+  }
+
+  /** A turn on Gemini or Codex ended: its result, as a Claude turn's. */
+  private runnerTurnEnded(
+    engine: 'gemini' | 'codex',
+    end: { stopReason: string; text: string; contextTokens?: number; contextWindow?: number; turnTokens?: number },
+  ): void {
     this.mainTool = undefined;
     const summary = end.stopReason === 'cancelled' ? 'Stopped' : end.text.trim() || `Turn finished (${end.stopReason})`;
     this.appendEvent({
@@ -983,25 +1065,256 @@ export class DaemonSession {
       ...(end.turnTokens ? { turnTokens: end.turnTokens } : {}),
     });
     this.meta.turns = (this.meta.turns ?? 0) + 1;
-    // Unless an account of Claude's part is still owed (held back from a slash
-    // command): marking it seen now would drop it.
-    const seen = this.meta.engineSeen ?? {};
-    if ((seen.claude ?? -1) <= (seen.gemini ?? -1)) this.markSeen('gemini', this.totalCount);
+    this.markTurnSeen(engine);
     this.consecutiveRetries = 0;
     this.callbacks.onActivity?.(this.meta.id);
-    if (!this.gemini?.queued) this.setStatus('idle');
+    if (!(engine === 'gemini' ? this.gemini?.queued : this.codex?.queued)) this.setStatus('idle');
   }
 
-  /** Antigravity named the conversation: taken like a generated name, never over one the person gave. */
-  private geminiRetitle(name: string): void {
+  /** Antigravity (or Codex) named the conversation: taken like a generated name, never over one the person gave. */
+  private geminiRetitle(name: string, by = 'Antigravity'): void {
     if (this.meta.titleSetByUser) return;
     const title = composeTitle(projectTag(this.meta.cwd), withoutTag(name));
     if (title === this.meta.title) return;
     if (this.meta.titledAt !== undefined) this.meta.pastTitles = rememberTitle(this.meta.pastTitles ?? [], this.meta.title);
     this.meta.titledAt = Date.now();
     this.meta.title = title;
-    this.callbacks.log(`session ${this.meta.id} named itself "${title}" (Antigravity)`);
+    this.callbacks.log(`session ${this.meta.id} named itself "${title}" (${by})`);
     this.callbacks.onRetitled();
+  }
+
+  // ---------- Codex -------------------------------------------------------
+
+  /** The MCP servers this chat's Codex threads get: Claude's user-scope servers and its task board. */
+  private codexServers(): Record<string, unknown> {
+    const board = this.callbacks.boardMcpUrl?.(this.meta.id);
+    return { ...(this.callbacks.codexMcpServers?.(this.meta.id) ?? {}), ...(board ? { [BOARD_SERVER]: { url: board } } : {}) };
+  }
+
+  /** The runner, started on first use; false (and said in the chat) when Codex is not installed. */
+  private ensureCodex(): boolean {
+    if (this.codex) return true;
+    const command = this.callbacks.codexCommand?.(this.meta.id) ?? null;
+    if (!command) {
+      this.appendEvent({
+        type: 'status',
+        status: 'error',
+        detail: 'Codex is not installed on this server, so this chat cannot run on Codex. Install it from the model menu, or move the chat back to Claude.',
+      });
+      this.setStatus('idle');
+      return false;
+    }
+    this.codex = new CodexRunner(this.codexHost(), command);
+    return true;
+  }
+
+  private sendToCodex(text: string, attachments: Attachment[], seq: number): void {
+    if (clearsHistory(text)) {
+      this.clearCodex();
+      return;
+    }
+    if (!this.ensureCodex()) return;
+    const runner = this.codex!;
+    if (/^\/compact(?:\s|$)/.test(text.trim())) {
+      // Codex's app-server has no slash commands: /compact is its own request.
+      runner.compact();
+    } else {
+      runner.send(() => {
+        const handoff = this.takeHandoff('codex', seq);
+        const input: CodexInput[] = [{ type: 'text', text: `${handoff ?? ''}${text}`, text_elements: [] }];
+        for (const a of attachments) {
+          if (a.kind !== 'image') continue;
+          // The bytes the client sent (it may have shrunk the image); else the upload on disk.
+          if (a.data) input.push({ type: 'image', url: `data:${a.mediaType};base64,${a.data}` });
+          else if (a.path) input.push({ type: 'localImage', path: a.path });
+        }
+        return input;
+      });
+    }
+    this.setStatus('running');
+    this.armStallWatchdog();
+  }
+
+  /** `/clear` or `/new` on Codex: the next message starts a new thread. */
+  private clearCodex(): void {
+    if (this.codex?.running) {
+      this.appendEvent({
+        type: 'status',
+        status: this.status,
+        detail: 'Codex is still working. Stop it, or wait for it to finish, then clear the conversation.',
+      });
+      return;
+    }
+    void this.codex?.stop();
+    delete this.meta.codexThreadId;
+    delete this.meta.codexForkPending;
+    this.lostContext.delete('codex');
+    // Nothing before this is owed to Codex any more.
+    this.markSeen('codex', this.totalCount);
+    this.callbacks.onMetaChanged();
+    this.callbacks.log(`session ${this.meta.id} cleared its Codex conversation`);
+    this.appendEvent({ type: 'status', status: this.status, detail: 'Started a new Codex conversation. The next message begins it.' });
+    if (this.status === 'running') this.setStatus('idle');
+  }
+
+  /** The chat as the Codex runner sees it. */
+  private codexHost(): CodexHost {
+    return {
+      meta: this.meta,
+      workingDirectory: () => this.workingDirectory(),
+      mcpServers: () => this.codexServers(),
+      append: (event) => this.appendGeminiEvent(event),
+      delta: (text) => this.callbacks.onDelta(this.meta.id, text),
+      thinkingDelta: (text) => this.callbacks.onThinkingDelta?.(this.meta.id, text),
+      metaChanged: () => this.callbacks.onMetaChanged(),
+      retitle: (title) => this.geminiRetitle(title, 'Codex'),
+      askPermission: (toolName, input) => this.askToolPermission(toolName, input),
+      askQuestions: (questions) =>
+        new Promise((resolve) => {
+          this.askOwner(randomUUID(), questions, (allow, answers) => resolve(allow && answers ? answers : null));
+        }),
+      cancelPermissions: () => {
+        for (const [requestId, pending] of [...this.pendingPermissions.entries()]) {
+          if (!pending.isQuestion) this.resolvePermission(requestId, false, 'Stopped.');
+        }
+      },
+      touch: () => {
+        this.lastTurnActivityAt = Date.now();
+      },
+      toolActivity: (update) => this.handleGeminiToolActivity(update),
+      toolsCleared: () => this.clearToolTracking(),
+      contextLost: (previous, why) => {
+        this.lostContext.add('codex');
+        this.appendEvent(
+          why === 'fork'
+            ? {
+                type: 'status',
+                status: this.status,
+                detail: 'Codex could not branch the original conversation, so this fork starts a new Codex thread, told what happened in this chat.',
+              }
+            : {
+                type: 'status',
+                status: 'error',
+                detail:
+                  `Codex's earlier conversation (thread ${previous}) could not be reopened — continuing as a new ` +
+                  'Codex thread, told what happened in this chat. The transcript above is preserved.',
+              },
+        );
+      },
+      turnEnded: (end) => {
+        this.runnerTurnEnded('codex', {
+          ...end,
+          text: end.stopReason === 'compacted' && !end.text.trim() ? 'Compacted the conversation.' : end.text,
+        });
+        this.callbacks.onCodexTurnFinished?.(this.meta.id);
+      },
+      turnFailed: (failure) => this.codexTurnFailed(failure),
+      models: (models) => this.callbacks.onCodexModels?.(models),
+      rateLimits: (limits) => this.callbacks.onCodexRateLimits?.(this.meta.id, limits),
+      log: (message) => this.callbacks.log(message),
+    };
+  }
+
+  private codexTurnFailed(failure: CodexTurnFailure): void {
+    const { message } = failure;
+    this.callbacks.log(`session ${this.meta.id} Codex turn failed (${failure.kind}): ${message}`);
+    this.mainTool = undefined;
+    // Out of usage is waited out and retried (or rotated), as a Claude limit is.
+    if (failure.kind === 'limit') {
+      this.parkForCodexLimit(failure);
+      return;
+    }
+    if (failure.kind === 'auth') {
+      const moved = this.callbacks.onCodexAuthFailure?.(this.meta.id);
+      if (this.status === 'running') this.status = 'error';
+      if (moved?.switchedTo) {
+        this.appendEvent({
+          type: 'status',
+          status: 'error',
+          detail: `The ChatGPT login for this Codex account has expired. Switched to "${moved.switchedTo}" and continuing — you don't need to come back.`,
+        });
+        this.consecutiveRetries += 1;
+        this.pending = { text: message, retryAt: moved.retryAt, attempts: this.consecutiveRetries };
+        this.persistPending();
+        this.scheduleRetry();
+        return;
+      }
+      // No login is not momentary: asking again would fail the same way.
+      this.appendEvent({
+        type: 'status',
+        status: 'error',
+        detail: `Codex is not signed in on this server. Sign in with ChatGPT from the model menu, then send the message again. (${message})`,
+        action: 'codexSignin',
+        account: this.meta.codexAccount ?? null,
+      });
+      return;
+    }
+    // OpenAI's servers busy, or the app-server would not start: asked again, as Claude's are.
+    if (failure.kind === 'overload') {
+      this.status = 'error';
+      this.parkForLimit(message, { overloaded: true });
+    } else if (failure.opening) {
+      this.status = 'error';
+      this.parkForLimit(message, { launchFailed: true });
+    } else this.setStatus('error', `Codex failed: ${message}`);
+  }
+
+  /**
+   * Codex's usage limit is reached: wait for the window to reset, then carry
+   * on -- or carry on at once on another Codex account with room. The same
+   * promise a Claude chat makes at its limit. The reset comes from Codex's own
+   * rate-limit report, else from the wait its error names, else a growing
+   * fallback. When a Claude account has room, going back is offered.
+   */
+  private parkForCodexLimit(failure: CodexTurnFailure): void {
+    const attempts = this.consecutiveRetries + 1;
+    const offerClaude = this.callbacks.claudeHasRoom?.() === true;
+    if (this.status === 'running') this.status = 'idle';
+    if (attempts > MAX_ATTEMPTS) {
+      this.consecutiveRetries = 0;
+      this.pending = null;
+      this.clearPersistedPending();
+      this.callbacks.log(`session ${this.meta.id} giving up after ${MAX_ATTEMPTS} retries (Codex limit)`);
+      this.appendEvent({
+        type: 'status',
+        status: 'error',
+        detail: `Codex's usage limit was still reached after ${MAX_ATTEMPTS} automatic retries — giving up. Send the message again when you're ready.`,
+        ...(offerClaude ? { action: 'claude' as const } : {}),
+      });
+      return;
+    }
+    const now = Date.now();
+    const reported = failure.resetAt ?? null;
+    const named = geminiWaitFrom(failure.message);
+    const ownResetAt =
+      reported !== null && reported > now
+        ? reported + 30_000
+        : named !== null
+          ? now + named + 30_000
+          : now + Math.min(GEMINI_QUOTA_FALLBACK_MS * attempts, GEMINI_QUOTA_MAX_WAIT_MS);
+    // Pending before rotating, so a switch tears the old app-server down without a second notice.
+    this.pending = { text: failure.message, retryAt: ownResetAt, attempts };
+    const decision = this.callbacks.onCodexLimited?.(ownResetAt, this.meta.id) ?? { retryAt: ownResetAt, switchedTo: null, why: 'single-account' };
+    this.consecutiveRetries = attempts;
+    this.pending = { text: failure.message, retryAt: decision.retryAt, attempts };
+    this.persistPending();
+    const when = new Date(decision.retryAt).toISOString();
+    this.callbacks.log(
+      `session ${this.meta.id} Codex limit reached; retry #${attempts} at ${when} ` +
+        `(${reported !== null && reported > now ? 'rate-limit report' : named !== null ? 'error message' : 'fallback'}` +
+        `${decision.switchedTo ? `, switched to ${decision.switchedTo}` : ''})`,
+    );
+    const detail = decision.switchedTo
+      ? `Codex's usage limit is reached. Switched to ChatGPT account "${decision.switchedTo}" and continuing — you don't need to come back.`
+      : decision.why === 'all-limited'
+        ? `Codex's usage limit is reached on every ChatGPT account. Waiting until ${when}, then continuing automatically.`
+        : decision.why === 'cooldown'
+          ? `Codex's usage limit is reached. Another switch just happened, retrying at ${when}.`
+          : decision.why === 'cooldown-limited'
+            ? `Codex's usage limit is reached on this ChatGPT account too. Waiting for the switch to settle, then trying another at ${when}.`
+            : `Codex's usage limit is reached. Waiting until ${when}, then continuing automatically.`;
+    this.appendEvent({ type: 'status', status: 'error', detail, ...(!decision.switchedTo && offerClaude ? { action: 'claude' as const } : {}) });
+    this.scheduleRetry();
   }
 
   /** A tool permission outside the SDK's canUseTool (Gemini's): the chat's mode decides, else the person. */
@@ -1030,13 +1343,16 @@ export class DaemonSession {
     // running (a stall, or a turn restored after a restart): moving it on is
     // exactly what "Continue on Claude" and "Continue on Gemini" are for.
     const turnRunning = this.status === 'running' && !this.pending;
-    if (turnRunning || activeAgents(this.agents, Date.now()).length > 0 || this.gemini?.running) {
+    if (turnRunning || activeAgents(this.agents, Date.now()).length > 0 || this.gemini?.running || this.codex?.running) {
       throw new Error('This chat is working. Stop it, or wait for it to finish, before moving it to another engine.');
     }
     // The engine being left has seen everything up to here.
     this.markSeen(from, this.totalCount);
     if (from === 'gemini') {
       void this.gemini?.stop();
+      this.clearToolTracking();
+    } else if (from === 'codex') {
+      void this.codex?.stop();
       this.clearToolTracking();
     } else {
       this.disposeActiveQuery();
@@ -1058,7 +1374,9 @@ export class DaemonSession {
     this.callbacks.onMetaChanged();
     this.callbacks.log(`session ${this.meta.id} moved from ${from} to ${engine}`);
     if (this.status === 'error') this.status = 'idle';
-    const returning = engine === 'claude' ? Boolean(this.meta.sdkSessionId) : Boolean(this.meta.geminiSessionId);
+    const returning = Boolean(
+      engine === 'claude' ? this.meta.sdkSessionId : engine === 'gemini' ? this.meta.geminiSessionId : this.meta.codexThreadId,
+    );
     this.appendEvent({
       type: 'status',
       status: this.status,
@@ -1174,9 +1492,10 @@ export class DaemonSession {
       this.clearPersistedPending();
       this.stopStatusWatch();
       this.namedIncident = null;
-      if (this.engine === 'gemini') {
-        // Nothing runs a Gemini turn now: say so, or the chat reads as working for ever.
+      if (this.engine !== 'claude') {
+        // Nothing runs a Gemini or Codex turn now: say so, or the chat reads as working for ever.
         void this.gemini?.stop();
+        void this.codex?.stop();
         this.status = 'error';
       }
       this.appendEvent({
@@ -1187,11 +1506,9 @@ export class DaemonSession {
           : opts.overloaded
             ? `${ENGINE_NAMES[this.engine]}'s servers were still overloaded after ${maxAttempts} automatic retries over ${humanSpan(maxAttempts * OVERLOAD_RETRY_MS)} — giving up. This is not a rate limit and not your quota. Send the message again when you're ready.`
             : opts.launchFailed
-              ? `${this.engine === 'gemini' ? 'Antigravity (agy)' : 'Claude Code'} still could not be started after ${maxAttempts} attempts — giving up. Send the message again when you're ready.`
+              ? `${LAUNCHER_NAMES[this.engine]} still could not be started after ${maxAttempts} attempts — giving up. Send the message again when you're ready.`
               : `Still rate limited after ${maxAttempts} automatic retries — giving up. Send the message again when you're ready.`,
-        ...(!opts.stalled && !opts.overloaded && !opts.launchFailed && this.engine === 'claude' && this.callbacks.geminiAvailable?.() === true
-          ? { action: 'gemini' as const }
-          : {}),
+        ...(!opts.stalled && !opts.overloaded && !opts.launchFailed && this.engine === 'claude' ? this.offerOtherEngine() : {}),
       });
       return;
     }
@@ -1232,6 +1549,7 @@ export class DaemonSession {
       // where the existing query cannot be reused.
       this.disposeActiveQuery();
       void this.gemini?.stop();
+      void this.codex?.stop();
     }
     this.consecutiveRetries = attempts;
     this.pending = { text, retryAt: decision.retryAt, attempts };
@@ -1243,18 +1561,26 @@ export class DaemonSession {
     );
     // Out of Claude with nowhere left to switch to: offer Gemini, when it is
     // signed in here. Offered, not done -- the person decides.
-    const offerGemini =
-      !opts.stalled && !opts.overloaded && !opts.launchFailed && !decision.switchedTo && offersGemini(decision.why) &&
-      this.engine === 'claude' && this.callbacks.geminiAvailable?.() === true;
+    const offer =
+      !opts.stalled && !opts.overloaded && !opts.launchFailed && !decision.switchedTo && offersGemini(decision.why) && this.engine === 'claude'
+        ? this.offerOtherEngine()
+        : {};
     this.appendEvent({
       type: 'status',
       status: 'error',
       detail: limitNotice(decision, new Date(decision.retryAt).toISOString(), this.engine),
-      ...(offerGemini ? { action: 'gemini' as const } : {}),
+      ...offer,
     });
     this.scheduleRetry();
     // Anthropic's status page says nothing about Google's servers.
     if (opts.overloaded && this.engine === 'claude') this.watchStatusPage();
+  }
+
+  /** Out of Claude: offer Gemini when it is signed in here, else Codex. Offered, never done for you. */
+  private offerOtherEngine(): { action?: 'gemini' | 'codex' } {
+    if (this.callbacks.geminiAvailable?.() === true) return { action: 'gemini' };
+    if (this.callbacks.codexAvailable?.() === true) return { action: 'codex' };
+    return {};
   }
 
   /**
@@ -1555,7 +1881,9 @@ export class DaemonSession {
     const switched =
       this.engine === 'gemini'
         ? (this.callbacks.beforeGeminiRetry?.(this.meta.id, activeGeminiModel) ?? null)
-        : this.callbacks.beforeRetry(this.meta.id);
+        : this.engine === 'codex'
+          ? (this.callbacks.beforeCodexRetry?.(this.meta.id) ?? null)
+          : this.callbacks.beforeRetry(this.meta.id);
     this.callbacks.log(
       `session ${this.meta.id} sending "${RESUME_MESSAGE}" (attempt ${pending.attempts}` +
         `${switched ? `, on account ${switched}` : ''})`,
@@ -1667,6 +1995,7 @@ export class DaemonSession {
     this.effectiveCwd = '';
     this.disposeActiveQuery();
     void this.gemini?.stop();
+    void this.codex?.stop();
     this.callbacks.onMetaChanged();
     this.callbacks.log(`session ${this.meta.id} moved from ${from} to ${cwd}`);
     this.appendEvent({ type: 'status', status: this.status, detail: `Working folder changed to ${cwd}. The next message runs there.` });
@@ -1742,6 +2071,12 @@ export class DaemonSession {
       if (!this.gemini?.running && this.status === 'running') this.setStatus('idle', 'Stopped.');
       return;
     }
+    if (this.engine === 'codex') {
+      this.codex?.cancel();
+      // A turn Codex is running ends through turn/interrupt; with none, nothing else would.
+      if (!this.codex?.running && this.status === 'running') this.setStatus('idle', 'Stopped.');
+      return;
+    }
     await this.activeQuery?.interrupt();
   }
 
@@ -1793,6 +2128,25 @@ export class DaemonSession {
     model?: string | null;
     effort?: NonNullable<SessionMeta['effort']> | null;
   }): Promise<void> {
+    if (this.engine === 'codex') {
+      // Codex's model and effort are its own, sent with each turn; Claude's wait for the chat to come back.
+      if (opts.model !== undefined) {
+        if (opts.model && opts.model !== 'default') {
+          this.meta.codexModel = opts.model;
+          // An effort the newly chosen model does not offer would be refused.
+          if (opts.effort === undefined && this.meta.codexEffort) {
+            const known = this.callbacks.codexModels?.().find((m) => m.value === opts.model);
+            if (known?.effortLevels && !known.effortLevels.includes(this.meta.codexEffort)) delete this.meta.codexEffort;
+          }
+        } else delete this.meta.codexModel;
+      }
+      if (opts.effort !== undefined) {
+        if (opts.effort) this.meta.codexEffort = opts.effort;
+        else delete this.meta.codexEffort;
+      }
+      this.callbacks.onMetaChanged();
+      return;
+    }
     if (this.engine === 'gemini') {
       // Gemini's model and effort are its own; Claude's choices wait for the chat to come back.
       if (opts.model === undefined && opts.effort === undefined) return;
@@ -1926,8 +2280,10 @@ export class DaemonSession {
     this.activeQuery = null;
     const gemini = this.gemini;
     this.gemini = null;
+    const codex = this.codex;
+    this.codex = null;
     try {
-      await Promise.all([active?.close(), gemini?.stop()]);
+      await Promise.all([active?.close(), gemini?.stop(), codex?.stop()]);
     } catch {
       // already closed/gone
     }
@@ -1994,6 +2350,16 @@ export class DaemonSession {
     const g = this.gemini;
     this.gemini = null;
     void g?.stop();
+  }
+
+  /**
+   * Tear down the live Codex app-server only -- the session stays alive so the
+   * next turn starts a fresh one under the new Codex account (CODEX_HOME).
+   */
+  disposeCodex(): void {
+    const c = this.codex;
+    this.codex = null;
+    void c?.stop();
   }
 
   /**

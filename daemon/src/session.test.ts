@@ -1586,3 +1586,28 @@ test('/mcp typed in a chat is not sent to Claude Code; the chat lists the server
   internals.activeQuery = null;
   internals.input = null;
 });
+
+/**
+ * A chat that moved across subjects is named for all of them: the namer is told
+ * the names it wore (not the folder placeholder) and an umbrella answer is taken.
+ */
+test('naming: a chat that covered several subjects gets one name for all of them', async () => {
+  const s = makeSession(`umbrella-${Date.now()}`, { cwd: '/home/me/shalyto-aws' }) as unknown as Namable;
+  s.meta.title = 'shl|Finance agent';
+  s.meta.titledAt = 0;
+  s.meta.turns = 5;
+  s.meta.pastTitles = ['shalyto-aws-general', 'shl|Redact secrets drift', 'shl|Access roles', 'shl|Website SSL errors'];
+  let asked: { past?: string[]; current?: string } = {};
+  const umbrella = async (opts: unknown) => {
+    asked = opts as typeof asked;
+    return 'Infra control';
+  };
+  s.namer = umbrella;
+  await s.maybeRetitle();
+  assert.deepEqual(asked.past, ['Redact secrets drift', 'Access roles', 'Website SSL errors'], 'past names, untagged, without the placeholder');
+  assert.equal(asked.current, 'Finance agent');
+  s.meta.titledAt = 0;
+  s.namer = umbrella;
+  await s.maybeRetitle();
+  assert.equal(s.meta.title, 'shl|Infra control');
+});

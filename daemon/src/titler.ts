@@ -374,6 +374,7 @@ export function titlePrompt(
   branches: string[] = [],
   issue = '',
   current = '',
+  past: string[] = [],
 ): string {
   const body = exchanges
     .map((e) => `<${e.role}>\n${e.text}\n</${e.role}>`)
@@ -407,10 +408,21 @@ export function titlePrompt(
   const already = current
     ? `\n\nThis conversation is currently called "${current}". It has been working for a while since that was chosen. If it is still about the same thing, reply with that name unchanged. Give a different name only if the subject has genuinely become something else.`
     : '';
+  // The names it wore before. Three different subjects in one tab is a tab for
+  // all of them, not for whichever came last: "Finance agent" over a chat that
+  // was also access roles, secrets and SSL is right for an hour and wrong for
+  // the chat.
+  const before = past.length
+    ? `\n\nThis conversation was earlier called: ${past.map((t) => `"${t}"`).join(', ')}.${
+        past.length >= 2
+          ? ' It has moved across several subjects. Do not name the newest one: name what they all belong to, the system, product or job the person is running here, the way a team would name the channel they all go in ("Shalyto control", "Release ops", "Billing backend"). If the current name already covers them all, keep it.'
+          : ''
+      }`
+    : '';
   const subject = vocabulary.length
     ? `\n\nWords this session keeps returning to, most frequent first:\n${vocabulary.join(', ')}`
     : '';
-  return `Name this conversation for a tab strip.${already}${worked}${many}${subject}\n\n${body}${others}`;
+  return `Name this conversation for a tab strip.${already}${before}${worked}${many}${subject}\n\n${body}${others}`;
 }
 
 /**
@@ -630,6 +642,9 @@ const SYSTEM_PROMPT = [
   'test runs and reviews are how the work proceeds, not what it is, unless the',
   'person asked about that thing itself. Do not name the general area either',
   '("frontend work"), which fits every other tab too.',
+  'A conversation that has covered several different subjects is the exception:',
+  'it is named for what ties them together -- the system, product or job being',
+  'run -- not for the latest subject, so the name stays true as it moves on.',
   'Never repeat the project name, and never use filler that would fit any session:',
   'work, fix, issue, task, testing, update, review, changes.',
   'If other tabs are listed, yours must be distinguishable from all of them: when',
@@ -690,6 +705,8 @@ export interface TitleRequest {
   issue?: string;
   /** What the tab is called now, so a continuation keeps its name. */
   current?: string;
+  /** Names it wore before, without their tags: several means several subjects. */
+  past?: string[];
   /** The account this session runs on, so the naming is billed where the work is. */
   configDir: string;
   /** Where the throwaway transcript lands; not the session's own directory. */
@@ -715,6 +732,7 @@ export async function generateTitle(
         req.branches ?? [],
         req.issue ?? '',
         req.current ?? '',
+        req.past ?? [],
       ),
       options: {
         model: TITLE_MODEL,

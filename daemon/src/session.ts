@@ -1846,6 +1846,8 @@ export class DaemonSession {
       // Without its tag: shown `blp|X`, the namer answered `Blp|X` and the tag
       // went on twice.
       current: withoutTag(this.meta.title),
+      // Placeholders the chat was created with are not subjects it covered.
+      past: (this.meta.pastTitles ?? []).filter((t) => t.includes('|')).map(withoutTag),
       siblings: this.callbacks.siblingTitles(this.meta.id, this.meta.cwd),
       project,
       configDir: this.account ?? accountsStore.dirs.claudeDir,

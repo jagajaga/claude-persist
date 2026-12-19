@@ -1015,3 +1015,13 @@ test('tag: an answer that brings its own tag loses it', () => {
   assert.equal(cleanTitle('Blp|one message one video'), 'one message one video');
   assert.equal(cleanTitle('blp|cld|Tab names'), 'Tab names');
 });
+
+test('the namer is told the names a chat wore, and to name them all once there are several', () => {
+  const one = titlePrompt([{ role: 'user', text: 'set up the finance agent' }], [], [], [], '', 'Finance agent', ['Access roles']);
+  assert.match(one, /earlier called: "Access roles"/);
+  assert.doesNotMatch(one, /several subjects/);
+  const many = titlePrompt([{ role: 'user', text: 'set up the finance agent' }], [], [], [], '', 'Finance agent', ['Access roles', 'Website SSL errors']);
+  assert.match(many, /"Access roles", "Website SSL errors"/);
+  assert.match(many, /several subjects\. Do not name the newest one/);
+  assert.doesNotMatch(titlePrompt([{ role: 'user', text: 'set up the finance agent' }]), /earlier called/);
+});

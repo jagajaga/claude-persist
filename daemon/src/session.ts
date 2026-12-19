@@ -509,6 +509,8 @@ export class DaemonSession {
   /** Runs this chat's turns while it is on Gemini; created on its first message there. */
   private gemini: GeminiRunner | null = null;
   /** Runs this chat's turns while it is on Codex; created on its first message there. */
+  /** The Codex app-server being let go, until it has exited. */
+  private codexStopping: Promise<void> | null = null;
   private codex: CodexRunner | null = null;
   /** Engines whose own conversation was lost: their next message is told the recent chat. */
   private readonly lostContext = new Set<Engine>();
@@ -1115,7 +1117,11 @@ export class DaemonSession {
     this.codex = new CodexRunner(
       this.codexHost(),
       () => this.callbacks.codexCommand?.(this.meta.id) ?? null,
-      canInstall ? () => this.callbacks.ensureCodex!() : undefined,
+      async () => {
+        // The app-server being let go (another account's) still holds the thread's writer lock until it is gone.
+        await this.codexStopping;
+        if (canInstall) await this.callbacks.ensureCodex!();
+      },
     );
     return true;
   }
@@ -2372,7 +2378,12 @@ export class DaemonSession {
   disposeCodex(): void {
     const c = this.codex;
     this.codex = null;
-    void c?.stop();
+    if (!c) return;
+    const stopping = c.stop().catch(() => {});
+    this.codexStopping = stopping;
+    void stopping.then(() => {
+      if (this.codexStopping === stopping) this.codexStopping = null;
+    });
   }
 
   /**

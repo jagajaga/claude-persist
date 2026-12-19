@@ -16,6 +16,7 @@
 //   FAKE_CODEX_LOG          append every message we receive, one JSON per line
 //   FAKE_CODEX_ENV_LOG      write CODEX_HOME and CLAUDE_PERSIST_SESSION it started with to this file
 //   FAKE_CODEX_RESUME_FAIL  thread/resume is refused (no rollout)
+//   FAKE_CODEX_WRITER_BUSY  thread/resume is refused this many times: another app-server still writes the thread
 //   FAKE_CODEX_FORK_FAIL    thread/fork is refused
 //   FAKE_CODEX_HANG         a turn streams one delta, then waits to be interrupted
 //   FAKE_CODEX_SIMPLE       a turn only answers (no tools, no approvals)
@@ -38,11 +39,16 @@ if (process.env.FAKE_CODEX_CRASH) {
 if (process.env.FAKE_CODEX_ENV_LOG) {
   fs.writeFileSync(
     process.env.FAKE_CODEX_ENV_LOG,
-    JSON.stringify({ CODEX_HOME: process.env.CODEX_HOME ?? null, CLAUDE_PERSIST_SESSION: process.env.CLAUDE_PERSIST_SESSION ?? null }),
+    JSON.stringify({
+      CODEX_HOME: process.env.CODEX_HOME ?? null,
+      CODEX_SQLITE_HOME: process.env.CODEX_SQLITE_HOME ?? null,
+      CLAUDE_PERSIST_SESSION: process.env.CLAUDE_PERSIST_SESSION ?? null,
+    }),
   );
 }
 
 const log = process.env.FAKE_CODEX_LOG;
+let writerBusy = Number(process.env.FAKE_CODEX_WRITER_BUSY ?? 0);
 const out = (m) => process.stdout.write(`${JSON.stringify(m)}\n`);
 const notify = (method, params) => out({ method, params: { ...params }, emittedAtMs: Date.now() });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -195,7 +201,9 @@ async function runTurn(threadId, turnId, input, cwd) {
     // A command outside the sandbox: asked for.
     const cmdId = uuid();
     const command = "/bin/bash -lc 'ls -la'";
-    const cmd = { type: 'commandExecution', id: cmdId, pluginId: null, scriptPath: null, command, cwd, processId: null, source: 'agent', status: 'inProgress', commandActions: [{ type: 'unknown', command: 'ls -la' }], aggregatedOutput: null, exitCode: null, durationMs: null };
+    // FAKE_CODEX_READS: Codex parsed it as a listing, as it does a real 'ls'.
+    const commandActions = process.env.FAKE_CODEX_READS ? [{ type: 'listFiles', command: 'ls -la', path: null }] : [{ type: 'unknown', command: 'ls -la' }];
+    const cmd = { type: 'commandExecution', id: cmdId, pluginId: null, scriptPath: null, command, cwd, processId: null, source: 'agent', status: 'inProgress', commandActions, aggregatedOutput: null, exitCode: null, durationMs: null };
     started(threadId, turnId, cmd);
     const cmdAnswer = await ask('item/commandExecution/requestApproval', {
       kind: 'command',
@@ -208,7 +216,7 @@ async function runTurn(threadId, turnId, input, cwd) {
       reason: 'Needs to read outside the workspace',
       command,
       cwd,
-      commandActions: [{ type: 'unknown', command: 'ls -la' }],
+      commandActions,
     });
     if (interrupted) return end('interrupted');
     if (cmdAnswer?.decision === 'accept') {
@@ -371,6 +379,10 @@ async function handle(msg) {
       return;
     }
     case 'thread/resume': {
+      if (writerBusy > 0) {
+        writerBusy--;
+        return refuse(`thread ${params.threadId} already has an active writer`);
+      }
       if (process.env.FAKE_CODEX_RESUME_FAIL || !threads.has(params.threadId)) return refuse(`no rollout found for thread id ${params.threadId}`);
       return reply(threadAnswer(thread(params.threadId), params));
     }

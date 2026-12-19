@@ -15,7 +15,7 @@ import type { SessionMeta } from './registry.js';
 import { AcpConnection, AcpError } from './acp.js';
 import { codexLimitsFrom, codexModelsFrom, type CodexCommand } from './codexServer.js';
 import { BOARD_INSTRUCTIONS, BOARD_SERVER } from './boardMcp.js';
-import { codexThreadConfig } from './codexSetup.js';
+import { codexSharedHome, codexThreadConfig, shareCodexThreads } from './codexSetup.js';
 import { codexItemResult, codexItemTools, planAsTodos, type CodexShownTool } from './codexTools.js';
 import type { GeminiToolActivity, GeminiToolActivityItem } from './geminiRunner.js';
 
@@ -113,48 +113,69 @@ function num(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 }
 
+/** How long a thread another app-server still writes is waited for: 10 x 500 ms. */
+const WRITER_RETRIES = 10;
+const WRITER_RETRY_MS = 500;
+
 // ---------------------------------------------------------------- permissions
 
 export type CodexApprovalPolicy = 'never' | 'on-request' | 'untrusted';
 export type CodexSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
 
 /**
- * How a chat's permission mode runs on Codex. Bypass runs unsandboxed and is
- * never asked about; plan is a read-only sandbox; default and acceptEdits work
- * in the folder and ask (on-request) for anything past it, the asking routed
- * to the person by codexApprovalRoute.
+ * How a chat's permission mode runs on Codex. Codex's own sandbox is never
+ * used, as Claude has none: every mode runs with full access, and permission
+ * comes from approvals. Bypass and super bypass are never asked; every other
+ * mode runs 'untrusted', so Codex asks before each command and each file change
+ * and codexApprovalRoute decides who answers.
  */
 export function codexPolicy(
   mode: SessionMeta['permissionMode'],
   autoApprove?: boolean,
 ): { approvalPolicy: CodexApprovalPolicy; sandbox: CodexSandboxMode; sandboxPolicy: Json } {
-  if (autoApprove || mode === 'bypassPermissions') {
-    return { approvalPolicy: 'never', sandbox: 'danger-full-access', sandboxPolicy: { type: 'dangerFullAccess' } };
-  }
-  if (mode === 'plan') {
-    return { approvalPolicy: 'on-request', sandbox: 'read-only', sandboxPolicy: { type: 'readOnly', networkAccess: false } };
-  }
-  return {
-    approvalPolicy: 'on-request',
-    sandbox: 'workspace-write',
-    sandboxPolicy: { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false },
-  };
+  const approvalPolicy: CodexApprovalPolicy = autoApprove || mode === 'bypassPermissions' ? 'never' : 'untrusted';
+  return { approvalPolicy, sandbox: 'danger-full-access', sandboxPolicy: { type: 'dangerFullAccess' } };
 }
 
 /** What kind of thing Codex asks to be allowed. */
 export type CodexApprovalKind = 'command' | 'fileChange' | 'permissions' | 'mcp';
 
+/** Anything in a command line that can write, delete or run something else, even inside a read. */
+const UNSAFE_IN_READ = /[>;&`]|\$\(|<\(|(^|\s)-(delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)\b|\bsed\b[^|]*\s-[A-Za-z]*i|(^|\s)--in-place\b|(^|\s)--output\b/;
+
 /**
- * Who answers an approval: allowed outright (bypass, super bypass, and file
- * edits under acceptEdits), refused outright (file edits in plan mode, as
- * Claude's plan mode refuses them), or put to the person.
+ * Whether a command only reads: Codex parsed every part of it as a read, a
+ * listing or a search, and nothing in it redirects, chains or deletes. Codex
+ * 0.179 asks about such commands even under 'untrusted' ('ls' included), so
+ * the daemon lets them run itself, as Claude runs its read tools unasked.
  */
-export function codexApprovalRoute(kind: CodexApprovalKind, mode: SessionMeta['permissionMode'], autoApprove?: boolean): 'allow' | 'deny' | 'ask' {
-  if (autoApprove || mode === 'bypassPermissions') return 'allow';
-  if (kind === 'fileChange') {
-    if (mode === 'acceptEdits') return 'allow';
-    if (mode === 'plan') return 'deny';
+export function codexReadOnlyCommand(command: unknown, actions: unknown): boolean {
+  if (!Array.isArray(actions) || actions.length === 0) return false;
+  const lines = [typeof command === 'string' ? command : ''];
+  for (const a of actions) {
+    const action = a && typeof a === 'object' ? (a as Json) : null;
+    if (!action || !['read', 'listFiles', 'search'].includes(action.type as string)) return false;
+    if (typeof action.command === 'string') lines.push(action.command);
   }
+  return !lines.some((l) => UNSAFE_IN_READ.test(l));
+}
+
+/**
+ * Who answers an approval: allowed outright (bypass, super bypass, commands
+ * that only read, and file edits under acceptEdits), refused outright (in plan
+ * mode every edit, command and widening of access, as Claude's plan mode
+ * refuses them), or put to the person.
+ */
+export function codexApprovalRoute(
+  kind: CodexApprovalKind,
+  mode: SessionMeta['permissionMode'],
+  autoApprove?: boolean,
+  readOnly?: boolean,
+): 'allow' | 'deny' | 'ask' {
+  if (autoApprove || mode === 'bypassPermissions') return 'allow';
+  if (kind === 'command' && readOnly) return 'allow';
+  if (mode === 'plan') return kind === 'mcp' ? 'ask' : 'deny';
+  if (kind === 'fileChange' && mode === 'acceptEdits') return 'allow';
   return 'ask';
 }
 
@@ -485,12 +506,30 @@ export class CodexRunner {
     };
   }
 
+  /**
+   * Reopen a thread. An app-server still letting go of it (the account the
+   * chat just left) holds its writer lock for a moment, so that is waited out.
+   */
+  private async resume(conn: AcpConnection, threadId: string, params: Json): Promise<Json> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await conn.request('thread/resume', { threadId, excludeTurns: true, ...params });
+      } catch (err) {
+        if (!(err instanceof AcpError) || !/active writer/i.test(err.message) || attempt >= WRITER_RETRIES || !conn.alive) throw err;
+        await new Promise((r) => setTimeout(r, WRITER_RETRY_MS));
+      }
+    }
+  }
+
   private async open(): Promise<AcpConnection> {
     const meta = this.host.meta;
     const cwd = this.host.workingDirectory();
     await this.ensureInstalled?.();
     const command = this.command();
     if (!command) throw new Error('Codex is not installed on this server');
+    // A home signed in since the last sync gets the shared thread store before its first thread.
+    const home = command.env.CODEX_HOME;
+    if (home && !command.env.CODEX_SQLITE_HOME) shareCodexThreads(codexSharedHome(), [home], (m) => this.host.log(m));
     const conn = new AcpConnection(
       { cmd: command.command, args: command.args },
       cwd,
@@ -528,7 +567,12 @@ export class CodexRunner {
           }
         },
       },
-      { ...command.env, CLAUDE_PERSIST_SESSION: meta.id },
+      {
+        ...command.env,
+        // Every account's home keeps its threads' index in the default home, so a chat moved to another account reopens its thread.
+        CODEX_SQLITE_HOME: command.env.CODEX_SQLITE_HOME ?? codexSharedHome(),
+        CLAUDE_PERSIST_SESSION: meta.id,
+      },
       'Codex',
     );
     this.conn = conn;
@@ -561,7 +605,7 @@ export class CodexRunner {
       this.host.metaChanged();
     } else if (previous) {
       try {
-        opened = await conn.request('thread/resume', { threadId: previous, excludeTurns: true, ...params });
+        opened = await this.resume(conn, previous, params);
       } catch (err) {
         if (!(err instanceof AcpError) || !conn.alive) throw err;
         this.host.log(`session ${meta.id} could not reopen Codex thread ${previous}: ${err.message}`);
@@ -890,9 +934,9 @@ export class CodexRunner {
 
   // ------------------------------------------------------------ approvals
 
-  private async decide(kind: CodexApprovalKind, toolName: string, input: Json): Promise<boolean> {
+  private async decide(kind: CodexApprovalKind, toolName: string, input: Json, readOnly?: boolean): Promise<boolean> {
     const meta = this.host.meta;
-    const route = codexApprovalRoute(kind, meta.permissionMode, meta.autoApprove);
+    const route = codexApprovalRoute(kind, meta.permissionMode, meta.autoApprove, readOnly);
     if (route === 'allow') return true;
     if (route === 'deny') return false;
     return this.host.askPermission(toolName, input);
@@ -923,7 +967,8 @@ export class CodexRunner {
           commandActions: params.commandActions ?? [],
         };
         const card = this.cardFor(itemId, fallback);
-        const allow = await this.decide('command', card.toolName, { ...card.input, ...(str(params.reason) ? { reason: params.reason } : {}) });
+        const readOnly = codexReadOnlyCommand(params.command, params.commandActions);
+        const allow = await this.decide('command', card.toolName, { ...card.input, ...(str(params.reason) ? { reason: params.reason } : {}) }, readOnly);
         return { decision: allow ? 'accept' : 'decline' };
       }
       case 'item/fileChange/requestApproval': {

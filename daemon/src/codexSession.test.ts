@@ -231,17 +231,30 @@ test('a Codex turn becomes the same events a Claude turn makes', async (t) => {
     { value: 'gpt-6.2-sol', displayName: 'GPT-6.2-Sol', effortLevels: ['low', 'medium', 'high'] },
   ]);
   assert.ok(h.calls.includes('onCodexTurnFinished'));
-  // The handshake, then a thread in the chat's folder, asking on-request in a workspace sandbox.
+  // The handshake, then a thread in the chat's folder, unsandboxed and asking about all but safe reads.
   const methods = h.received().map((m) => m.method).filter((m) => m && m !== 'model/list');
   assert.deepEqual(methods.slice(0, 3), ['initialize', 'initialized', 'thread/start']);
   const start = request(h, 'thread/start')!.params!;
   assert.equal(start.cwd, '/tmp');
-  assert.equal(start.approvalPolicy, 'on-request');
-  assert.equal(start.sandbox, 'workspace-write');
+  assert.equal(start.approvalPolicy, 'untrusted');
+  assert.equal(start.sandbox, 'danger-full-access');
   assert.deepEqual((start.config as Record<string, unknown>).project_doc_fallback_filenames, ['CLAUDE.md']);
   const turn = request(h, 'turn/start')!.params!;
   assert.deepEqual(turn.input, [{ type: 'text', text: 'Create hello.txt and list the folder', text_elements: [] }]);
-  assert.equal((turn.sandboxPolicy as Record<string, unknown>).type, 'workspaceWrite');
+  assert.equal(turn.approvalPolicy, 'untrusted');
+  assert.deepEqual(turn.sandboxPolicy, { type: 'dangerFullAccess' });
+});
+
+test('a command Codex parsed as a read runs without asking; the edit is still asked', async (t) => {
+  const h = harness({ env: { FAKE_CODEX_READS: '1' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('go');
+  await until('the file permission', () => !!pendingAsk(h));
+  assert.equal(pendingAsk(h)!.toolName, 'Write');
+  h.session.resolvePermission(pendingAsk(h)!.requestId, true);
+  await done(h);
+  assert.equal(of(h, 'permission_request').length, 1);
+  assert.deepEqual(answers(h), [{ decision: 'accept' }, { decision: 'accept' }]);
 });
 
 test('a refused permission declines it, and the card says so', async (t) => {
@@ -298,17 +311,26 @@ test('super bypass answers every approval yes', async (t) => {
   assert.equal(request(h, 'turn/start')!.params!.approvalPolicy, 'never');
 });
 
-test('plan mode is a read-only sandbox, and file changes are refused without asking', async (t) => {
+test('plan mode refuses commands and file changes without asking, unsandboxed', async (t) => {
   const h = harness({ meta: { permissionMode: 'plan' } });
   t.after(() => h.session.dispose());
   h.session.sendMessage('go');
-  await until('the command permission', () => !!pendingAsk(h));
-  h.session.resolvePermission(pendingAsk(h)!.requestId, true);
   await done(h);
-  assert.equal(of(h, 'permission_request').length, 1);
+  assert.equal(of(h, 'permission_request').length, 0);
+  assert.deepEqual(answers(h), [{ decision: 'decline' }, { decision: 'decline' }]);
+  const start = request(h, 'thread/start')!.params!;
+  assert.equal(start.approvalPolicy, 'untrusted');
+  assert.equal(start.sandbox, 'danger-full-access');
+  assert.deepEqual(request(h, 'turn/start')!.params!.sandboxPolicy, { type: 'dangerFullAccess' });
+});
+
+test('plan mode still runs a command that only reads', async (t) => {
+  const h = harness({ meta: { permissionMode: 'plan' }, env: { FAKE_CODEX_READS: '1' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('go');
+  await done(h);
+  assert.equal(of(h, 'permission_request').length, 0);
   assert.deepEqual(answers(h), [{ decision: 'accept' }, { decision: 'decline' }]);
-  assert.equal(request(h, 'thread/start')!.params!.sandbox, 'read-only');
-  assert.deepEqual(request(h, 'turn/start')!.params!.sandboxPolicy, { type: 'readOnly', networkAccess: false });
 });
 
 test('a chat Codex ran before resumes its thread, with the chosen model and effort', async (t) => {
@@ -555,13 +577,37 @@ test('the task board and Claude’s MCP servers reach Codex as thread config', a
   assert.deepEqual(panel.servers.map((r) => [r.name, r.status]).sort(), [['hands', 'configured'], ['taskboard', 'connected']]);
 });
 
-test('Codex runs under the chat’s Codex home, with CLAUDE_PERSIST_SESSION', async (t) => {
+test('Codex runs under the chat’s Codex home, sharing the default home’s threads, with CLAUDE_PERSIST_SESSION', async (t) => {
   const envLog = path.join(tmpHome, `env-${Date.now()}.json`);
-  const h = harness({ meta: { permissionMode: 'bypassPermissions' }, env: { FAKE_CODEX_SIMPLE: '1', FAKE_CODEX_ENV_LOG: envLog }, codexHome: '/tmp/codex-home-x' });
+  const home = path.join(tmpHome, '.codex-accounts', 'work');
+  // A thread the account wrote before its storage was shared: moved, not lost.
+  const old = path.join(home, 'sessions', '2026', '12', '01', 'rollout-old.jsonl');
+  fs.mkdirSync(path.dirname(old), { recursive: true });
+  fs.writeFileSync(old, '{}\n');
+  fs.writeFileSync(path.join(home, 'auth.json'), '{"own":true}');
+  const h = harness({ meta: { permissionMode: 'bypassPermissions' }, env: { FAKE_CODEX_SIMPLE: '1', FAKE_CODEX_ENV_LOG: envLog }, codexHome: home });
   t.after(() => h.session.dispose());
   h.session.sendMessage('go');
   await done(h);
-  assert.deepEqual(JSON.parse(fs.readFileSync(envLog, 'utf8')), { CODEX_HOME: '/tmp/codex-home-x', CLAUDE_PERSIST_SESSION: h.session.meta.id });
+  const shared = path.join(tmpHome, '.codex');
+  assert.deepEqual(JSON.parse(fs.readFileSync(envLog, 'utf8')), { CODEX_HOME: home, CODEX_SQLITE_HOME: shared, CLAUDE_PERSIST_SESSION: h.session.meta.id });
+  for (const dir of ['sessions', 'archived_sessions', 'thread-writer-locks']) {
+    assert.ok(fs.lstatSync(path.join(home, dir)).isSymbolicLink(), dir);
+    assert.equal(fs.realpathSync(path.join(home, dir)), fs.realpathSync(path.join(shared, dir)));
+  }
+  assert.equal(fs.readFileSync(path.join(shared, 'sessions', '2026', '12', '01', 'rollout-old.jsonl'), 'utf8'), '{}\n');
+  assert.ok(!fs.lstatSync(path.join(home, 'auth.json')).isSymbolicLink());
+  assert.equal(fs.existsSync(path.join(shared, 'auth.json')), false);
+});
+
+test('a thread the account just left still writes is waited for, then reopened', async (t) => {
+  const h = harness({ meta: { permissionMode: 'bypassPermissions', codexThreadId: KNOWN_THREAD }, env: { FAKE_CODEX_SIMPLE: '1', FAKE_CODEX_WRITER_BUSY: '2' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('carry on');
+  await done(h);
+  assert.equal(h.received().filter((m) => m.method === 'thread/resume').length, 3);
+  assert.equal(h.received().filter((m) => m.method === 'thread/start').length, 0);
+  assert.equal(h.session.meta.codexThreadId, KNOWN_THREAD);
 });
 
 test('a question Codex asks is put to the person, and the answer goes back', async (t) => {

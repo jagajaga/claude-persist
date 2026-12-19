@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { codexHomes, codexMcpServers, codexThreadConfig, syncCodexSetup } from './codexSetup.js';
+import { codexHomes, codexMcpServers, codexThreadConfig, shareCodexThreads, syncCodexSetup } from './codexSetup.js';
 
 function tmp(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'cp-codex-setup-'));
@@ -58,4 +58,37 @@ test('Claude’s MCP servers become Codex config, with the sign-in they borrow a
   });
   assert.deepEqual(codexThreadConfig(servers), { project_doc_fallback_filenames: ['CLAUDE.md'], mcp_servers: servers });
   assert.deepEqual(codexThreadConfig({}), { project_doc_fallback_filenames: ['CLAUDE.md'] });
+});
+
+test('named homes share the default home’s threads; their own are moved over, auth.json stays theirs', (t) => {
+  const root = tmp();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const shared = path.join(root, '.codex');
+  const work = path.join(root, '.codex-accounts', 'work');
+  const spare = path.join(root, '.codex-accounts', 'spare');
+  fs.mkdirSync(path.join(shared, 'sessions', '2026', '12'), { recursive: true });
+  fs.writeFileSync(path.join(shared, 'sessions', '2026', '12', 'a.jsonl'), 'default');
+  fs.writeFileSync(path.join(shared, 'auth.json'), 'default-login');
+  fs.mkdirSync(path.join(work, 'sessions', '2026', '12'), { recursive: true });
+  fs.writeFileSync(path.join(work, 'sessions', '2026', '12', 'b.jsonl'), 'work');
+  // A name the default already has is not overwritten: that folder stays the home's own.
+  fs.writeFileSync(path.join(work, 'sessions', '2026', '12', 'a.jsonl'), 'clash');
+  fs.writeFileSync(path.join(work, 'auth.json'), 'work-login');
+  fs.mkdirSync(spare, { recursive: true });
+  const logs: string[] = [];
+  shareCodexThreads(shared, [shared, work, spare], (m) => logs.push(m));
+  shareCodexThreads(shared, [shared, work, spare], (m) => logs.push(m)); // idempotent
+
+  for (const dir of ['sessions', 'archived_sessions', 'thread-writer-locks']) {
+    assert.ok(fs.lstatSync(path.join(spare, dir)).isSymbolicLink(), `spare ${dir}`);
+    assert.equal(fs.realpathSync(path.join(spare, dir)), fs.realpathSync(path.join(shared, dir)));
+    assert.ok(!fs.lstatSync(path.join(shared, dir)).isSymbolicLink(), `default ${dir}`);
+  }
+  assert.equal(fs.readFileSync(path.join(shared, 'sessions', '2026', '12', 'b.jsonl'), 'utf8'), 'work');
+  assert.equal(fs.readFileSync(path.join(shared, 'sessions', '2026', '12', 'a.jsonl'), 'utf8'), 'default');
+  assert.ok(!fs.lstatSync(path.join(work, 'sessions')).isSymbolicLink());
+  assert.ok(logs.some((l) => /work.*kept its own sessions/.test(l)));
+  assert.ok(fs.lstatSync(path.join(work, 'thread-writer-locks')).isSymbolicLink());
+  assert.equal(fs.readFileSync(path.join(work, 'auth.json'), 'utf8'), 'work-login');
+  assert.equal(fs.readFileSync(path.join(shared, 'auth.json'), 'utf8'), 'default-login');
 });

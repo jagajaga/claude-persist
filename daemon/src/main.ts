@@ -53,7 +53,7 @@ import { panel, reconnect as mcpReconnect, setEnabled as mcpSetEnabled, signIn a
 import { GEMINI_STATUS_TTL_MS, GeminiLogins, GeminiState, agyAcpCommand, agyBinary, geminiQuotaBack, splitGeminiModelId } from './gemini.js';
 import { GeminiAccountsStore, GeminiRotation, geminiAccountEmail, geminiAccountIdentity, shareGeminiConfig } from './geminiAccounts.js';
 // codex-core: the Codex engine's runner side (see the "Codex core wiring" block).
-import { codexHomes, codexMcpServers, syncCodexSetup } from './codexSetup.js';
+import { codexHomes, codexMcpServers, codexSharedHome, shareCodexThreads, syncCodexSetup } from './codexSetup.js';
 import { CODEX_STATUS_TTL_MS, CodexInstaller, CodexLogins, CodexState, codexAppServerCommand, codexBinary, codexInstallDir, codexLimitsFrom, type CodexCommand } from './codexServer.js';
 import { CodexAccountsStore, CodexRotation, codexAccountDirs, codexLimitBack, hasCodexCredentials, type CodexKnown } from './codexAccounts.js';
 import { fetchOpenIncidents } from './statusPage.js';
@@ -596,10 +596,11 @@ const codexCallbacks = {
   },
 };
 
-/** CLAUDE.md and Claude's skills into every Codex home (AGENTS.md, skills/). */
+/** CLAUDE.md and Claude's skills into every Codex home (AGENTS.md, skills/), and one thread store for all of them. */
 function syncCodexHomes(claudeDir: string): void {
   try {
     syncCodexSetup({ claudeDir, codexHomes: codexHomes() }, logLine);
+    shareCodexThreads(codexSharedHome(), codexHomes(), logLine);
   } catch (err) {
     logLine(`syncing Codex setup failed: ${String(err)}`);
   }

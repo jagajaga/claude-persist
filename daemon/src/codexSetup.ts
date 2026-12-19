@@ -12,6 +12,15 @@
  *   overrides when it starts, so a sign-in token never lands in another file.
  * - A project's CLAUDE.md is read as Codex reads AGENTS.md
  *   (`project_doc_fallback_filenames`).
+ * - Threads are shared across accounts, so a chat moved to another account
+ *   carries on its thread: each named home's sessions/, archived_sessions/
+ *   and thread-writer-locks/ are links to the default home's, and every
+ *   app-server keeps its sqlite state (the thread index) in the default home
+ *   through CODEX_SQLITE_HOME. That env var, not links to the db files:
+ *   Codex versions their names (state_5.sqlite) and opens their -wal/-shm
+ *   beside the path it is given. Several app-servers on one sqlite db is what
+ *   Codex already does for chats on one account (WAL mode, a writer lock per
+ *   thread). auth.json stays each home's own.
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -32,6 +41,59 @@ export interface CodexSetupPaths {
 /** ~/.codex and every home under ~/.codex-accounts, existing or not (the default is made on first use). */
 export function codexHomes(home = os.homedir()): string[] {
   return [path.join(home, '.codex'), ...listAccountDirs(path.join(home, '.codex-accounts'))];
+}
+
+/** The default home: where every account's threads and their index live. */
+export function codexSharedHome(home = os.homedir()): string {
+  return path.join(home, '.codex');
+}
+
+/** What a named home shares with the default one, so its threads are the default's. */
+export const CODEX_SHARED_THREAD_DIRS = ['sessions', 'archived_sessions', 'thread-writer-locks'] as const;
+
+/** Move what `from` holds into `to`, keeping anything `to` already has; `from` is removed when emptied. */
+function mergeInto(from: string, to: string): void {
+  fs.mkdirSync(to, { recursive: true });
+  for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+    const src = path.join(from, entry.name);
+    const dest = path.join(to, entry.name);
+    if (entry.isDirectory() && !entry.isSymbolicLink()) mergeInto(src, dest);
+    else if (!fs.existsSync(dest)) fs.renameSync(src, dest);
+  }
+  try {
+    fs.rmdirSync(from);
+  } catch {
+    // something was left behind (a name taken in `to`): kept where it was
+  }
+}
+
+/**
+ * Point each named home's thread storage at the default home's. Threads a
+ * home already wrote are moved over first; auth.json and the rest are left.
+ * A home whose own folder cannot be emptied keeps it, and is logged.
+ */
+export function shareCodexThreads(defaultHome: string, homes: string[], log: (m: string) => void = () => {}): void {
+  for (const home of homes) {
+    if (path.resolve(home) === path.resolve(defaultHome)) continue;
+    const name = path.basename(home);
+    for (const dir of CODEX_SHARED_THREAD_DIRS) {
+      const shared = path.join(defaultHome, dir);
+      const own = path.join(home, dir);
+      try {
+        fs.mkdirSync(shared, { recursive: true });
+        const st = fs.lstatSync(own, { throwIfNoEntry: false });
+        if (st && !st.isSymbolicLink() && st.isDirectory()) mergeInto(own, shared);
+      } catch (err) {
+        log(`codex(${name}): could not share ${dir}: ${err instanceof Error ? err.message : String(err)}`);
+        continue;
+      }
+      if (fs.existsSync(own) && !fs.lstatSync(own).isSymbolicLink()) {
+        log(`codex(${name}): kept its own ${dir}; its threads are not shared`);
+        continue;
+      }
+      ensureSymlink(shared, own, log, `codex(${name}): shared ${dir} with ${path.basename(defaultHome)}`);
+    }
+  }
 }
 
 function isFile(p: string): boolean {

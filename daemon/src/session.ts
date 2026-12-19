@@ -21,6 +21,8 @@ import { pendingTurnPath, sessionLogPath } from './paths.js';
 import { ROTATE_THRESHOLD, allLogFiles, loadTailAndCount, readRange, rotateActiveLog } from './logStore.js';
 import { accountsStore, ensureSdkTranscript, sdkTranscriptExists, transcriptFiles } from './accounts.js';
 import { originalCall } from './agentCalls.js';
+import { codexSlash } from './codexSlash.js';
+import { elicitationContent, elicitationForm, elicitationUrlQuestion, type FormContent } from './elicitation.js';
 import type { Running } from './taskWork.js';
 import {
   AGENT_ACTIVE_MS,
@@ -84,6 +86,9 @@ import {
  * from memory; only a deliberate "load earlier" past this window touches
  * disk.
  */
+/** How a card answered by a stopped turn rather than the person is settled. */
+const STOPPED = 'Stopped.';
+
 const MAX_TAIL = 1000;
 /** Events kept for each agent, and how many agents. */
 const MAX_AGENT_EVENTS = 600;
@@ -245,6 +250,12 @@ export interface SessionCallbacks {
   beforeGeminiRetry?(sessionId: string, model?: string): string | null;
   /** A Gemini turn completed; refresh that account's usage in background if due. */
   onGeminiTurnFinished?(sessionId: string): void;
+  /**
+   * The Claude account a chat on another engine is named with: the chat's own
+   * account when it has room, else another that has (null: the default
+   * account); undefined when no Claude account has room.
+   */
+  titleConfigDir?(sessionId: string): string | null | undefined;
   /** Some Claude account has room now: a Gemini chat out of quota may offer to go back. */
   claudeHasRoom?(): boolean;
   /** How to start Codex's app-server (`codex app-server`) under this chat's Codex account; null when Codex is not installed. */
@@ -491,6 +502,8 @@ export class DaemonSession {
     string,
     {
       isQuestion: boolean;
+      /** A form an engine is waiting on: answered no when its turn stops, as a permission is. */
+      cancellable?: boolean;
       settle: (allow: boolean, message?: string, answers?: Record<string, string>) => void;
     }
   >();
@@ -800,6 +813,11 @@ export class DaemonSession {
     return this.codex?.currentModel;
   }
 
+  /** The reasoning effort the app-server reports running, while it runs this chat. */
+  get codexActiveEffort(): SessionMeta['codexEffort'] {
+    return this.codex?.currentEffort as SessionMeta['codexEffort'];
+  }
+
   /** Codex's usage windows for this chat's account, as the app-server last reported them. */
   get codexLimits(): CodexLimit[] {
     return this.codex?.lastLimits ?? [];
@@ -929,7 +947,7 @@ export class DaemonSession {
       delta: (text) => this.callbacks.onDelta(this.meta.id, text),
       thinkingDelta: (text) => this.callbacks.onThinkingDelta?.(this.meta.id, text),
       metaChanged: () => this.callbacks.onMetaChanged(),
-      retitle: (title) => this.geminiRetitle(title),
+      retitle: (title) => this.engineNamed(title, 'Antigravity'),
       askPermission: (toolName, input) => this.askToolPermission(toolName, input),
       cancelPermissions: () => {
         for (const [requestId, pending] of [...this.pendingPermissions.entries()]) {
@@ -1019,6 +1037,39 @@ export class DaemonSession {
     this.appendEvent(event);
   }
 
+  /**
+   * An event from a runner; `call` names the subagent's spawn call when a
+   * subagent wrote it, so its events are kept under that call as a Claude
+   * subagent's are (the phone opens an agent's own log from them).
+   */
+  private appendRunnerEvent(event: ChatEvent, call?: string): void {
+    if (event.type === 'tool_use' && call && isBoardToolName(event.toolName)) {
+      // A subagent's board calls stay off the chat, as the main agent's do; its last tool is not the main one.
+      if (event.toolUseId) this.boardCalls.add(event.toolUseId);
+      return;
+    }
+    if (!call) {
+      this.appendGeminiEvent(event);
+      return;
+    }
+    if (event.type === 'tool_result' && event.toolUseId && this.boardCalls.delete(event.toolUseId)) return;
+    this.sdkParent = call;
+    try {
+      this.appendEvent(event);
+    } finally {
+      this.sdkParent = undefined;
+    }
+  }
+
+  /** A runner's subagent took a step: the board counts it, and the chat is busy while it works. */
+  private noteRunnerAgentStep(id: string, lastTool: string): void {
+    const now = Date.now();
+    this.lastSdkActivityAt = now;
+    const agent = this.agents.get(id);
+    if (agent) agent.lastActivityAt = now;
+    if (this.liveAgents.stepExternal(id, lastTool)) this.callbacks.onActivity?.(this.meta.id);
+  }
+
   private handleGeminiToolActivity(update: GeminiToolActivity): void {
     this.hasLevelSignal = true;
     let activityDirty = false;
@@ -1032,7 +1083,7 @@ export class DaemonSession {
         const changed =
           item.kind === 'command'
             ? this.liveAgents.startExternalCommand(item.id, { description: item.description, ref, now })
-            : this.liveAgents.startExternalAgent(item.id, { description: item.description, ref, now });
+            : this.liveAgents.startExternalAgent(item.id, { description: item.description, ref, now, ...(item.call ? { call: item.call } : {}) });
         if (changed) activityDirty = true;
         const existing = this.agents.get(item.id);
         if (!existing || existing.description !== label || existing.kind !== kind) {
@@ -1059,30 +1110,58 @@ export class DaemonSession {
   /** A turn on Gemini or Codex ended: its result, as a Claude turn's. */
   private runnerTurnEnded(
     engine: 'gemini' | 'codex',
-    end: { stopReason: string; text: string; contextTokens?: number; contextWindow?: number; turnTokens?: number },
+    end: { stopReason: string; text: string; contextTokens?: number; contextWindow?: number; turnTokens?: number; durationMs?: number },
   ): void {
     this.mainTool = undefined;
     const summary = end.stopReason === 'cancelled' ? 'Stopped' : end.text.trim() || `Turn finished (${end.stopReason})`;
     this.appendEvent({
       type: 'result',
       summary: summarize(summary, 400),
+      ...(end.durationMs !== undefined ? { durationMs: end.durationMs } : {}),
       ...(end.contextTokens ? { contextTokens: end.contextTokens } : {}),
       ...(end.contextWindow ? { contextWindow: end.contextWindow } : {}),
       ...(end.turnTokens ? { turnTokens: end.turnTokens } : {}),
     });
     this.meta.turns = (this.meta.turns ?? 0) + 1;
     this.markTurnSeen(engine);
+    // Named by the same titler as a Claude chat, by the same rules.
+    void this.maybeRetitle();
     this.consecutiveRetries = 0;
     this.callbacks.onActivity?.(this.meta.id);
     if (!(engine === 'gemini' ? this.gemini?.queued : this.codex?.queued)) this.setStatus('idle');
   }
 
-  /** Antigravity (or Codex) named the conversation: taken like a generated name, never over one the person gave. */
-  private geminiRetitle(name: string, by = 'Antigravity'): void {
+  /** The name the engine itself last gave the conversation: used only where our titler cannot run. */
+  private engineTitle: { name: string; by: string } | undefined;
+
+  /**
+   * Antigravity or Codex named the conversation. A chat is named by our titler
+   * (as a Claude chat is) at the end of its turns, so this is kept as the
+   * fallback, taken now only when the titler cannot run: no Claude account
+   * with room to ask.
+   */
+  private engineNamed(name: string, by: string): void {
+    this.engineTitle = { name, by };
+    if (this.titleConfigDir() === undefined) this.takeEngineTitle(name, by, this.meta.titledAt === undefined);
+  }
+
+  /**
+   * The Claude config dir the titler runs on: the chat's own account on
+   * Claude; for a chat on another engine, a Claude account with room (the
+   * chat's own first). Undefined when there is none.
+   */
+  private titleConfigDir(): string | undefined {
+    if (this.engine === 'claude') return this.account ?? accountsStore.dirs.claudeDir;
+    const dir = this.callbacks.titleConfigDir?.(this.meta.id);
+    return dir === undefined ? undefined : (dir ?? accountsStore.dirs.claudeDir);
+  }
+
+  /** An engine's own name, taken like a generated one, never over one the person gave. */
+  private takeEngineTitle(name: string, by: string, firstNaming: boolean): void {
     if (this.meta.titleSetByUser) return;
     const title = composeTitle(projectTag(this.meta.cwd), withoutTag(name));
     if (title === this.meta.title) return;
-    if (this.meta.titledAt !== undefined) this.meta.pastTitles = rememberTitle(this.meta.pastTitles ?? [], this.meta.title);
+    if (!firstNaming) this.meta.pastTitles = rememberTitle(this.meta.pastTitles ?? [], this.meta.title);
     this.meta.titledAt = Date.now();
     this.meta.title = title;
     this.callbacks.log(`session ${this.meta.id} named itself "${title}" (${by})`);
@@ -1138,8 +1217,11 @@ export class DaemonSession {
       runner.compact();
     } else {
       runner.send(() => {
+        // A skill or custom command by name, as Claude Code runs them; what Codex missed goes before it.
+        const slash = codexSlash(text, accountsStore.dirs.claudeDir, this.workingDirectory());
         const handoff = this.takeHandoff('codex', seq);
-        const input: CodexInput[] = [{ type: 'text', text: `${handoff ?? ''}${text}`, text_elements: [] }];
+        const input: CodexInput[] = [{ type: 'text', text: `${handoff ?? ''}${slash?.text ?? text}`, text_elements: [] }];
+        if (slash?.skill) input.push({ type: 'skill', ...slash.skill });
         for (const a of attachments) {
           if (a.kind !== 'image') continue;
           // The bytes the client sent (it may have shrunk the image); else the upload on disk.
@@ -1181,11 +1263,11 @@ export class DaemonSession {
       meta: this.meta,
       workingDirectory: () => this.workingDirectory(),
       mcpServers: () => this.codexServers(),
-      append: (event) => this.appendGeminiEvent(event),
+      append: (event, call) => this.appendRunnerEvent(event, call),
       delta: (text) => this.callbacks.onDelta(this.meta.id, text),
       thinkingDelta: (text) => this.callbacks.onThinkingDelta?.(this.meta.id, text),
       metaChanged: () => this.callbacks.onMetaChanged(),
-      retitle: (title) => this.geminiRetitle(title, 'Codex'),
+      retitle: (title) => this.engineNamed(title, 'Codex'),
       askPermission: (toolName, input) => this.askToolPermission(toolName, input),
       askQuestions: (questions) =>
         new Promise((resolve) => {
@@ -1193,13 +1275,15 @@ export class DaemonSession {
         }),
       cancelPermissions: () => {
         for (const [requestId, pending] of [...this.pendingPermissions.entries()]) {
-          if (!pending.isQuestion) this.resolvePermission(requestId, false, 'Stopped.');
+          if (!pending.isQuestion || pending.cancellable) this.resolvePermission(requestId, false, STOPPED);
         }
       },
+      elicit: (request) => this.elicit(request),
       touch: () => {
         this.lastTurnActivityAt = Date.now();
       },
       toolActivity: (update) => this.handleGeminiToolActivity(update),
+      agentProgress: (id, lastTool) => this.noteRunnerAgentStep(id, lastTool),
       toolsCleared: () => this.clearToolTracking(),
       contextLost: (previous, why) => {
         this.lostContext.add('codex');
@@ -1817,6 +1901,11 @@ export class DaemonSession {
       return;
     }
 
+    const configDir = this.titleConfigDir();
+    if (configDir === undefined) {
+      // Nowhere to ask: the engine's own name stands in (taken when it came).
+      return;
+    }
     const files = allLogFiles(this.meta.id);
     const window = namingWindow(this.totalCount, this.meta.clearedAt);
     const spread = window.spread.flatMap(([from, to]) => readRange(files, from, to));
@@ -1850,13 +1939,18 @@ export class DaemonSession {
       past: (this.meta.pastTitles ?? []).filter((t) => t.includes('|')).map(withoutTag),
       siblings: this.callbacks.siblingTitles(this.meta.id, this.meta.cwd),
       project,
-      configDir: this.account ?? accountsStore.dirs.claudeDir,
+      configDir,
       // Somewhere other than the session's own directory: this leaves a
       // throwaway transcript behind, and the importer lists transcripts by cwd.
       cwd: os.homedir(),
       ...(claudeExecutable() ? { claudeBin: claudeExecutable() as string } : {}),
     });
-    if (!name) return;
+    if (!name) {
+      // The titler could not answer: a chat never named takes its engine's name rather than none.
+      const engineTitle = this.engine === 'claude' ? undefined : this.engineTitle;
+      if (firstNaming && engineTitle) this.takeEngineTitle(engineTitle.name, engineTitle.by, true);
+      return;
+    }
     // The project tag is prepended here rather than asked for: the directory
     // already knows it, and a tab strip full of sessions needs the three
     // letters that say which project before the words that say which work.
@@ -2268,6 +2362,66 @@ export class DaemonSession {
     if (raise) this.appendEvent({ type: 'question_request', requestId, questions });
   }
 
+  /**
+   * A question card an engine waits on: the answers, 'decline' when the person
+   * dismissed it, 'cancel' when the turn stopped first (or `signal` fired).
+   */
+  private askForm(
+    questions: Extract<ChatEvent, { type: 'question_request' }>['questions'],
+    signal?: AbortSignal,
+  ): Promise<Record<string, string> | 'decline' | 'cancel'> {
+    const requestId = randomUUID();
+    return new Promise((resolve) => {
+      const onAbort = (): void => this.resolvePermission(requestId, false, STOPPED);
+      this.pendingPermissions.set(requestId, {
+        isQuestion: true,
+        cancellable: true,
+        settle: (allow, message, answers) => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve(allow && answers ? answers : message === STOPPED ? 'cancel' : 'decline');
+        },
+      });
+      this.appendEvent({ type: 'question_request', requestId, questions });
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  /**
+   * An MCP server asks the person for something (`elicitation/create`), on
+   * either engine: a form becomes a question card and its answers the form's
+   * content; a page to open (url mode) is a one-tap card; a form with no fields
+   * is a plain "may I?". Dismissed is declined; a turn that stops cancels it.
+   */
+  async elicit(
+    request: { serverName: string; message: string; mode?: string; requestedSchema?: unknown; url?: string },
+    signal?: AbortSignal,
+  ): Promise<{ action: 'accept' | 'decline' | 'cancel'; content?: FormContent }> {
+    const server = request.serverName || 'mcp';
+    if (request.mode === 'url') {
+      if (!request.url) return { action: 'decline' };
+      const answer = await this.askForm([elicitationUrlQuestion(request.message, server, request.url)], signal);
+      return typeof answer === 'string' ? { action: answer } : { action: 'accept' };
+    }
+    const form = elicitationForm(request.message, server, request.requestedSchema);
+    if (!form) {
+      const allow = await this.askToolPermission(`mcp__${server}`, { message: request.message });
+      return allow ? { action: 'accept', content: {} } : { action: 'decline' };
+    }
+    const answer = await this.askForm(form.questions, signal);
+    if (typeof answer === 'string') return { action: answer };
+    const { content, missing } = elicitationContent(form, answer);
+    if (missing.length) {
+      this.appendEvent({
+        type: 'status',
+        status: this.status,
+        detail: `${server}'s form was not sent: ${missing.join(', ')} ${missing.length === 1 ? 'needs' : 'need'} an answer of the right kind.`,
+      });
+      return { action: 'decline' };
+    }
+    return { action: 'accept', content };
+  }
+
   /** The cards in this chat still waiting for the owner, in words. */
   get waitingOnOwner(): Array<{ requestId: string; text: string }> {
     if (this.pendingPermissions.size === 0) return [];
@@ -2481,6 +2635,8 @@ export class DaemonSession {
         // mid-session; actual behavior is still governed by permissionMode.
         allowDangerouslySkipPermissions: true,
         canUseTool: this.canUseTool,
+        // An MCP server's form is put to the person, as on Codex; without this the SDK declines it.
+        onElicitation: (request, { signal }) => this.elicit(request, signal),
         ...this.callbacks.boardOptions?.(this.meta.id),
         // Point the SDK at the binary we resolved. Without this it looks only
         // for the platform package bundled beside it, so a macOS, Windows or

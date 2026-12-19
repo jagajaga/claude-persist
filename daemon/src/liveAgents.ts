@@ -71,6 +71,15 @@ export class LiveAgents {
     return this.calls.get(id);
   }
 
+  private remember(id: string, call: string): void {
+    this.calls.delete(id);
+    this.calls.set(id, call);
+    for (const oldest of this.calls.keys()) {
+      if (this.calls.size <= MAX_LINKS) break;
+      this.calls.delete(oldest);
+    }
+  }
+
   /** It has stopped, or was never seen working here. */
   isDone(id: string): boolean {
     return !this.live.has(id);
@@ -111,14 +120,7 @@ export class LiveAgents {
         const parent = created && typeof msg.parent_task_id === 'string' ? this.links.get(msg.parent_task_id) : undefined;
         const task = taskRef(msg.prompt) ?? taskRef(msg.description) ?? this.links.get(id) ?? parent;
         if (task) this.link(id, task);
-        if (call) {
-          this.calls.delete(id);
-          this.calls.set(id, call);
-          for (const oldest of this.calls.keys()) {
-            if (this.calls.size <= MAX_LINKS) break;
-            this.calls.delete(oldest);
-          }
-        }
+        if (call) this.remember(id, call);
         this.live.set(id, {
           id,
           description: describeWork(msg.description),
@@ -171,9 +173,11 @@ export class LiveAgents {
    * (e.g. Antigravity's `invoke_subagent` / `swarm` tool calls).
    * Returns true when the live entry was added or its label/task changed.
    */
-  startExternalAgent(id: string, opts: { description?: unknown; ref?: TaskRef; now?: number } = {}): boolean {
+  startExternalAgent(id: string, opts: { description?: unknown; ref?: TaskRef; now?: number; call?: string } = {}): boolean {
     const desc = describeWork(opts.description);
     const current = this.live.get(id);
+    // Its events are kept under the call that started it, as a Claude agent's are.
+    if (opts.call) this.remember(id, opts.call);
     const prevRef = this.links.get(id);
     const refChanged = !!opts.ref && (opts.ref.task !== prevRef?.task || opts.ref.stage !== prevRef?.stage);
     if (opts.ref) this.link(id, opts.ref);
@@ -204,6 +208,15 @@ export class LiveAgents {
       ...(nextRef ? { ref: nextRef } : {}),
       startedAt: current?.startedAt ?? opts.now ?? Date.now(),
     });
+    return true;
+  }
+
+  /** An agent registered via startExternalAgent took a step with `lastTool`. False when there is none by that id. */
+  stepExternal(id: string, lastTool: string): boolean {
+    const agent = this.live.get(id);
+    if (!agent) return false;
+    agent.steps += 1;
+    agent.lastTool = lastTool;
     return true;
   }
 

@@ -2,14 +2,18 @@
 // when a used-up account comes back, and what an error means.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { classifyCodexError, codexApprovalRoute, codexPolicy, codexReadOnlyCommand, codexResetAt } from './codexRunner.js';
+import { CODEX_BYPASS_POLICY, classifyCodexError, codexApprovalRoute, codexPolicy, codexReadOnlyCommand, codexResetAt } from './codexRunner.js';
 import { codexLimitsFrom } from './codexServer.js';
 
-test('every mode runs without the Codex sandbox; only bypass skips approvals', () => {
+test('every mode runs without the Codex sandbox; only bypass skips approvals, still passing on MCP forms', () => {
   const full = { sandbox: 'danger-full-access', sandboxPolicy: { type: 'dangerFullAccess' } };
-  assert.deepEqual(codexPolicy('bypassPermissions'), { approvalPolicy: 'never', ...full });
-  assert.deepEqual(codexPolicy('default', true), { approvalPolicy: 'never', ...full });
-  assert.deepEqual(codexPolicy('plan', true), { approvalPolicy: 'never', ...full });
+  assert.deepEqual(codexPolicy('bypassPermissions'), { approvalPolicy: CODEX_BYPASS_POLICY, ...full });
+  assert.deepEqual(codexPolicy('default', true), { approvalPolicy: CODEX_BYPASS_POLICY, ...full });
+  assert.deepEqual(codexPolicy('plan', true), { approvalPolicy: CODEX_BYPASS_POLICY, ...full });
+  // Nothing is asked but a form: 'never' would have Codex decline every form itself.
+  assert.deepEqual(CODEX_BYPASS_POLICY, {
+    granular: { sandbox_approval: false, rules: false, skill_approval: false, request_permissions: false, mcp_elicitations: true },
+  });
   for (const mode of ['default', 'acceptEdits', 'plan', undefined] as const) {
     assert.deepEqual(codexPolicy(mode), { approvalPolicy: 'untrusted', ...full });
   }

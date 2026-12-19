@@ -18,6 +18,8 @@ const fakeNpm = path.join(home, 'npm');
 fs.writeFileSync(
   fakeNpm,
   `#!/bin/sh
+# The daemon runs with PATH cut down to node's own directory; find the tools here.
+PATH=/usr/bin:/bin
 echo "$@" >> '${npmLog}'
 prefix=""
 while [ $# -gt 0 ]; do if [ "$1" = "--prefix" ]; then prefix="$2"; fi; shift; done

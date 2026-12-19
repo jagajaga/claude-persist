@@ -847,7 +847,36 @@ async function readAllCodexUsage(force = false): Promise<void> {
   if (JSON.stringify(codexAccountsWithUsage()) !== before) broadcastCodexAccounts();
 }
 
+/** auth.json's mtime per home, last seen: a login (or logout) made with the CLI shows up within one poll. */
+const codexAuthSeen = new Map<string, number>();
+
+function noticeCodexLogins(): void {
+  if (!codex.installed) return;
+  for (const dir of [null, ...codexAccountDirs(codexAccountsStore.dirs.accountsDir)]) {
+    const key = accountKey(dir);
+    let mtime = 0;
+    try {
+      mtime = fs.statSync(path.join(codexAccountsStore.homeOf(dir), 'auth.json')).mtimeMs;
+    } catch {
+      // no login file
+    }
+    const seen = codexAuthSeen.get(key);
+    codexAuthSeen.set(key, mtime);
+    if (seen === undefined || seen === mtime) continue;
+    void readCodexAccountUsage(dir, true)
+      .then((st) => {
+        if (st.signedIn) {
+          const account = codexAccountsStore.list().find((a) => accountKey(a.configDir) === key);
+          codexRotation.clearAccountFailure(account ? codexIdentityOf(account) : key);
+        }
+        broadcastCodexAccounts();
+      })
+      .catch(() => undefined);
+  }
+}
+
 function pollCodexAccounts(): void {
+  noticeCodexLogins();
   const accounts = codexAccountsWithUsage();
   if (JSON.stringify(accounts) === lastCodexAccountsJson) return;
   lastCodexAccountsJson = JSON.stringify(accounts);

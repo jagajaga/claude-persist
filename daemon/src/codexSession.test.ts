@@ -581,7 +581,8 @@ test('the task board and Claude’s MCP servers reach Codex as thread config', a
   const servers = (start.config as { mcp_servers: Record<string, { url: string }> }).mcp_servers;
   assert.equal(servers.taskboard.url, `http://127.0.0.1:9/board/${h.session.meta.id}/mcp`);
   assert.equal(servers.hands.url, 'http://127.0.0.1:7/mcp');
-  assert.equal(start.developerInstructions, BOARD_INSTRUCTIONS);
+  assert.ok(String(start.developerInstructions).startsWith(BOARD_INSTRUCTIONS));
+  assert.match(String(start.developerInstructions), /app_update__build__check_apk/);
   // /mcp lists them, with the state Codex reported.
   const panel = await h.session.mcpPanel();
   assert.equal(panel.engine, 'codex');
@@ -985,3 +986,27 @@ test('a Claude chat answers an MCP form the same way (the SDK’s onElicitation)
   h.session.resolvePermission(pendingAsk(h)!.requestId, true);
   assert.deepEqual(await plain, { action: 'accept', content: {} });
 });
+
+for (const [path, name, task, stage] of [
+  ['/root/loading', 'loading', undefined, undefined],
+  ['/root/android_alert__build_apk__check_apk', 'check apk', 'android-alert', 'build apk'],
+] as const) {
+  test(`Codex v2 shows one parent card and tracks the path ${path} through completion`, async (t) => {
+    const h = harness({ meta: { permissionMode: 'bypassPermissions' }, env: { FAKE_CODEX_SUBAGENT: '1', FAKE_CODEX_AGENT_PATH: path } });
+    t.after(() => h.session.dispose());
+    h.session.sendMessage('use a helper');
+    await done(h);
+    const tools = of(h, 'tool_use');
+    assert.deepEqual(tools.map((e) => e.toolName), ['Agent', 'Bash']);
+    assert.equal((tools[0].input as Record<string, unknown>).description, name);
+    assert.equal(tools[1].agent, name);
+    assert.ok(of(h, 'tool_result')[0].summary.endsWith('agentId: ' + path));
+    assert.equal(of(h, 'tool_result').filter((e) => e.toolUseId === tools[0].toolUseId).length, 1);
+    const live = h.running.flatMap((r) => r.agents);
+    assert.ok(live.some((a) => a.id === path && a.task === task && a.stage === stage && a.steps === 1), JSON.stringify(live));
+    const log = h.session.agentLog(path, -1);
+    assert.deepEqual(log.events.map((e) => e.event.type), ['thinking', 'tool_use', 'tool_result', 'assistant_text']);
+    assert.equal(log.done, true);
+    assert.deepEqual(h.session.running.agents, []);
+  });
+}

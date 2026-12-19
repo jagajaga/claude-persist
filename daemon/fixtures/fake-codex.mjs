@@ -188,13 +188,18 @@ async function runTurn(threadId, turnId, input, cwd) {
     const spawnId = `exec-${uuid()}`;
     const prompt = '[task:sub/Build] Run echo sub-ok\nand report the output.';
     const spawn = { type: 'collabAgentToolCall', id: spawnId, tool: 'spawnAgent', status: 'inProgress', senderThreadId: threadId, receiverThreadIds: [], prompt, model: '', reasoningEffort: 'medium', agentsStates: {} };
-    started(threadId, turnId, spawn);
+    const path = process.env.FAKE_CODEX_AGENT_PATH;
+    const activity = { type: 'subAgentActivity', id: spawnId, kind: 'started', agentThreadId: child, agentPath: path, model: null, reasoningEffort: null };
+    if (!path) started(threadId, turnId, spawn);
     // The child's thread is up before the spawn call says whose it is.
     notify('thread/status/changed', { threadId: child, status: { type: 'active', activeFlags: [] } });
     notify('turn/started', { threadId: child, turn: { ...turnObj(childTurn, 'inProgress'), rootTurnId: turnId } });
     const reason = uuid();
     completed(child, childTurn, { type: 'reasoning', id: reason, summary: ['Running the command'], content: [] });
-    completed(threadId, turnId, { ...spawn, status: 'completed', receiverThreadIds: [child], model: 'gpt-5.6-luna', reasoningEffort: 'low', agentsStates: { [child]: { status: 'pendingInit', message: null } } });
+    if (path) {
+      started(threadId, turnId, activity);
+      completed(threadId, turnId, activity);
+    } else completed(threadId, turnId, { ...spawn, status: 'completed', receiverThreadIds: [child], model: 'gpt-5.6-luna', reasoningEffort: 'low', agentsStates: { [child]: { status: 'pendingInit', message: null } } });
     const cmdId = `exec-${uuid()}`;
     const cmd = { type: 'commandExecution', id: cmdId, pluginId: null, scriptPath: null, command: "/bin/bash -lc 'echo sub-ok'", cwd, processId: '1', source: 'unifiedExecStartup', status: 'inProgress', commandActions: [{ type: 'unknown', command: 'echo sub-ok' }], aggregatedOutput: null, exitCode: null, durationMs: null };
     started(child, childTurn, cmd);
@@ -213,6 +218,11 @@ async function runTurn(threadId, turnId, input, cwd) {
       await sleep(Number(process.env.FAKE_CODEX_LATE_MS ?? 400));
       finishChild();
       return;
+    }
+    if (path) {
+      finishChild();
+      completed(threadId, turnId, { ...activity, id: uuid(), kind: 'completed' });
+      return end('completed');
     }
     const waitId = `exec-${uuid()}`;
     const wait = { type: 'collabAgentToolCall', id: waitId, tool: 'wait', status: 'inProgress', senderThreadId: threadId, receiverThreadIds: [child], prompt: null, model: null, reasoningEffort: null, agentsStates: {} };

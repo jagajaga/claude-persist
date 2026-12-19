@@ -39,6 +39,11 @@ export interface SessionMeta {
    * ~/.gemini). Absent: whichever Gemini account is the default for new chats.
    */
   geminiAccount?: string | null;
+  /**
+   * The Codex account this chat runs on, as a CODEX_HOME (null: the default
+   * ~/.codex). Absent: whichever Codex account is the default for new chats.
+   */
+  codexAccount?: string | null;
   /** The Gemini model chosen for this chat; absent is Antigravity's default. */
   geminiModel?: string;
   /** The Gemini thinking level chosen for this chat; absent is the model's default. */
@@ -51,11 +56,6 @@ export interface SessionMeta {
    * cannot, starts afresh told the chat so far) so the original is untouched.
    */
   codexForkPending?: boolean;
-  /**
-   * The Codex account this chat runs on, as a CODEX_HOME (null: the default
-   * ~/.codex). Absent: whichever Codex account is the default for new chats.
-   */
-  codexAccount?: string | null;
   /** The Codex model chosen for this chat; absent is Codex's default. */
   codexModel?: string;
   /** The Codex reasoning effort chosen for this chat; absent is the model's default. */

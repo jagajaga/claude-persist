@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { ChatEvent, CodexLimit, EngineModel, PersistedEvent } from '@claude-persist/shared';
+import type { ChatEvent, EngineModel, PersistedEvent } from '@claude-persist/shared';
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cp-codex-test-'));
 fs.mkdirSync(path.join(tmpHome, '.claude-persist', 'sessions'), { recursive: true });
@@ -30,7 +30,7 @@ interface Harness {
   thinking: string[];
   logs: string[];
   models: EngineModel[][];
-  limits: CodexLimit[][];
+  limits: unknown[];
   calls: string[];
   /** Everything the fake app-server received, parsed. */
   received(): Msg[];
@@ -104,15 +104,15 @@ function harness(
       over.command === null
         ? null
         : {
-            cmd: 'env',
+            command: 'env',
             args: [...Object.entries(env).map(([k, v]) => `${k}=${v}`), process.execPath, fakeCodex],
-            ...(over.codexHome ? { env: { CODEX_HOME: over.codexHome } } : {}),
+            env: { ...process.env, ...(over.codexHome ? { CODEX_HOME: over.codexHome } : {}) },
           },
     codexMcpServers: () => over.codexMcpServers ?? {},
     codexAvailable: () => over.codexAvailable ?? false,
     codexModels: () => over.codexModels ?? [],
     onCodexModels: (models: EngineModel[]) => h.models.push(models),
-    onCodexRateLimits: (_id: string, limits: CodexLimit[]) => h.limits.push(limits),
+    onCodexRateLimits: (_id: string, snapshot: unknown) => h.limits.push(snapshot),
     onCodexLimited: over.onCodexLimited,
     onCodexAuthFailure: over.onCodexAuthFailure,
     beforeCodexRetry: () => {
@@ -220,7 +220,7 @@ test('a Codex turn becomes the same events a Claude turn makes', async (t) => {
   // Both approvals were answered yes, in Codex's words.
   assert.deepEqual(answers(h), [{ decision: 'accept' }, { decision: 'accept' }]);
   // The usage windows and models reached the daemon.
-  assert.deepEqual(h.limits.at(-1), [{ window: 'five_hour', label: '5 hour limit', usedPercent: 12, resetsAt: 1797690000_000 }]);
+  assert.equal((h.limits.at(-1) as { primary: { usedPercent: number } }).primary.usedPercent, 12);
   await until('the models', () => h.models.length > 0);
   assert.deepEqual(h.models[0], [
     { value: 'gpt-6.3-astra', displayName: 'GPT-6.3-Astra', effortLevels: ['low', 'medium', 'high', 'xhigh', 'max'] },
@@ -592,7 +592,7 @@ test('a Codex turn out of usage is kept and retried when the window resets', asy
   assert.match(notice.detail ?? '', /Codex's usage limit is reached\. Waiting until/);
   assert.equal(notice.action, 'claude');
   assert.equal(h.session.status, 'idle');
-  assert.equal(h.limits.at(-1)?.[0].usedPercent, 100);
+  assert.equal((h.limits.at(-1) as { primary: { usedPercent: number } }).primary.usedPercent, 100);
 });
 
 test('a Codex limit with another account free moves there and carries on', async (t) => {

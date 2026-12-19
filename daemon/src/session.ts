@@ -53,7 +53,7 @@ import { incidentNotice } from './statusPage.js';
 import type { AcpCommand } from './acp.js';
 import { GeminiRunner, type AcpBlock, type GeminiHost, type GeminiToolActivity, type GeminiTurnEnd } from './geminiRunner.js';
 import { CodexRunner, type CodexHost, type CodexInput, type CodexTurnFailure } from './codexRunner.js';
-import type { CodexCommand } from './codexCommand.js';
+import type { CodexCommand } from './codexServer.js';
 import { BOARD_SERVER } from './boardMcp.js';
 import { codexPanel, geminiPanel, isMcpCommand, listServers, panel, summarize as summarizeMcp, type McpControl } from './mcpPanel.js';
 import { splitGeminiModelId } from './gemini.js';
@@ -260,8 +260,10 @@ export interface SessionCallbacks {
   onCodexModels?(models: EngineModel[]): void;
   /** The last known Codex models, to drop an effort a newly chosen model does not support. */
   codexModels?(): EngineModel[];
-  /** Codex reported the usage windows of this chat's account (`account/rateLimits/updated`). */
-  onCodexRateLimits?(sessionId: string, limits: CodexLimit[]): void;
+  /** Codex pushed `account/rateLimits/updated` for this chat's account: the raw RateLimitSnapshot. */
+  onCodexRateLimits?(sessionId: string, rateLimits: unknown): void;
+  /** When this chat's used-up Codex limit comes back (epoch ms), as last read; null when unknown. */
+  codexQuotaBack?(sessionId?: string): number | null;
   /**
    * This chat's Codex account is used up until `ownResetAt`. Record it and
    * rotate to another Codex account with room if enabled and one exists.
@@ -1210,7 +1212,7 @@ export class DaemonSession {
       },
       turnFailed: (failure) => this.codexTurnFailed(failure),
       models: (models) => this.callbacks.onCodexModels?.(models),
-      rateLimits: (limits) => this.callbacks.onCodexRateLimits?.(this.meta.id, limits),
+      rateLimits: (snapshot) => this.callbacks.onCodexRateLimits?.(this.meta.id, snapshot),
       log: (message) => this.callbacks.log(message),
     };
   }
@@ -1284,7 +1286,8 @@ export class DaemonSession {
       return;
     }
     const now = Date.now();
-    const reported = failure.resetAt ?? null;
+    // Codex's own report from this turn, else the last reading of the account.
+    const reported = failure.resetAt ?? this.callbacks.codexQuotaBack?.(this.meta.id) ?? null;
     const named = geminiWaitFrom(failure.message);
     const ownResetAt =
       reported !== null && reported > now

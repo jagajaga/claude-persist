@@ -4,7 +4,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { codexHomes, codexMcpServers, codexThreadConfig, syncCodexSetup } from './codexSetup.js';
-import { codexAppServerCommand, codexBinary } from './codexCommand.js';
 
 function tmp(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'cp-codex-setup-'));
@@ -59,21 +58,4 @@ test('Claude’s MCP servers become Codex config, with the sign-in they borrow a
   });
   assert.deepEqual(codexThreadConfig(servers), { project_doc_fallback_filenames: ['CLAUDE.md'], mcp_servers: servers });
   assert.deepEqual(codexThreadConfig({}), { project_doc_fallback_filenames: ['CLAUDE.md'] });
-});
-
-test('codex is found on PATH first, then where the server installs it', (t) => {
-  const root = tmp();
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const installed = path.join(root, '.claude-persist', 'codex', 'node_modules', '.bin', 'codex');
-  fs.mkdirSync(path.dirname(installed), { recursive: true });
-  fs.writeFileSync(installed, '#!/bin/sh\n', { mode: 0o755 });
-  assert.equal(codexBinary({ PATH: '' }, root), installed);
-  const onPath = path.join(root, 'bin', 'codex');
-  fs.mkdirSync(path.dirname(onPath), { recursive: true });
-  fs.writeFileSync(onPath, '#!/bin/sh\n', { mode: 0o755 });
-  assert.equal(codexBinary({ PATH: path.join(root, 'bin') }, root), onPath);
-  assert.equal(codexBinary({ PATH: '' }, path.join(root, 'nowhere')), null);
-  assert.deepEqual(codexAppServerCommand('/h/.codex-accounts/w', onPath), { cmd: onPath, args: ['app-server'], env: { CODEX_HOME: '/h/.codex-accounts/w' } });
-  assert.deepEqual(codexAppServerCommand(null, onPath), { cmd: onPath, args: ['app-server'] });
-  assert.equal(codexAppServerCommand(null, null), null);
 });

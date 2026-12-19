@@ -10,10 +10,10 @@
 // Codex speaks JSON-RPC over stdio (newline-delimited, as ACP is), so the
 // connection is AcpConnection's. The protocol is Codex's own: threads and
 // turns, typed thread items, and approvals it asks of us as server requests.
-import type { ChatEvent, CodexLimit, EffortLevel, EngineModel } from '@claude-persist/shared';
+import type { ChatEvent, CodexLimit, EngineModel } from '@claude-persist/shared';
 import type { SessionMeta } from './registry.js';
 import { AcpConnection, AcpError } from './acp.js';
-import type { CodexCommand } from './codexCommand.js';
+import { codexLimitsFrom, codexModelsFrom, type CodexCommand } from './codexServer.js';
 import { BOARD_INSTRUCTIONS, BOARD_SERVER } from './boardMcp.js';
 import { codexThreadConfig } from './codexSetup.js';
 import { codexItemResult, codexItemTools, planAsTodos, type CodexShownTool } from './codexTools.js';
@@ -94,8 +94,8 @@ export interface CodexHost {
   turnFailed(failure: CodexTurnFailure): void;
   /** The models `model/list` offered. */
   models?(models: EngineModel[]): void;
-  /** Codex reported the account's usage windows (`account/rateLimits/updated`). */
-  rateLimits?(limits: CodexLimit[]): void;
+  /** Codex reported the account's usage (`account/rateLimits/updated`): its raw snapshot, and all windows known so far. */
+  rateLimits?(snapshot: unknown, limits: CodexLimit[]): void;
   log(message: string): void;
 }
 
@@ -159,47 +159,6 @@ export function codexApprovalRoute(kind: CodexApprovalKind, mode: SessionMeta['p
 }
 
 // ---------------------------------------------------------------- models and limits
-
-const EFFORT_ORDER: readonly EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max'];
-
-/** `model/list`'s answer as the model menu lists it; efforts the menu has no name for (minimal, ultra) are left out. */
-export function codexModelsOf(result: Json | undefined): EngineModel[] {
-  const data = Array.isArray(result?.data) ? result.data : [];
-  return data
-    .map(obj)
-    .filter((m): m is Json => !!m && !m.hidden && !!(str(m.id) ?? str(m.model)))
-    .map((m) => {
-      const levels = new Set(
-        (Array.isArray(m.supportedReasoningEfforts) ? m.supportedReasoningEfforts : [])
-          .map((e) => str(obj(e)?.reasoningEffort) ?? str(e))
-          .filter((e): e is string => !!e),
-      );
-      const value = (str(m.id) ?? str(m.model)) as string;
-      return { value, displayName: str(m.displayName) ?? value, effortLevels: EFFORT_ORDER.filter((l) => levels.has(l)) };
-    });
-}
-
-function windowName(mins: number | undefined): { window: string; label: string } {
-  if (mins === 300) return { window: 'five_hour', label: '5 hour limit' };
-  if (mins === 10_080) return { window: 'weekly', label: 'Weekly limit' };
-  if (mins === undefined) return { window: 'unknown', label: 'Usage limit' };
-  if (mins % 1440 === 0) return { window: `minutes_${mins}`, label: `${mins / 1440} day limit` };
-  if (mins % 60 === 0) return { window: `minutes_${mins}`, label: `${mins / 60} hour limit` };
-  return { window: `minutes_${mins}`, label: `${mins} minute limit` };
-}
-
-/** A RateLimitSnapshot's windows (primary, secondary) as CodexLimits; resetsAt comes in seconds. */
-export function codexLimitsOf(snapshot: Json | undefined): CodexLimit[] {
-  const out: CodexLimit[] = [];
-  for (const key of ['primary', 'secondary']) {
-    const w = obj(snapshot?.[key]);
-    const used = num(w?.usedPercent);
-    if (!w || used === undefined) continue;
-    const resets = num(w.resetsAt);
-    out.push({ ...windowName(num(w.windowDurationMins)), usedPercent: used, resetsAt: resets !== undefined ? resets * 1000 : null });
-  }
-  return out;
-}
 
 /** When a used-up account can work again: the latest reset among the windows that are full; null when none is known full. */
 export function codexResetAt(limits: CodexLimit[]): number | null {
@@ -524,7 +483,7 @@ export class CodexRunner {
     const meta = this.host.meta;
     const cwd = this.host.workingDirectory();
     const conn = new AcpConnection(
-      this.command,
+      { cmd: this.command.command, args: this.command.args },
       cwd,
       {
         notification: (method, params) => {
@@ -560,7 +519,7 @@ export class CodexRunner {
           }
         },
       },
-      { CLAUDE_PERSIST_SESSION: meta.id, ...(this.command.env ?? {}) },
+      { ...this.command.env, CLAUDE_PERSIST_SESSION: meta.id },
       'Codex',
     );
     this.conn = conn;
@@ -616,7 +575,7 @@ export class CodexRunner {
     void conn
       .request('model/list', {})
       .then((res) => {
-        const models = codexModelsOf(res);
+        const models = codexModelsFrom(res.data);
         if (models.length) this.host.models?.(models);
       })
       .catch(() => undefined);
@@ -652,8 +611,8 @@ export class CodexRunner {
 
   private onNotification(method: string, params: Json): void {
     if (method === 'account/rateLimits/updated') {
-      for (const l of codexLimitsOf(obj(params.rateLimits))) this.limits.set(l.window, l);
-      this.host.rateLimits?.(this.lastLimits);
+      for (const l of codexLimitsFrom(params.rateLimits)) this.limits.set(l.window, l);
+      this.host.rateLimits?.(params.rateLimits, this.lastLimits);
       return;
     }
     if (method === 'mcpServer/startupStatus/updated') {
@@ -1021,7 +980,7 @@ export class CodexRunner {
  * answer within `timeoutMs`.
  */
 export async function fetchCodexModels(command: CodexCommand, cwd: string, timeoutMs = 20_000): Promise<EngineModel[]> {
-  const conn = new AcpConnection(command, cwd, { notification: () => undefined, request: () => Promise.reject(new Error('unsupported')), exit: () => undefined }, command.env ?? {}, 'Codex');
+  const conn = new AcpConnection({ cmd: command.command, args: command.args }, cwd, { notification: () => undefined, request: () => Promise.reject(new Error('unsupported')), exit: () => undefined }, command.env, 'Codex');
   let timer: NodeJS.Timeout | undefined;
   try {
     const timeout = new Promise<never>((_, reject) => {
@@ -1034,7 +993,7 @@ export async function fetchCodexModels(command: CodexCommand, cwd: string, timeo
         capabilities: { experimentalApi: true, requestAttestation: false },
       });
       conn.notify('initialized');
-      return codexModelsOf(await conn.request('model/list', {}));
+      return codexModelsFrom((await conn.request('model/list', {})).data);
     })();
     return await Promise.race([ask, timeout]);
   } catch {

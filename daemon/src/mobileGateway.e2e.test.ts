@@ -10,11 +10,16 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { WebSocket } from 'ws';
+import { writeFakeAuth, writeFakeCodex } from './codexFake.test.js';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cp-gw-e2e-'));
 // A second account, so a chat can be moved to it.
 fs.mkdirSync(path.join(home, '.claude-accounts', 'second'), { recursive: true });
 fs.writeFileSync(path.join(home, '.claude-accounts', 'second', '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'not-a-real-token', expiresAt: 4102444800000 } }));
+// Codex: a stand-in app-server, the default ~/.codex signed in, and a second account.
+const fakeCodex = writeFakeCodex(path.join(home, 'fake-codex-bin'));
+writeFakeAuth(path.join(home, '.codex'), 'me@example.com', 'ws-me');
+writeFakeAuth(path.join(home, '.codex-accounts', 'second'), 'second@example.com', 'ws-second');
 let daemon: ChildProcess;
 let port = 0;
 let ws: WebSocket;
@@ -62,7 +67,7 @@ async function waitForGateway(): Promise<void> {
 before(async () => {
   port = await freePort();
   daemon = spawn(process.execPath, [path.join(__dirname_(), 'main.js')], {
-    env: { ...process.env, HOME: home, CLAUDE_PERSIST_GATEWAY_PORT: String(port), CLAUDE_CONFIG_DIR: path.join(home, '.claude') },
+    env: { ...process.env, HOME: home, CLAUDE_PERSIST_GATEWAY_PORT: String(port), CLAUDE_CONFIG_DIR: path.join(home, '.claude'), CLAUDE_PERSIST_CODEX: fakeCodex },
     stdio: 'ignore',
   });
   await waitForGateway();
@@ -345,4 +350,75 @@ test('e2e: each account keeps the share of its plan it is told to', async () => 
   assert.equal(reserveOf((await call('setAccountReserve', { configDir: second, percent: 500 })).result, second), 90);
   assert.equal((await call('setAccountReserve', { configDir: '/nowhere', percent: 10 })).ok, false);
   await call('setAccountReserve', { configDir: second, percent: 0 });
+});
+
+test('e2e: Codex accounts are listed, read, chosen per chat, and keep their reserve', async () => {
+  const second = path.join(home, '.codex-accounts', 'second');
+  const listed = (await call('listCodexAccounts')).result as Array<{ name: string; configDir: string | null; signedIn: boolean; email?: string }>;
+  assert.deepEqual(
+    listed.map((a) => [a.name, a.configDir, a.signedIn, a.email]),
+    [
+      ['default', null, true, 'me@example.com'],
+      ['second', second, true, 'second@example.com'],
+    ],
+  );
+  const status = (await call('codexStatus')).result as { installed: boolean; signedIn: boolean; limits: Array<{ window: string }> };
+  assert.equal(status.installed, true);
+  assert.equal(status.signedIn, true);
+  assert.deepEqual(status.limits.map((l) => l.window), ['five_hour', 'weekly']);
+  const models = (await call('listCodexModels')).result as Array<{ value: string }>;
+  assert.deepEqual(models.map((m) => m.value), ['gpt-big', 'gpt-mini']);
+
+  const set = await call('setCodexAccountReserve', { configDir: second, percent: 20 });
+  assert.equal(set.ok, true, String(set.error));
+  const reserveOf = (list: unknown, dir: string | null) =>
+    (list as Array<{ configDir: string | null; reservePercent?: number }>).find((a) => a.configDir === dir)?.reservePercent;
+  assert.equal(reserveOf(set.result, second), 20);
+  const again = (await call('listCodexAccounts')).result;
+  assert.equal(reserveOf(again, second), 20);
+  assert.equal(reserveOf(again, null), 0, 'the others keep none');
+  assert.equal(reserveOf((await call('setCodexAccountReserve', { configDir: second, percent: 500 })).result, second), 90);
+  assert.equal((await call('setCodexAccountReserve', { configDir: '/nowhere', percent: 10 })).ok, false);
+  await call('setCodexAccountReserve', { configDir: second, percent: 0 });
+  assert.ok(pushes.some((p) => p.kind === 'codexAccounts'), 'clients hear of the change');
+
+  const dir = fs.mkdtempSync(path.join(home, 'codex-acct-'));
+  const a = (await call('createSession', { cwd: dir, title: 'codex stays' })).result as { id: string };
+  const b = (await call('createSession', { cwd: dir, title: 'codex moves' })).result as { id: string };
+  const moved = await call('setSessionCodexAccount', { sessionId: b.id, configDir: second });
+  assert.equal(moved.ok, true, String(moved.error));
+  assert.equal((moved.result as { codexAccount?: string }).codexAccount, 'second');
+  const sessions = (await call('listSessions')).result as Array<{ id: string; codexAccountDir?: string | null }>;
+  assert.equal(sessions.find((s) => s.id === b.id)?.codexAccountDir, second);
+  assert.equal(sessions.find((s) => s.id === a.id)?.codexAccountDir, null, 'the other chat is still on the default');
+  assert.equal((await call('setSessionCodexAccount', { sessionId: b.id, configDir: '/nowhere' })).ok, false);
+  const chosen = (await call('setCodexAccount', { configDir: second })).result as Array<{ configDir: string | null; active: boolean }>;
+  assert.equal(chosen.find((x) => x.active)?.configDir, second);
+  const after = (await call('listSessions')).result as Array<{ id: string; codexAccountDir?: string | null }>;
+  assert.equal(after.find((s) => s.id === a.id)?.codexAccountDir, second, 'choosing for everything brings every chat');
+  await call('setCodexAccount', { configDir: null });
+});
+
+test('e2e: a Codex account signs in with a device code from the phone', async () => {
+  const third = path.join(home, '.codex-accounts', 'third');
+  const before = pushes.length;
+  const started = await call('startCodexLogin', { name: 'third' });
+  assert.equal(started.ok, true, String(started.error));
+  const login = started.result as { loginId: string; url: string; userCode: string };
+  assert.equal(login.url, 'https://auth.openai.com/codex/device');
+  assert.equal(login.userCode, 'ABCD-1234');
+  const deadline = Date.now() + 10_000;
+  const signedIn = (): boolean =>
+    pushes
+      .slice(before)
+      .some(
+        (p) =>
+          p.kind === 'codexAccounts' &&
+          (p.accounts as Array<{ configDir: string | null; signedIn: boolean }>).some((a) => a.configDir === third && a.signedIn),
+      );
+  while (!signedIn() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
+  assert.ok(signedIn(), 'a codexAccounts push shows it signed in');
+  const listed = (await call('listCodexAccounts')).result as Array<{ configDir: string | null; email?: string }>;
+  assert.equal(listed.find((a) => a.configDir === third)?.email, 'new@example.com');
+  assert.equal((await call('startCodexLogin', { name: 'Bad Name' })).ok, false);
 });

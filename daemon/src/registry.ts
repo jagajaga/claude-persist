@@ -25,7 +25,7 @@ export interface SessionMeta {
   model?: string;
   effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
   /** What runs its turns; absent means 'claude'. */
-  engine?: 'claude' | 'gemini';
+  engine?: 'claude' | 'gemini' | 'codex';
   /** Antigravity's own session id for this chat, once known: resumed with session/load. */
   geminiSessionId?: string;
   /**
@@ -39,15 +39,32 @@ export interface SessionMeta {
    * ~/.gemini). Absent: whichever Gemini account is the default for new chats.
    */
   geminiAccount?: string | null;
+  /**
+   * The Codex account this chat runs on, as a CODEX_HOME (null: the default
+   * ~/.codex). Absent: whichever Codex account is the default for new chats.
+   */
+  codexAccount?: string | null;
   /** The Gemini model chosen for this chat; absent is Antigravity's default. */
   geminiModel?: string;
   /** The Gemini thinking level chosen for this chat; absent is the model's default. */
   geminiEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+  /** Codex's own thread id for this chat, once known: resumed with thread/resume. */
+  codexThreadId?: string;
+  /**
+   * A fork not yet started on Codex: codexThreadId is still the original's,
+   * and the first Codex turn branches it with thread/fork (or, where Codex
+   * cannot, starts afresh told the chat so far) so the original is untouched.
+   */
+  codexForkPending?: boolean;
+  /** The Codex model chosen for this chat; absent is Codex's default. */
+  codexModel?: string;
+  /** The Codex reasoning effort chosen for this chat; absent is the model's default. */
+  codexEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
   /**
    * The seq of the first event each engine has not seen. When a chat moves,
    * the engine taking over is told what happened from here on.
    */
-  engineSeen?: { claude?: number; gemini?: number };
+  engineSeen?: { claude?: number; gemini?: number; codex?: number };
   createdAt: number;
   lastActivityAt: number;
   /**
@@ -197,12 +214,12 @@ export class Registry {
    * engine, model, effort and permissions, its history copied by [copyLog] so
    * the fork opens showing what came before. Each engine branches its own
    * conversation on the fork's first message there (forkPending,
-   * geminiForkPending).
+   * geminiForkPending, codexForkPending).
    */
   fork(sourceId: string, copyLog: (fromId: string, toId: string) => void): SessionMeta {
     const source = this.sessions.get(sourceId);
     if (!source) throw new Error(`unknown session ${sourceId}`);
-    if (!source.sdkSessionId && !source.geminiSessionId) throw new Error('This chat has no conversation to fork yet');
+    if (!source.sdkSessionId && !source.geminiSessionId && !source.codexThreadId) throw new Error('This chat has no conversation to fork yet');
     const meta = this.create(source.cwd, `${source.title} (fork)`);
     if (source.sdkSessionId) {
       meta.sdkSessionId = source.sdkSessionId;
@@ -211,6 +228,10 @@ export class Registry {
     if (source.geminiSessionId) {
       meta.geminiSessionId = source.geminiSessionId;
       meta.geminiForkPending = true;
+    }
+    if (source.codexThreadId) {
+      meta.codexThreadId = source.codexThreadId;
+      meta.codexForkPending = true;
     }
     // Named for what it is; the auto-titler must not rename it to its parent's name.
     meta.titleSetByUser = true;
@@ -222,6 +243,10 @@ export class Registry {
     if (source.geminiEffort) meta.geminiEffort = source.geminiEffort;
     // agy keeps its conversations per account: the fork branches it where it lives.
     if (source.geminiAccount !== undefined) meta.geminiAccount = source.geminiAccount;
+    if (source.codexModel) meta.codexModel = source.codexModel;
+    if (source.codexEffort) meta.codexEffort = source.codexEffort;
+    // Codex keeps its threads per CODEX_HOME: the fork branches it where it lives.
+    if (source.codexAccount !== undefined) meta.codexAccount = source.codexAccount;
     // The log is copied as is, so its positions mean the same in the fork.
     if (source.engineSeen) meta.engineSeen = { ...source.engineSeen };
     if (source.clearedAt !== undefined) meta.clearedAt = source.clearedAt;

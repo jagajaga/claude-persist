@@ -7,6 +7,9 @@ import type {
   AccountInfo,
   Attachment,
   ClaudeSessionCandidate,
+  CodexAccountInfo,
+  CodexLogin,
+  CodexStatus,
   EffortLevel,
   Engine,
   EngineModel,
@@ -211,6 +214,7 @@ type PushHandler = {
   onRateLimits(usage: UsageSnapshot): void;
   onAccounts(accounts: AccountInfo[]): void;
   onGeminiAccounts?(accounts: GeminiAccountInfo[]): void;
+  onCodexAccounts?(accounts: CodexAccountInfo[]): void;
   onDisconnect(): void;
 };
 
@@ -499,6 +503,9 @@ export class DaemonClient {
       case 'geminiAccounts':
         this.handler.onGeminiAccounts?.(message.accounts);
         break;
+      case 'codexAccounts':
+        this.handler.onCodexAccounts?.(message.accounts);
+        break;
     }
   }
 
@@ -550,7 +557,7 @@ export class DaemonClient {
     return this.request({ op: 'createSession', cwd, title, ...(engine && engine !== 'claude' ? { engine } : {}) });
   }
 
-  /** Move a chat to the other engine; its next message runs there. */
+  /** Move a chat to another engine; its next message runs there. */
   setSessionEngine(sessionId: string, engine: Engine): Promise<SessionInfo> {
     return this.request({ op: 'setSessionEngine', sessionId, engine });
   }
@@ -585,6 +592,44 @@ export class DaemonClient {
 
   cancelGeminiLogin(loginId: string): Promise<void> {
     return this.request({ op: 'cancelGeminiLogin', loginId });
+  }
+
+  listCodexModels(): Promise<EngineModel[]> {
+    return this.request({ op: 'listCodexModels' });
+  }
+
+  codexStatus(): Promise<CodexStatus> {
+    return this.request({ op: 'codexStatus' });
+  }
+
+  /** Install Codex on the server; it can take a while, so the reply gets longer than the usual wait. */
+  installCodex(): Promise<CodexStatus> {
+    return this.request({ op: 'installCodex' }, 180_000);
+  }
+
+  listCodexAccounts(): Promise<CodexAccountInfo[]> {
+    return this.request({ op: 'listCodexAccounts' });
+  }
+
+  setCodexAccount(configDir: string | null): Promise<CodexAccountInfo[]> {
+    return this.request({ op: 'setCodexAccount', configDir });
+  }
+
+  setSessionCodexAccount(sessionId: string, configDir: string | null): Promise<SessionInfo> {
+    return this.request({ op: 'setSessionCodexAccount', sessionId, configDir });
+  }
+
+  setCodexAccountReserve(configDir: string | null, percent: number): Promise<CodexAccountInfo[]> {
+    return this.request({ op: 'setCodexAccountReserve', configDir, percent });
+  }
+
+  /** Device-code sign-in: no name means the default ~/.codex. Done when a codexAccounts push shows it signed in. */
+  startCodexLogin(name?: string): Promise<CodexLogin> {
+    return this.request({ op: 'startCodexLogin', ...(name && name !== 'default' ? { name } : {}) });
+  }
+
+  cancelCodexLogin(loginId: string): Promise<void> {
+    return this.request({ op: 'cancelCodexLogin', loginId });
   }
 
   attach(sessionId: string, sinceSeq: number, limit?: number): Promise<AttachResult> {

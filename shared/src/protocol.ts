@@ -95,11 +95,12 @@ export interface TalkState {
 
 /**
  * What runs a chat's turns. 'claude' is the Agent SDK; 'gemini' is Google's
- * Antigravity CLI (`agy acp`), signed in with a Google account. A chat can
+ * Antigravity CLI (`agy acp`), signed in with a Google account; 'codex' is
+ * OpenAI's Codex (`codex app-server`), signed in with a ChatGPT subscription. A chat can
  * move between them; each keeps its own native session, and the one taking
  * over is told what happened while it was away.
  */
-export type Engine = 'claude' | 'gemini';
+export type Engine = 'claude' | 'gemini' | 'codex';
 
 /** One Gemini model as Antigravity lists it, grouped by base model. */
 export interface EngineModel {
@@ -153,6 +154,56 @@ export interface GeminiAccountInfo {
   lastUsage?: { quotas: GeminiQuota[]; at: number } | null;
 }
 
+/** One Codex usage window, as `account/rateLimits/read` reports it. */
+export interface CodexLimit {
+  /** 'five_hour', 'weekly', or `minutes_<n>` for any other window length. */
+  window: string;
+  /** "5 hour limit", "Weekly limit". */
+  label: string;
+  /** Percent used, 0-100. */
+  usedPercent: number;
+  /** When it resets (epoch ms), when Codex says. */
+  resetsAt: number | null;
+}
+
+/** Codex on this server. */
+export interface CodexStatus {
+  /** The `codex` binary was found (or installed by the server). */
+  installed: boolean;
+  /** Signed in with a ChatGPT account. */
+  signedIn: boolean;
+  email?: string | null;
+  /** ChatGPT plan: "plus", "pro", "team", ... */
+  plan?: string | null;
+  limits: CodexLimit[];
+  /** When `limits` was read (epoch ms). */
+  at: number | null;
+}
+
+/**
+ * A Codex home (CODEX_HOME). `configDir: null` is the default account
+ * (`~/.codex`); named ones live under `~/.codex-accounts/<name>`.
+ */
+export interface CodexAccountInfo {
+  name: string;
+  configDir: string | null;
+  active: boolean;
+  signedIn: boolean;
+  loginExpired?: boolean;
+  email?: string;
+  plan?: string;
+  lastUsage?: { limits: CodexLimit[]; at: number } | null;
+  /** Stop using this account at 100 minus this % used (0 = off), like Claude accounts. */
+  reservePercent?: number;
+}
+
+/** A Codex sign-in in progress: open `url`, enter `userCode`; done when a codexAccounts push shows it signed in. */
+export interface CodexLogin {
+  loginId: string;
+  url: string;
+  userCode: string;
+}
+
 export interface SessionInfo {
   /** What runs this chat's turns; absent means 'claude' (an older server). */
   engine?: Engine;
@@ -164,6 +215,10 @@ export interface SessionInfo {
   geminiAccount?: string;
   /** Its config dir; null for the default ~/.gemini. */
   geminiAccountDir?: string | null;
+  /** The Codex account this chat runs on, by name. */
+  codexAccount?: string;
+  /** Its CODEX_HOME; null for the default ~/.codex. */
+  codexAccountDir?: string | null;
   /**
    * Working, whatever `status` says: a turn in flight, live subagents, or the
    * SDK still producing. A session that dispatched async subagents reports
@@ -289,7 +344,7 @@ export type ChatEvent =
        * and for an expired login it is homework the panel could have done,
        * since it already knows which account stopped working.
        */
-      action?: 'signin' | 'gemini' | 'claude';
+      action?: 'signin' | 'gemini' | 'claude' | 'codex' | 'codexSignin';
       /** The account the action applies to; null means the default one. */
       account?: string | null;
     }
@@ -615,6 +670,26 @@ export type Request =
   | { id: number; op: 'setGeminiAccount'; configDir: string | null }
   /** Move one chat to a Gemini account; every other chat stays where it is. */
   | { id: number; op: 'setSessionGeminiAccount'; sessionId: string; configDir: string | null }
+  /** Codex models (`model/list`). Answers EngineModel[]. */
+  | { id: number; op: 'listCodexModels' }
+  /** Codex installed / signed in / limits. Answers CodexStatus. */
+  | { id: number; op: 'codexStatus' }
+  /** Install Codex on the server if missing. Answers CodexStatus. */
+  | { id: number; op: 'installCodex' }
+  /**
+   * Sign a Codex account in with ChatGPT (device code). `name` absent = the
+   * default ~/.codex. Answers CodexLogin; the codexAccounts push follows when done.
+   */
+  | { id: number; op: 'startCodexLogin'; name?: string }
+  | { id: number; op: 'cancelCodexLogin'; loginId: string }
+  /** Answers CodexAccountInfo[]. */
+  | { id: number; op: 'listCodexAccounts' }
+  /** `configDir: null` switches back to the default Codex account (`~/.codex`). */
+  | { id: number; op: 'setCodexAccount'; configDir: string | null }
+  /** Move one chat to a Codex account; every other chat stays where it is. */
+  | { id: number; op: 'setSessionCodexAccount'; sessionId: string; configDir: string | null }
+  /** Per-account reserve for a Codex account; answers CodexAccountInfo[]. */
+  | { id: number; op: 'setCodexAccountReserve'; configDir: string | null; percent: number }
   /**
    * A new chat carrying on from this one: same folder and settings, its
    * history shown, the conversation branched on its first message so the
@@ -799,7 +874,9 @@ export type Push =
   /** Broadcast whenever the active account or the set of known accounts changes. */
   | { kind: 'accounts'; accounts: AccountInfo[] }
   /** Broadcast whenever the active Gemini account or the set of known Gemini accounts changes. */
-  | { kind: 'geminiAccounts'; accounts: GeminiAccountInfo[] };
+  | { kind: 'geminiAccounts'; accounts: GeminiAccountInfo[] }
+  /** Broadcast whenever the active Codex account or the set of known Codex accounts changes. */
+  | { kind: 'codexAccounts'; accounts: CodexAccountInfo[] };
 
 export type ServerMessage =
   | { kind: 'response'; id: number; ok: true; result?: unknown }

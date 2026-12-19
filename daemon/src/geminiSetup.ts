@@ -49,7 +49,7 @@ function isDir(dirPath: string): boolean {
  * Symlink `source` -> `dest`, repairing broken symlinks and updating stale
  * symlinks while leaving any non-symlink user file or directory alone.
  */
-function ensureSymlink(source: string, dest: string, log: (m: string) => void, note: string): boolean {
+export function ensureSymlink(source: string, dest: string, log: (m: string) => void, note: string): boolean {
   let current: fs.Stats | null = null;
   try {
     current = fs.lstatSync(dest);
@@ -80,7 +80,7 @@ function ensureSymlink(source: string, dest: string, log: (m: string) => void, n
 }
 
 /** Remove broken symlinks inside `dir` that used to point into `claudeDir`. */
-function pruneDanglingLinks(dir: string, claudeDir: string): void {
+export function pruneDanglingLinks(dir: string, claudeDir: string): void {
   let entries: string[];
   try {
     entries = fs.readdirSync(dir);
@@ -216,7 +216,7 @@ function hasAuthHeaders(servers: Json): boolean {
   return false;
 }
 
-function convertClaudeMcpServer(
+export function convertClaudeMcpServer(
   name: string,
   raw: unknown,
   credSources: McpCredentialSource[],
@@ -272,12 +272,17 @@ function readMcpConfig(file: string): { valid: boolean; empty: boolean; data: Js
   }
 }
 
-function syncMcpServers(p: GeminiSetupPaths, log: (m: string) => void): void {
+/**
+ * Claude's user-scope MCP servers (from every account's .claude.json) and the
+ * MCP sign-ins they may borrow (from every account's .credentials.json).
+ */
+export function claudeUserMcpServers(p: Pick<GeminiSetupPaths, 'claudeDir' | 'defaultClaudeJson' | 'accountsDir'>): {
+  servers: Json;
+  credSources: McpCredentialSource[];
+} {
   const accountDirs = listAccountDirs(p.accountsDir);
   const configFiles = [p.defaultClaudeJson, ...accountDirs.map((d) => path.join(d, '.claude.json'))];
-  const claudeServers = unionByKey(configFiles.map((f) => readJson(f)?.mcpServers as Json | undefined));
-  if (Object.keys(claudeServers).length === 0) return;
-
+  const servers = unionByKey(configFiles.map((f) => readJson(f)?.mcpServers as Json | undefined));
   const credSources: McpCredentialSource[] = [p.claudeDir, ...accountDirs].map((dir) => {
     const file = path.join(dir, '.credentials.json');
     let savedAt = 0;
@@ -288,6 +293,12 @@ function syncMcpServers(p: GeminiSetupPaths, log: (m: string) => void): void {
     }
     return { logins: readJson(file)?.mcpOAuth as Json | undefined, savedAt };
   });
+  return { servers, credSources };
+}
+
+function syncMcpServers(p: GeminiSetupPaths, log: (m: string) => void): void {
+  const { servers: claudeServers, credSources } = claudeUserMcpServers(p);
+  if (Object.keys(claudeServers).length === 0) return;
 
   const mcpConfigPath = path.join(p.geminiConfigDir, 'mcp_config.json');
   const existing = readMcpConfig(mcpConfigPath);

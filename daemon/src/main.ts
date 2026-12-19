@@ -25,6 +25,8 @@ import type {
   BoardAgent,
   EngineModel,
   ChatActivity,
+  CodexAccountInfo,
+  CodexStatus,
   GeminiAccountInfo,
   GeminiStatus,
   ModelDescriptor,
@@ -40,7 +42,7 @@ import type {
 import type { HelloResult } from '@claude-persist/shared';
 import { PROTOCOL_VERSION } from '@claude-persist/shared';
 import { NO_CLAUDE_MESSAGE, claudeExecutable } from './claudeExecutable.js';
-import { AccountUsageStore, GeminiUsageStore } from './accountUsage.js';
+import { AccountUsageStore, CodexUsageStore, GeminiUsageStore } from './accountUsage.js';
 import type { ChatView, Hands, HandsHost } from './hands.js';
 import { baseDir, handsConfigPath, handsJobsPath, boardPath, talkPath, ensureDirs, gatewayPort, gatewayProtect, socketPath, socketIsFile, lockPath, sessionLogPath, logPath, pendingTurnSessionIds, pendingTurnPath } from './paths.js';
 import { releaseLock } from './lock.js';
@@ -50,6 +52,10 @@ import { DaemonSession } from './session.js';
 import { panel, reconnect as mcpReconnect, setEnabled as mcpSetEnabled, signIn as mcpSignIn, signOut as mcpSignOut, submitCallback as mcpSubmitCallback } from './mcpPanel.js';
 import { GEMINI_STATUS_TTL_MS, GeminiLogins, GeminiState, agyAcpCommand, agyBinary, geminiQuotaBack, splitGeminiModelId } from './gemini.js';
 import { GeminiAccountsStore, GeminiRotation, geminiAccountEmail, geminiAccountIdentity, shareGeminiConfig } from './geminiAccounts.js';
+// codex-core: the Codex engine's runner side (see the "Codex core wiring" block).
+import { codexHomes, codexMcpServers, codexSharedHome, shareCodexThreads, syncCodexSetup } from './codexSetup.js';
+import { CODEX_STATUS_TTL_MS, CodexInstaller, CodexLogins, CodexState, codexAppServerCommand, codexBinary, codexInstallDir, codexLimitsFrom, type CodexCommand } from './codexServer.js';
+import { CodexAccountsStore, CodexRotation, codexAccountDirs, codexLimitBack, hasCodexCredentials, type CodexKnown } from './codexAccounts.js';
 import { fetchOpenIncidents } from './statusPage.js';
 import type { StatusIncident } from './statusPage.js';
 import { importClaudeSession, listClaudeSessions } from './importer.js';
@@ -413,6 +419,7 @@ function syncSharedSetup(dirs: { claudeDir: string; accountsDir: string }): void
   } catch (err) {
     logLine(`syncing Gemini setup failed: ${String(err)}`);
   }
+  syncCodexHomes(dirs.claudeDir); // codex-core
 }
 
 function pollAccounts(): void {
@@ -577,6 +584,28 @@ async function fetchUsageFrom(activeQuery: unknown): Promise<void> {
   }
 }
 
+// ---------- Codex core wiring (codex-core) ----------------------------------
+// What the Codex engine's runner needs beyond the Codex accounts work (which
+// owns codexCommand, limits, rotation and models): Claude's MCP servers for
+// each thread, and CLAUDE.md/skills linked into every Codex home.
+
+const codexCallbacks = {
+  codexMcpServers: (): Record<string, unknown> => {
+    const { claudeDir, accountsDir } = accountsStore.dirs;
+    return codexMcpServers({ claudeDir, accountsDir, defaultClaudeJson: path.join(path.dirname(claudeDir), '.claude.json') });
+  },
+};
+
+/** CLAUDE.md and Claude's skills into every Codex home (AGENTS.md, skills/), and one thread store for all of them. */
+function syncCodexHomes(claudeDir: string): void {
+  try {
+    syncCodexSetup({ claudeDir, codexHomes: codexHomes() }, logLine);
+    shareCodexThreads(codexSharedHome(), codexHomes(), logLine);
+  } catch (err) {
+    logLine(`syncing Codex setup failed: ${String(err)}`);
+  }
+}
+
 // ---------- Gemini (Antigravity) -------------------------------------------
 
 const geminiAccountsStore = new GeminiAccountsStore();
@@ -705,6 +734,226 @@ function activeGeminiStatusAccount(): string | null {
   return list.find((a) => a.signedIn)?.configDir ?? geminiAccountsStore.active;
 }
 
+// ---------- Codex (OpenAI, ChatGPT sign-in) --------------------------------
+
+const codex = new CodexState(
+  () => codexBinary(),
+  (configDir) => codexAccountsStore.homeOf(configDir),
+);
+/** What the last reading of an account said, once Codex was there to ask. */
+const codexKnown: CodexKnown = (configDir) => {
+  const st = codex.cachedFor(configDir);
+  return st && st.installed && st.at !== null ? st : null;
+};
+const codexAccountsStore = new CodexAccountsStore({ known: codexKnown });
+const codexUsage = new CodexUsageStore();
+const codexReserves = new ReserveStore(path.join(baseDir, 'codex-account-reserve.json'));
+const codexInstaller = new CodexInstaller(() => codexBinary(), codexInstallDir(), undefined, logLine);
+const codexIdentityOf: IdentityOf<CodexAccountInfo> = codexAccountsStore.identityOf;
+
+/**
+ * Codex is installed on first use (a Codex chat, its models, or a sign-in),
+ * so no app needs an install button. Once there, every home is read and
+ * clients told. Concurrent callers share one install.
+ */
+function ensureCodexInstalled(): Promise<void> {
+  if (codex.installed) return Promise.resolve();
+  return codexInstaller.ensure().then(async () => {
+    codex.forget();
+    await readAllCodexUsage(true);
+    broadcastCodexAccounts();
+  });
+}
+
+/** The same, for callers that cannot wait: the failure is logged, never thrown. */
+function startCodexInstall(): void {
+  void ensureCodexInstalled().catch((err) => logLine(`codex install failed: ${err instanceof Error ? err.message : String(err)}`));
+}
+
+let lastCodexAccountsJson = '';
+
+/** The account list as clients see it: each one's last limits, reserve and expiry attached. */
+function codexAccountsWithUsage(accounts: CodexAccountInfo[] = codexAccountsStore.list()): CodexAccountInfo[] {
+  return withLoginExpiry(accounts, codexRotation.state, codexIdentityOf).map((account) => ({
+    ...account,
+    lastUsage: codexUsage.get(accountKey(account.configDir)) ?? null,
+    reservePercent: codexReserves.get(accountKey(account.configDir)),
+  }));
+}
+
+function broadcastCodexAccounts(): CodexAccountInfo[] {
+  const withUsage = codexAccountsWithUsage();
+  lastCodexAccountsJson = JSON.stringify(withUsage);
+  broadcastAll({ kind: 'codexAccounts', accounts: withUsage });
+  return withUsage;
+}
+
+/** Stop a chat's live Codex process (the core's runner), so its next turn starts on the new account. */
+function disposeCodex(session: DaemonSession | undefined): void {
+  (session as unknown as { disposeCodex?: () => void } | undefined)?.disposeCodex?.();
+}
+
+const codexRotation = new CodexRotation({
+  accounts: () => codexAccountsWithUsage(),
+  defaultAccount: () => codexAccountsStore.active,
+  ownAccount: (id) => registry.get(id)?.codexAccount,
+  setOwnAccount(sessionId, configDir, name, reason) {
+    const meta = registry.get(sessionId);
+    if (!meta) return;
+    meta.codexAccount = configDir;
+    registry.save();
+    const session = sessions.get(sessionId);
+    session?.parkForAccountSwitch(Date.now() + SWITCH_SETTLE_MS, name, reason, 'codex');
+    disposeCodex(session);
+    broadcastAll({ kind: 'sessions_changed' });
+    logLine(`session ${sessionId} moved to Codex account ${name} (${reason})`);
+  },
+  setDefault(configDir, name, reason) {
+    codexAccountsStore.setActive(configDir);
+    const resumeAt = Date.now() + SWITCH_SETTLE_MS;
+    for (const [sessionId, session] of sessions) {
+      if (registry.get(sessionId)?.codexAccount !== undefined) continue;
+      session.parkForAccountSwitch(resumeAt, name, reason, 'codex');
+      disposeCodex(session);
+    }
+    broadcastCodexAccounts();
+    broadcastAll({ kind: 'sessions_changed' });
+    logLine(`switched Codex to account ${name} (${reason})`);
+  },
+  chatsOwning: (configDir) =>
+    registry
+      .list()
+      .filter((m) => m.codexAccount !== undefined && accountKey(m.codexAccount) === accountKey(configDir))
+      .map((m) => m.id),
+  identityOf: codexIdentityOf,
+  switchOnLimit: () => options.switchAccountOnLimit,
+  settleMs: SWITCH_SETTLE_MS,
+  log: logLine,
+});
+const codexAccountOf = (sessionId: string): string | null => codexRotation.of(sessionId);
+
+function activateCodexAccount(configDir: string | null, reason: string): CodexAccountInfo[] {
+  codexAccountsStore.setActive(configDir);
+  // Chosen for every chat: none keeps an account of its own.
+  for (const meta of registry.list()) delete meta.codexAccount;
+  registry.save();
+  codexRotation.noteGlobalSwitch();
+  const name = codexAccountsStore.list().find((a) => a.active)?.name ?? String(configDir);
+  const resumeAt = Date.now() + SWITCH_SETTLE_MS;
+  let carried = 0;
+  for (const session of sessions.values()) {
+    if (session.parkForAccountSwitch(resumeAt, name, reason, 'codex')) carried++;
+    disposeCodex(session);
+  }
+  if (carried > 0) logLine(`carrying ${carried} running Codex turn(s) across the switch to ${name}`);
+  const enriched = broadcastCodexAccounts();
+  broadcastAll({ kind: 'sessions_changed' });
+  logLine(`switched Codex to account ${name} (${reason})`);
+  return enriched;
+}
+
+function requireCodexAccount(configDir: string | null): void {
+  if (!codexAccountsStore.list().some((a) => accountKey(a.configDir) === accountKey(configDir))) {
+    throw new Error('No such Codex account');
+  }
+}
+
+/** Read one account (app-server), record its limits, and apply its reserve. */
+async function readCodexAccountUsage(configDir: string | null, force = false): Promise<CodexStatus> {
+  const status = await codex.readFor(configDir, force);
+  if (status.installed && status.signedIn && status.at !== null) {
+    const key = accountKey(configDir);
+    codexUsage.record(key, status.limits, status.at);
+    const account = codexAccountsStore.list().find((a) => accountKey(a.configDir) === key);
+    const id = account ? codexIdentityOf(account) : key;
+    codexRotation.noteFreshUsage(id, status.limits, status.at, codexReserves.get(key));
+    codexRotation.keepReserve(configDir);
+  }
+  return status;
+}
+
+const CODEX_TURN_REFRESH_MIN_MS = 60_000;
+
+/** Read every Codex home, signed in or not, so a login made outside (codex login) is found. */
+async function readAllCodexUsage(force = false): Promise<void> {
+  if (!codex.installed) return;
+  const before = JSON.stringify(codexAccountsWithUsage());
+  const dirs: Array<string | null> = [codexAccountsStore.active, null, ...codexAccountDirs(codexAccountsStore.dirs.accountsDir)];
+  const seen = new Set<string>();
+  for (const dir of dirs) {
+    const key = accountKey(dir);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    // A named folder with no login and nothing known is mid sign-in or empty: no process for it.
+    if (dir !== null && !hasCodexCredentials(dir) && !codexKnown(dir)?.signedIn) continue;
+    await readCodexAccountUsage(dir, force).catch(() => undefined);
+  }
+  if (JSON.stringify(codexAccountsWithUsage()) !== before) broadcastCodexAccounts();
+}
+
+/** auth.json's mtime per home, last seen: a login (or logout) made with the CLI shows up within one poll. */
+const codexAuthSeen = new Map<string, number>();
+
+function noticeCodexLogins(): void {
+  if (!codex.installed) return;
+  for (const dir of [null, ...codexAccountDirs(codexAccountsStore.dirs.accountsDir)]) {
+    const key = accountKey(dir);
+    let mtime = 0;
+    try {
+      mtime = fs.statSync(path.join(codexAccountsStore.homeOf(dir), 'auth.json')).mtimeMs;
+    } catch {
+      // no login file
+    }
+    const seen = codexAuthSeen.get(key);
+    codexAuthSeen.set(key, mtime);
+    if (seen === undefined || seen === mtime) continue;
+    void readCodexAccountUsage(dir, true)
+      .then((st) => {
+        if (st.signedIn) {
+          const account = codexAccountsStore.list().find((a) => accountKey(a.configDir) === key);
+          codexRotation.clearAccountFailure(account ? codexIdentityOf(account) : key);
+        }
+        broadcastCodexAccounts();
+      })
+      .catch(() => undefined);
+  }
+}
+
+function pollCodexAccounts(): void {
+  noticeCodexLogins();
+  const accounts = codexAccountsWithUsage();
+  if (JSON.stringify(accounts) === lastCodexAccountsJson) return;
+  lastCodexAccountsJson = JSON.stringify(accounts);
+  broadcastAll({ kind: 'codexAccounts', accounts });
+  if (accounts.some((a) => a.signedIn && !a.lastUsage)) void readAllCodexUsage();
+}
+
+/** The account `codexStatus` answers for: the active one if signed in, else any signed-in one. */
+function activeCodexStatusAccount(): string | null {
+  const list = codexAccountsStore.list();
+  const active = list.find((a) => a.active);
+  if (active?.signedIn) return active.configDir;
+  return list.find((a) => a.signedIn)?.configDir ?? codexAccountsStore.active;
+}
+
+const codexLogins = new CodexLogins(
+  () => codexBinary(),
+  codexAccountsStore.dirs,
+  ({ configDir, success }) => {
+    if (!success) return;
+    void (async () => {
+      codex.forget(configDir);
+      const status = await readCodexAccountUsage(configDir, true);
+      const repaired = codexAccountsStore.list().find((a) => accountKey(a.configDir) === accountKey(configDir));
+      codexRotation.clearAccountFailure(repaired ? codexIdentityOf(repaired) : accountKey(configDir));
+      if (status.signedIn && shouldActivateAfterSignIn(codexAccountsWithUsage(), configDir)) activateCodexAccount(configDir, 'signed in');
+      else broadcastCodexAccounts();
+      if (!codex.cachedModels.length) void codex.listModels(configDir).catch(() => undefined);
+    })().catch((err) => logLine(`codex sign-in follow-up failed: ${String(err)}`));
+  },
+  logLine,
+);
+
 let boardMcpPort: number | null = null;
 
 function boardAccess(sessionId: string): BoardAccess {
@@ -720,6 +969,7 @@ function boardAccess(sessionId: string): BoardAccess {
 }
 
 const callbacks = {
+  ...codexCallbacks, // codex-core
   onModels(models: unknown[]): void {
     cacheModels(models);
   },
@@ -772,6 +1022,75 @@ const callbacks = {
   },
   onGeminiModels(models: EngineModel[]): void {
     gemini.rememberModels(models);
+  },
+  /** How to start `codex app-server` for this chat's account (CODEX_HOME set); null when Codex is not installed. */
+  codexCommand(sessionId?: string): CodexCommand | null {
+    const cmd = codexAppServerCommand(codexAccountsStore.homeOf(sessionId ? codexAccountOf(sessionId) : codexAccountsStore.active));
+    // Not there yet: start installing, so the turn's retry (or ensureCodex) finds it.
+    if (!cmd) startCodexInstall();
+    return cmd;
+  },
+  /** Install Codex if it is missing; resolves once `codexCommand` can answer. A Codex turn awaits this before spawning. */
+  ensureCodex: (): Promise<void> => ensureCodexInstalled(),
+  /** Codex is installed and some account is signed in. */
+  codexAvailable: (): boolean => codex.installed && codexAccountsStore.list().some((a) => a.signedIn),
+  /** When this chat's used-up Codex limit comes back (epoch ms), as last read; null when unknown. */
+  codexQuotaBack(sessionId?: string): number | null {
+    const dir = sessionId ? codexAccountOf(sessionId) : codexAccountsStore.active;
+    void readCodexAccountUsage(dir, true)
+      .then((st) => {
+        if (st.signedIn) broadcastCodexAccounts();
+      })
+      .catch(() => undefined);
+    const limits = codex.cachedFor(dir)?.limits ?? codexUsage.get(accountKey(dir))?.limits ?? [];
+    return codexLimitBack(limits, Date.now());
+  },
+  onCodexLimited(ownResetAt: number, sessionId: string, _model?: string) {
+    const plan = codexRotation.limited(sessionId, ownResetAt);
+    if (!plan.switchedTo) {
+      logLine(`Codex limit handling for session ${sessionId}: ${plan.why}; retry at ${new Date(plan.retryAt).toISOString()}`);
+    }
+    broadcastCodexAccounts();
+    return plan;
+  },
+  onCodexAuthFailure(sessionId: string, _model?: string) {
+    const moved = codexRotation.loginFailed(sessionId);
+    if (!moved.switchedTo) logLine(`no Codex account left with a working login for session ${sessionId}`);
+    broadcastCodexAccounts();
+    return moved;
+  },
+  beforeCodexRetry(sessionId: string, _model?: string): string | null {
+    return codexRotation.beforeRetry(sessionId);
+  },
+  onCodexTurnFinished(sessionId: string): void {
+    const dir = codexAccountOf(sessionId);
+    const cached = codexUsage.get(accountKey(dir));
+    if (cached && Date.now() - cached.at < CODEX_TURN_REFRESH_MIN_MS) return;
+    void readCodexAccountUsage(dir, true)
+      .then((st) => {
+        if (st.signedIn) broadcastCodexAccounts();
+      })
+      .catch(() => undefined);
+  },
+  /**
+   * Codex pushed `account/rateLimits/updated` during a turn: the freshest
+   * reading of this chat's account there is, at no cost.
+   */
+  onCodexRateLimits(sessionId: string, rateLimits: unknown): void {
+    const limits = codexLimitsFrom(rateLimits);
+    if (!limits.length) return;
+    const dir = codexAccountOf(sessionId);
+    const key = accountKey(dir);
+    const at = Date.now();
+    const changed = codexUsage.record(key, limits, at);
+    const account = codexAccountsStore.list().find((a) => accountKey(a.configDir) === key);
+    codexRotation.noteFreshUsage(account ? codexIdentityOf(account) : key, limits, at, codexReserves.get(key));
+    codexRotation.keepReserve(dir);
+    if (changed) broadcastCodexAccounts();
+  },
+  codexModels: (): EngineModel[] => codex.cachedModels,
+  onCodexModels(models: EngineModel[]): void {
+    codex.rememberModels(models);
   },
   onRateLimit(info: Record<string, unknown>, sessionId?: string): void {
     // Each chat reports the limits of the account it runs on.
@@ -975,12 +1294,15 @@ function sessionInfo(id: string): SessionInfo {
   const account = accountsStore.list().find((a) => accountKey(a.configDir) === accountKey(dir));
   const geminiDir = geminiAccountOf(id);
   const geminiAccount = geminiAccountsStore.list().find((a) => accountKey(a.configDir) === accountKey(geminiDir));
+  const codexDir = codexAccountOf(id);
+  const codexAccount = codexAccountsStore.list().find((a) => accountKey(a.configDir) === accountKey(codexDir));
   const onGemini = meta.engine === 'gemini';
+  const onCodex = meta.engine === 'codex'; // codex-core
   // On Gemini, `model`, `activeModel` and `effort` are Gemini's: legacy flat ids split cleanly.
   const splitGemini = onGemini && meta.geminiModel ? splitGeminiModelId(meta.geminiModel) : undefined;
-  const model = onGemini ? splitGemini?.model : meta.model;
-  const activeModel = onGemini ? live?.geminiActiveModel : meta.activeModel;
-  const effort = onGemini ? (meta.geminiEffort ?? splitGemini?.effort) : meta.effort;
+  const model = onCodex ? meta.codexModel : onGemini ? splitGemini?.model : meta.model;
+  const activeModel = onCodex ? live?.codexActiveModel : onGemini ? live?.geminiActiveModel : meta.activeModel;
+  const effort = onCodex ? meta.codexEffort : onGemini ? (meta.geminiEffort ?? splitGemini?.effort) : meta.effort;
   return {
     id: meta.id,
     title: meta.title,
@@ -988,6 +1310,7 @@ function sessionInfo(id: string): SessionInfo {
     engine: meta.engine ?? 'claude',
     ...(account ? { account: account.name, accountDir: account.configDir } : {}),
     ...(geminiAccount ? { geminiAccount: geminiAccount.name, geminiAccountDir: geminiAccount.configDir } : {}),
+    ...(codexAccount ? { codexAccount: codexAccount.name, codexAccountDir: codexAccount.configDir } : {}),
     status: live?.status ?? 'idle',
     permissionMode: meta.permissionMode ?? 'default',
     ...(meta.autoApprove ? { autoApprove: true } : {}),
@@ -1131,15 +1454,19 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
       return registry.list().map((meta) => sessionInfo(meta.id));
     case 'createSession': {
       const meta = registry.create(req.cwd, req.title);
-      if (req.engine === 'gemini') {
-        meta.engine = 'gemini';
+      if (req.engine === 'codex') startCodexInstall();
+      // codex-core: a chat may start on Codex.
+      if (req.engine === 'gemini' || req.engine === 'codex') {
+        meta.engine = req.engine;
         registry.save();
       }
       broadcastAll({ kind: 'sessions_changed' });
       return sessionInfo(meta.id);
     }
     case 'setSessionEngine': {
-      if (req.engine !== 'claude' && req.engine !== 'gemini') throw new Error(`Unknown engine: ${String(req.engine)}`);
+      if (req.engine === 'codex') startCodexInstall();
+      // codex-core: a chat may move to Codex.
+      if (req.engine !== 'claude' && req.engine !== 'gemini' && req.engine !== 'codex') throw new Error(`Unknown engine: ${String(req.engine)}`);
       getSession(req.sessionId).setEngine(req.engine);
       broadcastAll({ kind: 'sessions_changed' });
       return sessionInfo(req.sessionId);
@@ -1186,6 +1513,33 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
     case 'cancelGeminiLogin':
       geminiLogins.cancel(req.loginId);
       return null;
+    case 'listCodexModels':
+      return ensureCodexInstalled().then(() => codex.listModels(activeCodexStatusAccount()));
+    case 'codexStatus':
+      return readCodexAccountUsage(activeCodexStatusAccount());
+    case 'installCodex':
+      return ensureCodexInstalled().then(() => readCodexAccountUsage(activeCodexStatusAccount()));
+    case 'startCodexLogin':
+      return ensureCodexInstalled().then(() => codexLogins.start(req.name));
+    case 'cancelCodexLogin':
+      codexLogins.cancel(req.loginId);
+      return null;
+    case 'listCodexAccounts':
+      return codexAccountsWithUsage();
+    case 'setCodexAccount':
+      requireCodexAccount(req.configDir);
+      return activateCodexAccount(req.configDir, 'chosen');
+    case 'setSessionCodexAccount':
+      if (!registry.get(req.sessionId)) throw new Error(`Unknown session: ${req.sessionId}`);
+      requireCodexAccount(req.configDir);
+      codexRotation.move(req.sessionId, req.configDir, 'chosen');
+      return sessionInfo(req.sessionId);
+    case 'setCodexAccountReserve': {
+      requireCodexAccount(req.configDir);
+      codexReserves.set(accountKey(req.configDir), req.percent);
+      codexRotation.keepReserve(req.configDir);
+      return broadcastCodexAccounts();
+    }
     case 'forkSession': {
       const meta = registry.fork(req.sessionId, (from, to) => {
         try {
@@ -1772,6 +2126,14 @@ async function start(): Promise<void> {
   void readAllGeminiUsage();
   const geminiTimer = setInterval(() => void readAllGeminiUsage(true), GEMINI_STATUS_TTL_MS);
   geminiTimer.unref();
+  // Codex the same way: every CODEX_HOME read now (a login made with `codex
+  // login` is found by asking), then kept fresh.
+  lastCodexAccountsJson = JSON.stringify(codexAccountsWithUsage());
+  const codexAccountsTimer = setInterval(pollCodexAccounts, ACCOUNTS_POLL_MS);
+  codexAccountsTimer.unref();
+  void readAllCodexUsage();
+  const codexTimer = setInterval(() => void readAllCodexUsage(true), CODEX_STATUS_TTL_MS);
+  codexTimer.unref();
 
   let finished = false;
   const finish = (): void => {
@@ -1788,6 +2150,9 @@ async function start(): Promise<void> {
     clearInterval(limitsTimer);
     clearInterval(geminiAccountsTimer);
     clearInterval(geminiTimer);
+    clearInterval(codexAccountsTimer);
+    clearInterval(codexTimer);
+    codexLogins.cancelAll();
     logLine(`daemon shutting down (${signal})`);
     for (const server of servers) server.close();
     // Only remove the socket if it is still the one we bound. Unconditional

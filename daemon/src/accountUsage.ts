@@ -9,7 +9,7 @@
 // attached is useful; a stale number pretending to be current is not.
 import fs from 'node:fs';
 import path from 'node:path';
-import type { GeminiQuota, RateLimits } from '@claude-persist/shared';
+import type { CodexLimit, GeminiQuota, RateLimits } from '@claude-persist/shared';
 import { baseDir } from './paths.js';
 
 export interface AccountReading {
@@ -24,7 +24,14 @@ export interface GeminiUsageReading {
   at: number;
 }
 
+export interface CodexUsageReading {
+  limits: CodexLimit[];
+  /** Epoch ms this reading was taken. */
+  at: number;
+}
+
 const FILE = path.join(baseDir, 'account-usage.json');
+const CODEX_FILE = path.join(baseDir, 'codex-usage.json');
 const GEMINI_FILE = path.join(baseDir, 'gemini-usage.json');
 
 /** Persisted per-account reading cache keyed by accountKey(configDir). */
@@ -89,5 +96,15 @@ export class GeminiUsageStore extends UsageCache<GeminiUsageReading> {
 
   record(key: string, quotas: GeminiQuota[], now = Date.now()): boolean {
     return this.recordReading(key, { quotas, at: now });
+  }
+}
+
+export class CodexUsageStore extends UsageCache<CodexUsageReading> {
+  constructor(file: string = CODEX_FILE) {
+    super(file, (r) => r.limits);
+  }
+
+  record(key: string, limits: CodexLimit[], now = Date.now()): boolean {
+    return this.recordReading(key, { limits, at: now });
   }
 }

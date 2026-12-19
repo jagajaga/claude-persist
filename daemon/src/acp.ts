@@ -1,5 +1,7 @@
 // A minimal Agent Client Protocol (ACP) client: newline-delimited JSON-RPC 2.0
-// over a child process's stdio, as `agy acp` speaks it.
+// over a child process's stdio, as `agy acp` speaks it. `codex app-server`
+// speaks the same framing (without the "jsonrpc" field), so Codex chats use it
+// too, under their own name.
 //
 // Only what a chat needs: requests with their answers, notifications both
 // ways, and requests the agent makes of us (permission prompts), answered by
@@ -47,6 +49,8 @@ export class AcpConnection {
     cwd: string,
     private readonly handlers: AcpHandlers,
     extraEnv: NodeJS.ProcessEnv = {},
+    /** Who the agent is, in the errors it ends turns with. */
+    private readonly label = 'Antigravity',
   ) {
     this.child = spawn(command.cmd, command.args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...extraEnv } });
     this.child.stdout.setEncoding('utf8');
@@ -60,7 +64,7 @@ export class AcpConnection {
     const onGone = (code: number | null, signal: NodeJS.Signals | null): void => {
       if (this.exited) return;
       this.exited = true;
-      const why = new AcpError(`Antigravity stopped${code !== null ? ` (exit ${code})` : signal ? ` (${signal})` : ''}`, null);
+      const why = new AcpError(`${this.label} stopped${code !== null ? ` (exit ${code})` : signal ? ` (${signal})` : ''}`, null);
       for (const w of this.waiting.values()) w.reject(why);
       this.waiting.clear();
       this.handlers.exit(code, signal, this.stderrTail);
@@ -81,7 +85,7 @@ export class AcpConnection {
   }
 
   request<T = Record<string, unknown>>(method: string, params: Record<string, unknown>): Promise<T> {
-    if (this.exited) return Promise.reject(new AcpError('Antigravity is not running', null));
+    if (this.exited) return Promise.reject(new AcpError(`${this.label} is not running`, null));
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       this.waiting.set(id, { resolve: resolve as (v: unknown) => void, reject });
@@ -89,8 +93,9 @@ export class AcpConnection {
     });
   }
 
-  notify(method: string, params: Record<string, unknown>): void {
-    if (!this.exited) this.write({ jsonrpc: '2.0', method, params });
+  /** A notification; without `params` it is sent with none (Codex's `initialized` takes none). */
+  notify(method: string, params?: Record<string, unknown>): void {
+    if (!this.exited) this.write({ jsonrpc: '2.0', method, ...(params ? { params } : {}) });
   }
 
   /** Ask it to stop; killed outright if it has not gone in a moment. Resolves once it has. */
@@ -163,7 +168,7 @@ export class AcpConnection {
     this.waiting.delete(msg.id);
     if (msg.error && typeof msg.error === 'object') {
       const e = msg.error as { message?: unknown; code?: unknown };
-      waiter.reject(new AcpError(typeof e.message === 'string' ? e.message : 'Antigravity refused', typeof e.code === 'number' ? e.code : null));
+      waiter.reject(new AcpError(typeof e.message === 'string' ? e.message : `${this.label} refused`, typeof e.code === 'number' ? e.code : null));
     } else {
       waiter.resolve(msg.result ?? {});
     }

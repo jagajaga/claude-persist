@@ -44,6 +44,9 @@ function harness(
     env?: Record<string, string>;
     command?: null;
     codexHome?: string;
+    ensureCodex?: () => Promise<void>;
+    /** Asked before codexCommand answers; false: answer null, as before an install. */
+    installed?: () => boolean;
     boardMcpUrl?: (id: string) => string | undefined;
     codexMcpServers?: Record<string, unknown>;
     codexModels?: EngineModel[];
@@ -100,8 +103,9 @@ function harness(
     geminiAvailable: () => over.geminiAvailable ?? false,
     claudeHasRoom: () => over.claudeHasRoom ?? false,
     // The fake reads its knobs from its environment, fixed when it starts.
+    ensureCodex: over.ensureCodex,
     codexCommand: () =>
-      over.command === null
+      over.command === null || over.installed?.() === false
         ? null
         : {
             command: 'env',
@@ -656,4 +660,37 @@ test('the retry of a parked Codex turn asks Codex rotation, never Claude’s', a
   await done(h);
   assert.ok(h.calls.includes('beforeCodexRetry'));
   assert.ok(!h.calls.includes('beforeRetry'));
+});
+
+test('Codex is installed on first use before its app-server starts', async (t) => {
+  let installed = false;
+  let installs = 0;
+  const h = harness({
+    meta: { permissionMode: 'bypassPermissions' },
+    env: { FAKE_CODEX_SIMPLE: '1' },
+    installed: () => installed,
+    ensureCodex: async () => {
+      installs++;
+      await new Promise((r) => setTimeout(r, 30));
+      installed = true;
+    },
+  });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('go');
+  await done(h);
+  assert.equal(installs, 1);
+  assert.equal(of(h, 'assistant_text')[0].text, 'The folder has hello.txt.');
+});
+
+test('an install that fails is retried as a launch that failed', async (t) => {
+  const h = harness({
+    installed: () => false,
+    ensureCodex: async () => {
+      throw new Error('npm install failed');
+    },
+  });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('go');
+  await until('parked', () => h.session.retryAt !== null);
+  assert.match(of(h, 'status').at(-1)!.detail ?? '', /^Codex could not be started for this turn/);
 });

@@ -431,12 +431,15 @@ export class CodexState {
 
 export type Installer = (prefix: string, spec: string) => Promise<void>;
 
-/** `npm i --prefix <prefix> <spec>`, with the npm that sits beside this node when there is one. */
+/**
+ * `npm i --prefix <prefix> <spec>`: with CLAUDE_PERSIST_NPM when set (a test's
+ * stand-in), else the npm beside this node, else the one on PATH.
+ */
 export const npmInstall: Installer = (prefix, spec) =>
   new Promise((resolve, reject) => {
     fs.mkdirSync(prefix, { recursive: true });
     const beside = path.join(path.dirname(process.execPath), process.platform === 'win32' ? 'npm.cmd' : 'npm');
-    const npm = isExec(beside) ? beside : 'npm';
+    const npm = process.env.CLAUDE_PERSIST_NPM?.trim() || (isExec(beside) ? beside : 'npm');
     execFile(
       npm,
       ['i', '--prefix', prefix, '--no-audit', '--no-fund', '--loglevel=error', spec],

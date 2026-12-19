@@ -249,6 +249,8 @@ export interface SessionCallbacks {
   claudeHasRoom?(): boolean;
   /** How to start Codex's app-server (`codex app-server`) under this chat's Codex account; null when Codex is not installed. */
   codexCommand?(sessionId?: string): CodexCommand | null;
+  /** Install Codex if it is missing; resolves once `codexCommand` can answer. Awaited before an app-server starts. */
+  ensureCodex?(): Promise<void>;
   /**
    * Claude's user-scope MCP servers as Codex config (`mcp_servers`), for
    * this chat's Codex threads; the chat's task board is added to them here.
@@ -1093,11 +1095,15 @@ export class DaemonSession {
     return { ...(this.callbacks.codexMcpServers?.(this.meta.id) ?? {}), ...(board ? { [BOARD_SERVER]: { url: board } } : {}) };
   }
 
-  /** The runner, started on first use; false (and said in the chat) when Codex is not installed. */
+  /**
+   * The runner, made on first use; false (and said in the chat) when Codex is
+   * not installed and nothing here can install it. Where the server can, the
+   * runner awaits the install before it starts the app-server.
+   */
   private ensureCodex(): boolean {
     if (this.codex) return true;
-    const command = this.callbacks.codexCommand?.(this.meta.id) ?? null;
-    if (!command) {
+    const canInstall = typeof this.callbacks.ensureCodex === 'function';
+    if (!canInstall && !this.callbacks.codexCommand?.(this.meta.id)) {
       this.appendEvent({
         type: 'status',
         status: 'error',
@@ -1106,7 +1112,11 @@ export class DaemonSession {
       this.setStatus('idle');
       return false;
     }
-    this.codex = new CodexRunner(this.codexHost(), command);
+    this.codex = new CodexRunner(
+      this.codexHost(),
+      () => this.callbacks.codexCommand?.(this.meta.id) ?? null,
+      canInstall ? () => this.callbacks.ensureCodex!() : undefined,
+    );
     return true;
   }
 

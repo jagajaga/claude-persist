@@ -246,7 +246,13 @@ export class CodexRunner {
 
   constructor(
     private readonly host: CodexHost,
-    private readonly command: CodexCommand,
+    /**
+     * How to start the app-server, asked each time one starts (so it runs
+     * under the account the chat is on then); null when Codex is not installed.
+     */
+    private readonly command: () => CodexCommand | null,
+    /** Installs Codex if it is missing; awaited before every start. */
+    private readonly ensureInstalled?: () => Promise<void>,
     private readonly idleMs = CODEX_IDLE_MS,
   ) {}
 
@@ -482,8 +488,11 @@ export class CodexRunner {
   private async open(): Promise<AcpConnection> {
     const meta = this.host.meta;
     const cwd = this.host.workingDirectory();
+    await this.ensureInstalled?.();
+    const command = this.command();
+    if (!command) throw new Error('Codex is not installed on this server');
     const conn = new AcpConnection(
-      { cmd: this.command.command, args: this.command.args },
+      { cmd: command.command, args: command.args },
       cwd,
       {
         notification: (method, params) => {
@@ -519,7 +528,7 @@ export class CodexRunner {
           }
         },
       },
-      { ...this.command.env, CLAUDE_PERSIST_SESSION: meta.id },
+      { ...command.env, CLAUDE_PERSIST_SESSION: meta.id },
       'Codex',
     );
     this.conn = conn;

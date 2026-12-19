@@ -726,6 +726,25 @@ const codexReserves = new ReserveStore(path.join(baseDir, 'codex-account-reserve
 const codexInstaller = new CodexInstaller(() => codexBinary(), codexInstallDir(), undefined, logLine);
 const codexIdentityOf: IdentityOf<CodexAccountInfo> = codexAccountsStore.identityOf;
 
+/**
+ * Codex is installed on first use (a Codex chat, its models, or a sign-in),
+ * so no app needs an install button. Once there, every home is read and
+ * clients told. Concurrent callers share one install.
+ */
+function ensureCodexInstalled(): Promise<void> {
+  if (codex.installed) return Promise.resolve();
+  return codexInstaller.ensure().then(async () => {
+    codex.forget();
+    await readAllCodexUsage(true);
+    broadcastCodexAccounts();
+  });
+}
+
+/** The same, for callers that cannot wait: the failure is logged, never thrown. */
+function startCodexInstall(): void {
+  void ensureCodexInstalled().catch((err) => logLine(`codex install failed: ${err instanceof Error ? err.message : String(err)}`));
+}
+
 let lastCodexAccountsJson = '';
 
 /** The account list as clients see it: each one's last limits, reserve and expiry attached. */
@@ -979,8 +998,14 @@ const callbacks = {
     gemini.rememberModels(models);
   },
   /** How to start `codex app-server` for this chat's account (CODEX_HOME set); null when Codex is not installed. */
-  codexCommand: (sessionId?: string): CodexCommand | null =>
-    codexAppServerCommand(codexAccountsStore.homeOf(sessionId ? codexAccountOf(sessionId) : codexAccountsStore.active)),
+  codexCommand(sessionId?: string): CodexCommand | null {
+    const cmd = codexAppServerCommand(codexAccountsStore.homeOf(sessionId ? codexAccountOf(sessionId) : codexAccountsStore.active));
+    // Not there yet: start installing, so the turn's retry (or ensureCodex) finds it.
+    if (!cmd) startCodexInstall();
+    return cmd;
+  },
+  /** Install Codex if it is missing; resolves once `codexCommand` can answer. A Codex turn awaits this before spawning. */
+  ensureCodex: (): Promise<void> => ensureCodexInstalled(),
   /** Codex is installed and some account is signed in. */
   codexAvailable: (): boolean => codex.installed && codexAccountsStore.list().some((a) => a.signedIn),
   /** When this chat's used-up Codex limit comes back (epoch ms), as last read; null when unknown. */
@@ -1402,6 +1427,7 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
       return registry.list().map((meta) => sessionInfo(meta.id));
     case 'createSession': {
       const meta = registry.create(req.cwd, req.title);
+      if (req.engine === 'codex') startCodexInstall();
       if (req.engine === 'gemini') {
         meta.engine = 'gemini';
         registry.save();
@@ -1410,6 +1436,7 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
       return sessionInfo(meta.id);
     }
     case 'setSessionEngine': {
+      if (req.engine === 'codex') startCodexInstall();
       if (req.engine !== 'claude' && req.engine !== 'gemini') throw new Error(`Unknown engine: ${String(req.engine)}`);
       getSession(req.sessionId).setEngine(req.engine);
       broadcastAll({ kind: 'sessions_changed' });
@@ -1458,18 +1485,13 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
       geminiLogins.cancel(req.loginId);
       return null;
     case 'listCodexModels':
-      return codex.listModels(activeCodexStatusAccount());
+      return ensureCodexInstalled().then(() => codex.listModels(activeCodexStatusAccount()));
     case 'codexStatus':
       return readCodexAccountUsage(activeCodexStatusAccount());
     case 'installCodex':
-      return codexInstaller.ensure().then(async () => {
-        codex.forget();
-        await readAllCodexUsage(true);
-        broadcastCodexAccounts();
-        return readCodexAccountUsage(activeCodexStatusAccount());
-      });
+      return ensureCodexInstalled().then(() => readCodexAccountUsage(activeCodexStatusAccount()));
     case 'startCodexLogin':
-      return codexLogins.start(req.name);
+      return ensureCodexInstalled().then(() => codexLogins.start(req.name));
     case 'cancelCodexLogin':
       codexLogins.cancel(req.loginId);
       return null;

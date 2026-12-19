@@ -16,7 +16,8 @@ import { AcpConnection, AcpError } from './acp.js';
 import { codexLimitsFrom, codexModelsFrom, type CodexCommand } from './codexServer.js';
 import { BOARD_INSTRUCTIONS, BOARD_SERVER } from './boardMcp.js';
 import { codexSharedHome, codexThreadConfig, shareCodexThreads } from './codexSetup.js';
-import { codexItemResult, codexItemTools, planAsTodos, type CodexShownTool } from './codexTools.js';
+import { agentHeadline, codexItemResult, codexItemTools, planAsTodos, type CodexShownTool } from './codexTools.js';
+import { agentTag } from './agents.js';
 import type { GeminiToolActivity, GeminiToolActivityItem } from './geminiRunner.js';
 
 /** A Codex chat nobody has written to for this long gives its app-server back. */
@@ -26,7 +27,8 @@ export const CODEX_IDLE_MS = 20 * 60_000;
 export type CodexInput =
   | { type: 'text'; text: string; text_elements: never[] }
   | { type: 'image'; url: string }
-  | { type: 'localImage'; path: string };
+  | { type: 'localImage'; path: string }
+  | { type: 'skill'; name: string; path: string };
 
 /** How a turn on Codex ended, for the session to record. */
 export interface CodexTurnEnd {
@@ -39,6 +41,8 @@ export interface CodexTurnEnd {
   contextWindow?: number;
   /** Tokens this turn consumed, not counting cached reads. */
   turnTokens?: number;
+  /** How long the turn took, as Codex measured it. */
+  durationMs?: number;
 }
 
 /** What a failure means for the chat: wait out a limit, move off a dead login, ask again later, or say so. */
@@ -70,7 +74,8 @@ export interface CodexHost {
   workingDirectory(): string;
   /** The MCP servers this chat's threads get (Claude's user servers and its task board), as Codex config. */
   mcpServers?(): Record<string, unknown>;
-  append(event: ChatEvent): void;
+  /** An event for the chat; `call` is the spawn call of the subagent that wrote it, its events tagged with `agent`. */
+  append(event: ChatEvent, call?: string): void;
   delta(text: string): void;
   thinkingDelta(text: string): void;
   metaChanged(): void;
@@ -80,12 +85,23 @@ export interface CodexHost {
   askPermission(toolName: string, input: Record<string, unknown>): Promise<boolean>;
   /** Put Codex's questions to the person; answers keyed by question text, null when dismissed. */
   askQuestions?(questions: CodexQuestion[]): Promise<Record<string, string> | null>;
-  /** Anything still waiting for an answer is moot: answer it no. */
+  /**
+   * An MCP server's form or page to open (`mcpServer/elicitation/request`), put
+   * to the person: 'accept' with the form's content, 'decline' when refused,
+   * 'cancel' when the turn stopped first.
+   */
+  elicit?(request: { serverName: string; message: string; mode: string; requestedSchema?: unknown; url?: string }): Promise<{
+    action: 'accept' | 'decline' | 'cancel';
+    content?: Record<string, unknown>;
+  }>;
+  /** Anything still waiting for an answer is moot: answer it no (a form: cancel it). */
   cancelPermissions(): void;
   /** Codex said something: the turn is alive (for the stall watchdog). */
   touch(): void;
   /** A subagent or command started or finished. */
   toolActivity?(update: CodexToolActivity): void;
+  /** A subagent took a step (a tool call): its count and last tool, for the board. */
+  agentProgress?(id: string, lastTool: string): void;
   /** All live tool activities ended (turn ended, stopped, or Codex exited). */
   toolsCleared?(): void;
   /** Codex's thread could not be reopened (or, for a fork, branched); a new one is starting. */
@@ -119,7 +135,20 @@ const WRITER_RETRY_MS = 500;
 
 // ---------------------------------------------------------------- permissions
 
-export type CodexApprovalPolicy = 'never' | 'on-request' | 'untrusted';
+/** Codex's `granular` policy: which kinds of question it may still put to us. */
+export interface CodexGranularPolicy {
+  granular: { sandbox_approval: boolean; rules: boolean; skill_approval: boolean; request_permissions: boolean; mcp_elicitations: boolean };
+}
+export type CodexApprovalPolicy = 'never' | 'on-request' | 'untrusted' | CodexGranularPolicy;
+
+/**
+ * Bypass: nothing is asked -- except an MCP server's form, which is the
+ * person's to fill in on any mode, as on Claude. 'never' would have Codex
+ * decline every form itself.
+ */
+export const CODEX_BYPASS_POLICY: CodexGranularPolicy = {
+  granular: { sandbox_approval: false, rules: false, skill_approval: false, request_permissions: false, mcp_elicitations: true },
+};
 export type CodexSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
 
 /**
@@ -133,7 +162,7 @@ export function codexPolicy(
   mode: SessionMeta['permissionMode'],
   autoApprove?: boolean,
 ): { approvalPolicy: CodexApprovalPolicy; sandbox: CodexSandboxMode; sandboxPolicy: Json } {
-  const approvalPolicy: CodexApprovalPolicy = autoApprove || mode === 'bypassPermissions' ? 'never' : 'untrusted';
+  const approvalPolicy: CodexApprovalPolicy = autoApprove || mode === 'bypassPermissions' ? CODEX_BYPASS_POLICY : 'untrusted';
   return { approvalPolicy, sandbox: 'danger-full-access', sandboxPolicy: { type: 'dangerFullAccess' } };
 }
 
@@ -208,24 +237,63 @@ export function classifyCodexError(error: Json | undefined): CodexFailureKind {
   return 'other';
 }
 
+/** Items that are not tool calls: nothing to show for them (a subagent's activity is tracked, not drawn). */
+const SILENT_ITEMS = new Set(['userMessage', 'hookPrompt', 'contextCompaction', 'enteredReviewMode', 'exitedReviewMode', 'functionCallOutput', 'sleep', 'subAgentActivity']);
+
+/** A reasoning item's words: its summary when it has one, else its raw text. */
+function reasoningText(item: Json): string {
+  const parts = (Array.isArray(item.summary) && item.summary.length ? item.summary : Array.isArray(item.content) ? item.content : []).filter(
+    (p): p is string => typeof p === 'string' && !!p.trim(),
+  );
+  return parts.join('\n\n').trim();
+}
+
 // ---------------------------------------------------------------- the runner
 
 /** One queued message, or a /compact. */
 type Queued = { kind: 'input'; build: () => CodexInput[] } | { kind: 'compact' };
 
+/** The cards one thread has shown: the main thread's this turn, or a subagent's. */
+interface CardScope {
+  /** Cards shown, by card id. */
+  readonly shown: Set<string>;
+  readonly finished: Set<string>;
+  /** Items seen at item/started, for an approval that names only the item. */
+  readonly items: Map<string, Json>;
+  /** Set for a subagent: its badge, the spawn call its events are kept under, and its activity key. */
+  readonly agent?: { tag: string; call: string; key: string };
+}
+
 /** What one turn has streamed so far. */
-class TurnState {
+class TurnState implements CardScope {
   message = '';
   thought = '';
   lastText = '';
-  /** Cards shown, by card id. */
   readonly shown = new Set<string>();
   readonly finished = new Set<string>();
-  /** Items seen at item/started, for an approval that names only the item. */
   readonly items = new Map<string, Json>();
   plans = 0;
   tokensAtStart: number | undefined;
 }
+
+/**
+ * A subagent's thread. Codex runs each spawned agent as a thread of its own,
+ * whose notifications carry its own threadId; they are shown as Claude shows a
+ * subagent's: every event badged with the agent, kept under its spawn call.
+ */
+interface Child extends CardScope {
+  readonly agent: { tag: string; call: string; key: string };
+  readonly description: string;
+  readonly prompt?: string;
+  plans: number;
+}
+
+/** Subagent threads not yet tied to their spawn call: their notifications wait, up to these. */
+const MAX_ORPHAN_THREADS = 16;
+const MAX_ORPHAN_MESSAGES = 400;
+
+/** The activity key of a subagent's thread. */
+const agentKey = (thread: string): string => `agent:${thread}`;
 
 export class CodexRunner {
   private conn: AcpConnection | null = null;
@@ -264,6 +332,10 @@ export class CodexRunner {
   currentEffort: string | undefined;
   /** Live subagents and commands, by card id. */
   private readonly activeTools = new Map<string, string[]>();
+  /** Subagents' threads, by thread id. */
+  private readonly children = new Map<string, Child>();
+  /** Notifications from threads not yet known to be a subagent's, by thread id, until its spawn call names it. */
+  private readonly orphans = new Map<string, Array<[string, Json]>>();
 
   constructor(
     private readonly host: CodexHost,
@@ -285,6 +357,12 @@ export class CodexRunner {
   /** Messages waiting for a turn. */
   get queued(): number {
     return this.queue.length + this.held.length;
+  }
+
+  /** A subagent is still at work, maybe after the turn that started it ended. */
+  get agentsRunning(): boolean {
+    for (const key of this.activeTools.keys()) if (key.startsWith('agent:')) return true;
+    return false;
   }
 
   /** Is an app-server up for this chat? */
@@ -339,6 +417,8 @@ export class CodexRunner {
     this.interruptWanted = false;
     this.clearIdle();
     this.clearActiveTools();
+    this.children.clear();
+    this.orphans.clear();
     this.host.cancelPermissions();
     const conn = this.conn;
     this.conn = null;
@@ -351,6 +431,15 @@ export class CodexRunner {
     if (this.activeTools.size === 0) return;
     this.activeTools.clear();
     this.host.toolsCleared?.();
+  }
+
+  /**
+   * The turn is over: its commands are, too. A subagent is not: Codex runs it
+   * on its own thread, which goes on after the turn that spawned it (as a
+   * Claude background agent does), so it stays live until its thread ends.
+   */
+  private endTurnTools(): void {
+    for (const key of [...this.activeTools.keys()]) if (!key.startsWith('agent:')) this.endActivity(key);
   }
 
   private clearIdle(): void {
@@ -366,6 +455,8 @@ export class CodexRunner {
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
       if (this.running) return;
+      // A subagent still working needs its app-server: asked again later.
+      if (this.agentsRunning) return this.armIdle();
       this.host.log(`session ${this.host.meta.id} idle: stopping its Codex app-server`);
       void this.stop();
     }, this.idleMs);
@@ -451,6 +542,8 @@ export class CodexRunner {
         sandboxPolicy: policy.sandboxPolicy,
         ...(meta.codexModel ? { model: meta.codexModel } : {}),
         ...(meta.codexEffort ? { effort: meta.codexEffort } : {}),
+        // Readable reasoning, as a Claude chat asks for summarized thinking.
+        summary: 'auto',
       });
       if (gen !== this.generation) return;
       const id = str(obj(res.turn)?.id);
@@ -556,6 +649,8 @@ export class CodexRunner {
           this.host.cancelPermissions();
           this.flush();
           this.clearActiveTools();
+          this.children.clear();
+          this.orphans.clear();
           if (wasRunning) {
             // Whatever was awaiting Codex for this turn is moot: it is reported once, here.
             this.generation++;
@@ -677,7 +772,10 @@ export class CodexRunner {
     }
     // Any sign of life counts, a subagent's thread's included: the main turn may be waiting on it.
     this.host.touch();
-    if (!this.ours(params)) return;
+    if (!this.ours(params)) {
+      this.onChildNotification(method, params);
+      return;
+    }
     switch (method) {
       case 'turn/started': {
         const id = str(obj(params.turn)?.id);
@@ -779,7 +877,9 @@ export class CodexRunner {
     const compacting = this.compacting;
     this.compacting = false;
     this.flush();
-    this.clearActiveTools();
+    this.endTurnTools();
+    // Threads never tied to a spawn call by now never will be.
+    this.orphans.clear();
     const status = str(turn.status);
     if (status === 'failed') {
       const error = obj(turn.error) ?? this.lastError ?? { message: 'Codex failed' };
@@ -801,6 +901,7 @@ export class CodexRunner {
       ...(this.contextTokens !== undefined ? { contextTokens: this.contextTokens } : {}),
       ...(this.contextWindow !== undefined ? { contextWindow: this.contextWindow } : {}),
       ...(turnTokens ? { turnTokens } : {}),
+      ...(num(turn.durationMs) !== undefined ? { durationMs: num(turn.durationMs) } : {}),
     });
     if (this.held.length) {
       const next = this.held.splice(0).flat();
@@ -810,12 +911,19 @@ export class CodexRunner {
     else this.armIdle();
   }
 
-  private showTools(item: Json): CodexShownTool[] {
+  /** Append an event a scope produced: a subagent's badged with it and kept under its spawn call. */
+  private emit(event: ChatEvent, scope: CardScope): void {
+    if (scope.agent) this.host.append({ ...event, agent: scope.agent.tag } as ChatEvent, scope.agent.call);
+    else this.host.append(event);
+  }
+
+  private showTools(item: Json, scope: CardScope = this.turn): CodexShownTool[] {
     const tools = codexItemTools(item);
     for (const t of tools) {
-      if (this.turn.shown.has(t.id)) continue;
-      this.turn.shown.add(t.id);
-      this.host.append({ type: 'tool_use', toolUseId: t.id, toolName: t.toolName, input: t.input });
+      if (scope.shown.has(t.id)) continue;
+      scope.shown.add(t.id);
+      this.emit({ type: 'tool_use', toolUseId: t.id, toolName: t.toolName, input: t.input }, scope);
+      if (scope.agent) this.host.agentProgress?.(scope.agent.key, t.toolName);
     }
     return tools;
   }
@@ -838,67 +946,63 @@ export class CodexRunner {
       case 'reasoning': {
         if (!completed) return;
         if (this.turn.message) this.flushMessage();
-        const parts = (Array.isArray(item.summary) && item.summary.length ? item.summary : Array.isArray(item.content) ? item.content : []).filter(
-          (p): p is string => typeof p === 'string' && !!p.trim(),
-        );
-        const text = parts.length ? parts.join('\n\n') : this.turn.thought;
+        const text = reasoningText(item) || this.turn.thought;
         this.turn.thought = '';
         if (text.trim()) this.host.append({ type: 'thinking', text: text.trim() });
         return;
       }
-      case 'userMessage':
-      case 'hookPrompt':
-      case 'contextCompaction':
-      case 'enteredReviewMode':
-      case 'exitedReviewMode':
-      case 'functionCallOutput':
-      case 'sleep':
-        return;
       case 'plan': {
         if (!completed) return;
-        const text = str(item.text);
-        if (!text) return;
         this.flush();
-        this.host.append({ type: 'tool_use', toolUseId: id, toolName: 'ExitPlanMode', input: { plan: text } });
-        this.host.append({ type: 'tool_result', toolUseId: id, summary: 'Plan ready', isError: false });
-        return;
-      }
-      case 'subAgentActivity': {
-        const thread = str(item.agentThreadId);
-        if (thread && (item.kind === 'completed' || item.kind === 'interrupted')) this.endActivity(`agent:${thread}`);
+        this.showPlan(item, this.turn);
         return;
       }
       default:
         break;
     }
+    if (SILENT_ITEMS.has(item.type as string)) {
+      this.subAgentActivity(item);
+      return;
+    }
     this.flush();
-    this.turn.items.set(id, item);
-    const tools = this.showTools(item);
+    this.toolItem(item, id, completed, this.turn);
+  }
+
+  /** A tool call's card, its result once done, and what it starts or ends. */
+  private toolItem(item: Json, id: string, completed: boolean, scope: CardScope): void {
+    scope.items.set(id, item);
+    // A search is announced before its query is known: shown once it is, as Claude's card always has one.
+    if (!completed && item.type === 'webSearch') return;
+    const tools = this.showTools(item, scope);
     if (!completed) {
-      this.startActivity(item, id);
+      // A subagent's commands are part of its work, not the chat's own.
+      if (!scope.agent) this.startActivity(item, id);
       return;
     }
     tools.forEach((t, i) => {
-      if (this.turn.finished.has(t.id)) return;
-      this.turn.finished.add(t.id);
+      if (scope.finished.has(t.id)) return;
+      scope.finished.add(t.id);
       const { summary, isError } = codexItemResult(item, i);
-      this.host.append({ type: 'tool_result', toolUseId: t.id, summary, isError });
+      this.emit({ type: 'tool_result', toolUseId: t.id, summary, isError }, scope);
     });
     this.endActivity(id);
     if (item.type === 'collabAgentToolCall') this.collabDone(item);
   }
 
+  /** A plan written in plan mode: Claude's ExitPlanMode card. */
+  private showPlan(item: Json, scope: CardScope): void {
+    const text = str(item.text);
+    const id = str(item.id);
+    if (!text || !id) return;
+    this.emit({ type: 'tool_use', toolUseId: id, toolName: 'ExitPlanMode', input: { plan: text } }, scope);
+    this.emit({ type: 'tool_result', toolUseId: id, summary: 'Plan ready', isError: false }, scope);
+  }
+
   private startActivity(item: Json, id: string): void {
-    let items: CodexToolActivityItem[] = [];
-    if (item.type === 'commandExecution') {
-      const description = str(item.command) ?? 'Command';
-      items = [{ id, kind: 'command', description, prompt: description }];
-    } else if (item.type === 'collabAgentToolCall' && item.tool === 'spawnAgent') {
-      const prompt = str(item.prompt);
-      items = [{ id, kind: 'agent', description: prompt?.split('\n')[0]?.slice(0, 120) || 'Subagent', ...(prompt ? { prompt } : {}) }];
-    }
-    if (!items.length) return;
-    this.activeTools.set(id, items.map((i) => i.id));
+    if (item.type !== 'commandExecution') return;
+    const description = str(item.command) ?? 'Command';
+    const items: CodexToolActivityItem[] = [{ id, kind: 'command', description, prompt: description }];
+    this.activeTools.set(id, [id]);
     this.host.toolActivity?.({ state: 'running', callId: id, items });
   }
 
@@ -909,27 +1013,125 @@ export class CodexRunner {
     this.host.toolActivity?.({ state: 'ended', callId, itemIds });
   }
 
+  /** A subagent at work: in the live list, and on the board under the task its prompt names. */
+  private startAgent(child: Child): void {
+    if (this.activeTools.has(child.agent.key)) return;
+    const items: CodexToolActivityItem[] = [
+      { id: child.agent.key, kind: 'agent', description: child.description, ...(child.prompt ? { prompt: child.prompt } : {}), call: child.agent.call },
+    ];
+    this.activeTools.set(child.agent.key, [child.agent.key]);
+    this.host.toolActivity?.({ state: 'running', callId: child.agent.key, items });
+  }
+
+  /** A subagent's thread, known from here on as the one `call` spawned; what it already said is shown now. */
+  private adopt(thread: string, call: string, prompt: string | undefined, description?: string): Child {
+    const known = this.children.get(thread);
+    if (known) return known;
+    const what = description ?? agentHeadline(prompt) ?? 'Subagent';
+    const child: Child = {
+      agent: { tag: agentTag(what, call), call, key: agentKey(thread) },
+      description: what,
+      ...(prompt ? { prompt } : {}),
+      shown: new Set(),
+      finished: new Set(),
+      items: new Map(),
+      plans: 0,
+    };
+    this.children.set(thread, child);
+    this.startAgent(child);
+    const waiting = this.orphans.get(thread);
+    this.orphans.delete(thread);
+    for (const [method, params] of waiting ?? []) this.onChildNotification(method, params);
+    return child;
+  }
+
   /** A spawned agent goes on after its spawn call: tracked by its thread until Codex says it is done. */
   private collabDone(item: Json): void {
     const receivers = (Array.isArray(item.receiverThreadIds) ? item.receiverThreadIds : []).filter((r): r is string => typeof r === 'string');
-    if (item.tool === 'spawnAgent' && item.status === 'completed') {
-      const prompt = str(item.prompt);
-      for (const thread of receivers) {
-        const key = `agent:${thread}`;
-        if (this.activeTools.has(key)) continue;
-        const items: CodexToolActivityItem[] = [
-          { id: key, kind: 'agent', description: prompt?.split('\n')[0]?.slice(0, 120) || 'Subagent', ...(prompt ? { prompt } : {}) },
-        ];
-        this.activeTools.set(key, [key]);
-        this.host.toolActivity?.({ state: 'running', callId: key, items });
-      }
+    const id = str(item.id);
+    if (item.tool === 'spawnAgent' && item.status === 'completed' && id) {
+      for (const thread of receivers) this.adopt(thread, id, str(item.prompt));
     }
     const states = obj(item.agentsStates) ?? {};
     for (const [thread, state] of Object.entries(states)) {
       const status = str(obj(state)?.status);
-      if (status && status !== 'running' && status !== 'pendingInit') this.endActivity(`agent:${thread}`);
+      if (status && status !== 'running' && status !== 'pendingInit') this.endActivity(agentKey(thread));
     }
-    if (item.tool === 'closeAgent' || item.tool === 'interruptAgent') for (const thread of receivers) this.endActivity(`agent:${thread}`);
+    if (item.tool === 'closeAgent' || item.tool === 'interruptAgent') for (const thread of receivers) this.endActivity(agentKey(thread));
+  }
+
+  /** Codex's newer agents report themselves as items (multi_agent_v2); an older one is told by its thread. */
+  private subAgentActivity(item: Json): void {
+    if (item.type !== 'subAgentActivity') return;
+    const thread = str(item.agentThreadId);
+    if (!thread) return;
+    if (item.kind === 'completed' || item.kind === 'interrupted') {
+      this.endActivity(agentKey(thread));
+      return;
+    }
+    const child = this.children.get(thread) ?? this.adopt(thread, str(item.id) ?? agentKey(thread), undefined, str(item.agentPath));
+    this.startAgent(child);
+  }
+
+  /** What a subagent's thread said: its steps as the chat's, badged with it. Nothing of it streams, as with Claude's. */
+  private onChildNotification(method: string, params: Json): void {
+    const thread = str(params.threadId);
+    if (!thread) return;
+    const child = this.children.get(thread);
+    if (!child) {
+      if (!method.startsWith('item/') && !method.startsWith('turn/')) return;
+      if (!this.orphans.has(thread) && this.orphans.size >= MAX_ORPHAN_THREADS) return;
+      const waiting = this.orphans.get(thread) ?? [];
+      if (waiting.length < MAX_ORPHAN_MESSAGES) waiting.push([method, params]);
+      this.orphans.set(thread, waiting);
+      return;
+    }
+    switch (method) {
+      case 'turn/started':
+        // Given more to do (sendInput, followupTask): at work again.
+        this.startAgent(child);
+        return;
+      case 'turn/completed':
+        this.endActivity(child.agent.key);
+        return;
+      case 'turn/plan/updated': {
+        const id = `${child.agent.key}-plan-${child.plans++}`;
+        this.emit({ type: 'tool_use', toolUseId: id, toolName: 'TodoWrite', input: planAsTodos(Array.isArray(params.plan) ? params.plan : [], str(params.explanation)) }, child);
+        this.emit({ type: 'tool_result', toolUseId: id, summary: 'Updated the plan', isError: false }, child);
+        return;
+      }
+      case 'item/started':
+      case 'item/completed': {
+        const item = obj(params.item);
+        const id = str(item?.id);
+        if (!item || !id) return;
+        const completed = method === 'item/completed';
+        switch (item.type) {
+          case 'agentMessage': {
+            const text = typeof item.text === 'string' ? item.text : '';
+            if (completed && text.trim()) this.emit({ type: 'assistant_text', text }, child);
+            return;
+          }
+          case 'reasoning': {
+            const text = completed ? reasoningText(item) : '';
+            if (text) this.emit({ type: 'thinking', text }, child);
+            return;
+          }
+          case 'plan':
+            if (completed) this.showPlan(item, child);
+            return;
+          default:
+            if (SILENT_ITEMS.has(item.type as string)) {
+              this.subAgentActivity(item);
+              return;
+            }
+            this.toolItem(item, id, completed, child);
+        }
+        return;
+      }
+      default:
+        return;
+    }
   }
 
   // ------------------------------------------------------------ approvals
@@ -943,12 +1145,14 @@ export class CodexRunner {
   }
 
   /** The card an approval is about, shown first in case Codex asks before announcing the item. */
-  private cardFor(itemId: string | undefined, fallback: Json): { toolName: string; input: Json } {
-    const known = itemId ? this.turn.items.get(itemId) : undefined;
+  private cardFor(itemId: string | undefined, fallback: Json, thread?: unknown): { toolName: string; input: Json } {
+    // A subagent's approval is about its own card.
+    const scope: CardScope = (typeof thread === 'string' && this.children.get(thread)) || this.turn;
+    const known = itemId ? scope.items.get(itemId) : undefined;
     const item = known ?? fallback;
-    this.flush();
-    if (itemId) this.turn.items.set(itemId, item);
-    const tools = this.showTools(item);
+    if (scope === this.turn) this.flush();
+    if (itemId) scope.items.set(itemId, item);
+    const tools = this.showTools(item, scope);
     if (tools.length > 1) {
       return { toolName: tools[0].toolName, input: { ...tools[0].input, files: tools.map((t) => t.input.file_path).filter(Boolean) } };
     }
@@ -966,14 +1170,14 @@ export class CodexRunner {
           cwd: params.cwd,
           commandActions: params.commandActions ?? [],
         };
-        const card = this.cardFor(itemId, fallback);
+        const card = this.cardFor(itemId, fallback, params.threadId);
         const readOnly = codexReadOnlyCommand(params.command, params.commandActions);
         const allow = await this.decide('command', card.toolName, { ...card.input, ...(str(params.reason) ? { reason: params.reason } : {}) }, readOnly);
         return { decision: allow ? 'accept' : 'decline' };
       }
       case 'item/fileChange/requestApproval': {
         const itemId = str(params.itemId);
-        const card = this.cardFor(itemId, { type: 'fileChange', id: itemId ?? 'approval', changes: [] });
+        const card = this.cardFor(itemId, { type: 'fileChange', id: itemId ?? 'approval', changes: [] }, params.threadId);
         const allow = await this.decide('fileChange', card.toolName, { ...card.input, ...(str(params.reason) ? { reason: params.reason } : {}) });
         return { decision: allow ? 'accept' : 'decline' };
       }
@@ -1009,13 +1213,25 @@ export class CodexRunner {
         return { answers: out };
       }
       case 'mcpServer/elicitation/request': {
-        const schema = obj(params.requestedSchema);
-        const fields = obj(schema?.properties) ?? {};
-        // Only a plain "may I?" can be answered here: a form with fields needs the person at Codex.
-        if (params.mode === 'url' || Object.keys(fields).length > 0) return { action: 'decline', content: null, _meta: null };
         const server = str(params.serverName) ?? 'mcp';
-        const allow = await this.decide('mcp', `mcp__${server}`, { message: str(params.message) ?? '' });
-        return allow ? { action: 'accept', content: {}, _meta: null } : { action: 'decline', content: null, _meta: null };
+        const message = str(params.message) ?? '';
+        const mode = str(params.mode) ?? 'form';
+        const fields = obj(obj(params.requestedSchema)?.properties) ?? {};
+        if (mode !== 'url' && Object.keys(fields).length === 0) {
+          // A plain "may I?": the chat's permission mode decides, as for a tool. Codex asks
+          // this way before an MCP tool runs, naming it: the card is that tool's, as on Claude.
+          const meta = obj(params._meta);
+          const tool = meta?.codex_approval_kind === 'mcp_tool_call' ? str(meta.tool_name) : undefined;
+          const allow = tool
+            ? await this.decide('mcp', `mcp__${server}__${tool}`, { ...(obj(meta?.tool_params) ?? {}) })
+            : await this.decide('mcp', `mcp__${server}`, { message });
+          return allow ? { action: 'accept', content: {}, _meta: null } : { action: 'decline', content: null, _meta: null };
+        }
+        if (!this.host.elicit) return { action: 'decline', content: null, _meta: null };
+        this.flush();
+        const answer = await this.host.elicit({ serverName: server, message, mode, requestedSchema: params.requestedSchema, ...(str(params.url) ? { url: str(params.url) } : {}) });
+        // A page to open has nothing to send back; a form sends what was filled in.
+        return { action: answer.action, content: answer.action === 'accept' && mode !== 'url' ? (answer.content ?? {}) : null, _meta: null };
       }
       case 'execCommandApproval':
       case 'applyPatchApproval': {

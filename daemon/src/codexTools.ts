@@ -35,9 +35,14 @@ function withDefined(o: Input): Input {
 }
 
 /** The first line of a text, cut short: what a card shows of a long prompt. */
-function headline(text: string | undefined): string | undefined {
+export function headline(text: string | undefined): string | undefined {
   const line = text?.split('\n').find((l) => l.trim())?.trim();
   return line ? (line.length > 120 ? `${line.slice(0, 119)}…` : line) : undefined;
+}
+
+/** What a subagent is for, in a line: its prompt's first, without the board tag a prompt starts with. */
+export function agentHeadline(prompt: string | undefined): string | undefined {
+  return headline(prompt?.replace(/\[task:[^\]\n]*\]\s*/gi, ''));
 }
 
 function clip(text: string, max: number): string {
@@ -182,7 +187,7 @@ export function codexItemTools(item: Input): CodexShownTool[] {
       const own = withDefined({ model: str(item.model), reasoningEffort: str(item.reasoningEffort), receiverThreadIds: receivers.length ? receivers : undefined });
       switch (item.tool) {
         case 'spawnAgent':
-          return one(as('Agent', { description: headline(prompt) ?? 'Subagent', prompt }, own));
+          return one(as('Agent', { description: agentHeadline(prompt) ?? 'Subagent', prompt }, own));
         case 'sendInput':
         case 'sendMessage':
         case 'followupTask':
@@ -247,9 +252,27 @@ export function codexItemResult(item: Input, index = 0): { summary: string; isEr
       const texts = arr(item.contentItems).map(obj).map((c) => (c?.type === 'inputText' ? str(c.text) : undefined)).filter(Boolean);
       return { summary: clip(texts.join('\n') || (item.success === false ? 'Failed' : 'Done'), 1500), isError: item.success === false || failed };
     }
-    case 'webSearch':
-      return { summary: str(item.query) ? `Searched: ${String(item.query)}` : 'Done', isError: false };
+    case 'webSearch': {
+      // What it found, a line each, as Claude's search card lists its links.
+      const found = arr(item.results)
+        .map(obj)
+        .map((r) => {
+          const title = str(r?.title);
+          const where = str(r?.url) ?? str(r?.domain);
+          return title ? `- ${title}${where ? ` (${where})` : ''}` : undefined;
+        })
+        .filter(Boolean)
+        .slice(0, 10);
+      const action = obj(item.action);
+      const what = str(item.query) ? `Searched: ${String(item.query)}` : str(action?.url) ? `Opened ${String(action!.url)}` : 'Done';
+      return { summary: clip([what, ...found].join('\n'), 1500), isError: failed };
+    }
     case 'collabAgentToolCall': {
+      if (item.tool === 'spawnAgent' && status === 'completed') {
+        // As Claude's card says of an agent it set going: launched, and how to reach it.
+        const ids = arr(item.receiverThreadIds).filter((r): r is string => typeof r === 'string');
+        return { summary: `Async agent launched successfully.${ids.length ? `\nagentId: ${ids.join(', ')}` : ''}`, isError: false };
+      }
       const states = obj(item.agentsStates) ?? {};
       const lines = Object.values(states)
         .map(obj)

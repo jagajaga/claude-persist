@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { codexHomes, codexMcpServers, codexThreadConfig, shareCodexThreads, syncCodexSetup } from './codexSetup.js';
+import { GENERATED_AGENTS_MD, claudeRules, codexAgentsMd, codexHomes, codexMcpServers, codexThreadConfig, shareCodexThreads, syncCodexSetup } from './codexSetup.js';
 
 function tmp(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'cp-codex-setup-'));
@@ -91,4 +91,49 @@ test('named homes share the default home’s threads; their own are moved over, 
   assert.ok(fs.lstatSync(path.join(work, 'thread-writer-locks')).isSymbolicLink());
   assert.equal(fs.readFileSync(path.join(work, 'auth.json'), 'utf8'), 'work-login');
   assert.equal(fs.readFileSync(path.join(shared, 'auth.json'), 'utf8'), 'default-login');
+});
+
+test('with Claude rules, AGENTS.md is written from CLAUDE.md and every rule, and kept up to date', (t) => {
+  const root = tmp();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const claudeDir = path.join(root, '.claude');
+  fs.mkdirSync(path.join(claudeDir, 'rules', 'lang'), { recursive: true });
+  fs.writeFileSync(path.join(claudeDir, 'CLAUDE.md'), '# Global\nBe brief.');
+  fs.writeFileSync(path.join(claudeDir, 'rules', 'a.md'), 'Always test.');
+  fs.writeFileSync(path.join(claudeDir, 'rules', 'lang', 'ts.md'), '---\npaths:\n  - "src/**/*.ts"\n---\nUse strict types.');
+  const mine = path.join(root, 'mine');
+  const ours = path.join(root, 'ours');
+  fs.mkdirSync(mine, { recursive: true });
+  fs.writeFileSync(path.join(mine, 'AGENTS.md'), 'my own');
+  // A link made before rules existed is replaced by the file.
+  fs.mkdirSync(ours, { recursive: true });
+  fs.symlinkSync(path.join(claudeDir, 'CLAUDE.md'), path.join(ours, 'AGENTS.md'));
+  syncCodexSetup({ claudeDir, codexHomes: [mine, ours] });
+  assert.equal(fs.readFileSync(path.join(mine, 'AGENTS.md'), 'utf8'), 'my own');
+  const text = fs.readFileSync(path.join(ours, 'AGENTS.md'), 'utf8');
+  assert.equal(fs.lstatSync(path.join(ours, 'AGENTS.md')).isSymbolicLink(), false);
+  assert.ok(text.startsWith(GENERATED_AGENTS_MD));
+  assert.ok(text.includes('# Global\nBe brief.'));
+  assert.ok(text.includes('<!-- rule: a.md -->\nAlways test.'));
+  assert.ok(text.includes(`<!-- rule: ${path.join('lang', 'ts.md')} -->\nApplies only when working on files matching: src/**/*.ts\n\nUse strict types.`));
+  assert.ok(text.indexOf('Always test.') < text.indexOf('Use strict types.'));
+  // A rule edited is in the next sync; all rules gone, it is the link to CLAUDE.md again.
+  fs.writeFileSync(path.join(claudeDir, 'rules', 'a.md'), 'Always test twice.');
+  syncCodexSetup({ claudeDir, codexHomes: [ours] });
+  assert.ok(fs.readFileSync(path.join(ours, 'AGENTS.md'), 'utf8').includes('Always test twice.'));
+  fs.rmSync(path.join(claudeDir, 'rules'), { recursive: true });
+  syncCodexSetup({ claudeDir, codexHomes: [ours] });
+  assert.equal(fs.realpathSync(path.join(ours, 'AGENTS.md')), fs.realpathSync(path.join(claudeDir, 'CLAUDE.md')));
+});
+
+test('the rules Claude reads: every .md under rules/, in order, hidden files left out', (t) => {
+  const root = tmp();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'rules', 'b'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'rules', 'z.md'), 'z');
+  fs.writeFileSync(path.join(root, 'rules', 'b', 'y.md'), 'y');
+  fs.writeFileSync(path.join(root, 'rules', '._z.md'), 'junk');
+  fs.writeFileSync(path.join(root, 'rules', 'notes.txt'), 'no');
+  assert.deepEqual(claudeRules(root).map((r) => r.name), [path.join('b', 'y.md'), 'z.md']);
+  assert.equal(codexAgentsMd(null, []), `${GENERATED_AGENTS_MD}\n`);
 });

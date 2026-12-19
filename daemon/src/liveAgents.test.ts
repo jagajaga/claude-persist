@@ -183,3 +183,18 @@ test('a helper reporting to the agent it works for gives it no work', () => {
   send('call-m', 'h');
   assert.deepEqual([live.list()[1].description, live.list()[1].task], ['Three hashes', 'export']);
 });
+
+test('an agent another engine reports keeps its events under its call, and counts its steps', () => {
+  const live = new LiveAgents();
+  assert.equal(live.startExternalAgent('agent:t1', { description: '[task:x/Build] Fix it', ref: { task: 'x', stage: 'Build' }, call: 'exec-1' }), true);
+  assert.equal(live.callOf('agent:t1'), 'exec-1');
+  assert.equal(live.stepExternal('agent:t1', 'Bash'), true);
+  assert.equal(live.stepExternal('agent:t1', 'Edit'), true);
+  assert.equal(live.stepExternal('nobody', 'Bash'), false);
+  const [agent] = live.list();
+  assert.deepEqual([agent.steps, agent.lastTool, agent.task, agent.stage, agent.description], [2, 'Edit', 'x', 'Build', 'Fix it']);
+  assert.equal(live.endExternal('agent:t1'), true);
+  assert.equal(live.isDone('agent:t1'), true);
+  // Its log can still be read after it ended.
+  assert.equal(live.callOf('agent:t1'), 'exec-1');
+});

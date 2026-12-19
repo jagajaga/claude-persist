@@ -40,6 +40,8 @@ export interface GeminiToolActivityItem {
   description: string;
   /** Text carrying any `[task:<id>/<stage>]` placement tag. */
   prompt?: string;
+  /** The call that started this agent: its events are kept under it, for the phone to open. */
+  call?: string;
 }
 
 export type GeminiToolActivity =

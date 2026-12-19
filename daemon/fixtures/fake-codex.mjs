@@ -25,6 +25,13 @@
 //   FAKE_CODEX_OVERLOAD     a turn fails: serverOverloaded
 //   FAKE_CODEX_CRASH        exit at once, as a launch that fails does
 //   FAKE_CODEX_QUESTION     a turn asks the person a question (item/tool/requestUserInput) first
+//   FAKE_CODEX_SUBAGENT     a turn spawns a subagent (collabAgentToolCall), whose own thread
+//                           runs a command and answers, then waits for it, as codex-cli 0.179.0
+//                           was seen to (the child's first items can come before its spawn call
+//                           completes). "late": the turn ends first and the subagent finishes
+//                           FAKE_CODEX_LATE_MS (400) later.
+//   FAKE_CODEX_ELICIT       a turn calls an MCP tool: Codex asks to run it (an elicitation with no
+//                           fields), then the server's form (fields of every kind), as recorded
 //   FAKE_CODEX_REPLAY       a turn replays the real recorded one (codex-app-server-recording.jsonl:
 //                           gpt-5.6-luna listing a folder, writing hello.txt and touching a file
 //                           outside the workspace, both asked for), waiting for our answers
@@ -115,7 +122,7 @@ function threadAnswer(t, params) {
 }
 
 function turnObj(id, status, error = null) {
-  return { id, clientTurnId: null, rootTurnId: id, items: [], itemsView: 'notLoaded', status, error, startedAt: 1797678109, completedAt: status === 'inProgress' ? null : 1797678110, durationMs: null };
+  return { id, clientTurnId: null, rootTurnId: id, items: [], itemsView: 'notLoaded', status, error, startedAt: 1797678109, completedAt: status === 'inProgress' ? null : 1797678110, durationMs: status === 'inProgress' ? null : 1000 };
 }
 
 const started = (threadId, turnId, item) => notify('item/started', { item: { ...item, startedAtMs: Date.now(), completedAtMs: null }, threadId, turnId, startedAtMs: Date.now() });
@@ -172,6 +179,86 @@ async function runTurn(threadId, turnId, input, cwd) {
       if (interrupted) r();
     });
     return end('interrupted');
+  }
+
+  if (process.env.FAKE_CODEX_SUBAGENT) {
+    const late = process.env.FAKE_CODEX_SUBAGENT === 'late';
+    const child = uuid();
+    const childTurn = uuid();
+    const spawnId = `exec-${uuid()}`;
+    const prompt = '[task:sub/Build] Run echo sub-ok\nand report the output.';
+    const spawn = { type: 'collabAgentToolCall', id: spawnId, tool: 'spawnAgent', status: 'inProgress', senderThreadId: threadId, receiverThreadIds: [], prompt, model: '', reasoningEffort: 'medium', agentsStates: {} };
+    started(threadId, turnId, spawn);
+    // The child's thread is up before the spawn call says whose it is.
+    notify('thread/status/changed', { threadId: child, status: { type: 'active', activeFlags: [] } });
+    notify('turn/started', { threadId: child, turn: { ...turnObj(childTurn, 'inProgress'), rootTurnId: turnId } });
+    const reason = uuid();
+    completed(child, childTurn, { type: 'reasoning', id: reason, summary: ['Running the command'], content: [] });
+    completed(threadId, turnId, { ...spawn, status: 'completed', receiverThreadIds: [child], model: 'gpt-5.6-luna', reasoningEffort: 'low', agentsStates: { [child]: { status: 'pendingInit', message: null } } });
+    const cmdId = `exec-${uuid()}`;
+    const cmd = { type: 'commandExecution', id: cmdId, pluginId: null, scriptPath: null, command: "/bin/bash -lc 'echo sub-ok'", cwd, processId: '1', source: 'unifiedExecStartup', status: 'inProgress', commandActions: [{ type: 'unknown', command: 'echo sub-ok' }], aggregatedOutput: null, exitCode: null, durationMs: null };
+    started(child, childTurn, cmd);
+    notify('item/agentMessage/delta', { threadId: child, turnId: childTurn, itemId: 'x', delta: 'never streamed' });
+    completed(child, childTurn, { ...cmd, status: 'completed', aggregatedOutput: 'sub-ok\n', exitCode: 0, durationMs: 0 });
+    const childMsg = uuid();
+    const finishChild = () => {
+      completed(child, childTurn, { type: 'agentMessage', id: childMsg, text: 'sub-ok', phase: 'final_answer' });
+      notify('thread/tokenUsage/updated', { threadId: child, turnId: childTurn, tokenUsage: { total: { totalTokens: 50, inputTokens: 40, cachedInputTokens: 0, outputTokens: 10 }, last: { totalTokens: 50, inputTokens: 40, cachedInputTokens: 0, outputTokens: 10 }, modelContextWindow: 999 } });
+      notify('turn/completed', { threadId: child, turn: turnObj(childTurn, 'completed') });
+    };
+    if (late) {
+      started(threadId, turnId, { type: 'agentMessage', id: msgId, text: '', phase: null });
+      completed(threadId, turnId, { type: 'agentMessage', id: msgId, text: 'Started a helper.', phase: 'final_answer' });
+      end('completed');
+      await sleep(Number(process.env.FAKE_CODEX_LATE_MS ?? 400));
+      finishChild();
+      return;
+    }
+    const waitId = `exec-${uuid()}`;
+    const wait = { type: 'collabAgentToolCall', id: waitId, tool: 'wait', status: 'inProgress', senderThreadId: threadId, receiverThreadIds: [child], prompt: null, model: null, reasoningEffort: null, agentsStates: {} };
+    started(threadId, turnId, wait);
+    finishChild();
+    completed(threadId, turnId, { ...wait, status: 'completed', agentsStates: { [child]: { status: 'completed', message: 'sub-ok' } } });
+    started(threadId, turnId, { type: 'agentMessage', id: msgId, text: '', phase: null });
+    completed(threadId, turnId, { type: 'agentMessage', id: msgId, text: 'The subagent said sub-ok.', phase: 'final_answer' });
+    return end('completed');
+  }
+
+  if (process.env.FAKE_CODEX_ELICIT) {
+    // As recorded from codex-cli 0.179.0 calling a stdio MCP server's tool that asks for a form.
+    const mcpId = `call_${uuid()}`;
+    const call = { type: 'mcpToolCall', id: mcpId, server: 'formy', environmentId: null, tool: 'order_pizza', status: 'inProgress', arguments: {}, appContext: null, mcpAppUi: null, pluginId: null, readOnlyHint: null, result: null, error: null, durationMs: null };
+    started(threadId, turnId, call);
+    const allowed = await ask('mcpServer/elicitation/request', {
+      threadId, turnId, serverName: 'formy', environmentId: null, mode: 'form',
+      _meta: { codex_approval_kind: 'mcp_tool_call', persist: ['session', 'always'], tool_name: 'order_pizza', tool_description: 'Order a pizza.', tool_params: {}, tool_params_display: [] },
+      message: 'Allow the formy MCP server to run tool "order_pizza"?',
+      requestedSchema: { type: 'object', properties: {} },
+    });
+    let answer = { action: 'decline' };
+    if (allowed?.action === 'accept') {
+      answer = await ask('mcpServer/elicitation/request', {
+        threadId, turnId, serverName: 'formy', environmentId: null, mode: 'form', _meta: null,
+        message: 'Your pizza order',
+        requestedSchema: {
+          type: 'object',
+          properties: {
+            extraCheese: { type: 'boolean', title: 'Extra cheese' },
+            note: { type: 'string', title: 'Note' },
+            size: { type: 'string', title: 'Size', enum: ['s', 'm', 'l'], enumNames: ['Small', 'Medium', 'Large'] },
+            slices: { type: 'integer', title: 'Slices' },
+            toppings: { type: 'array', title: 'Toppings', items: { anyOf: [{ const: 'ham', title: 'Ham' }, { const: 'olive', title: 'Olives' }] } },
+          },
+          required: ['size', 'slices', 'extraCheese'],
+        },
+      });
+    }
+    if (interrupted) return end('interrupted');
+    const text = `Form answer: ${JSON.stringify(answer)}`;
+    completed(threadId, turnId, { ...call, status: 'completed', result: { content: [{ type: 'text', text }], structuredContent: null }, durationMs: 5 });
+    started(threadId, turnId, { type: 'agentMessage', id: msgId, text: '', phase: null });
+    completed(threadId, turnId, { type: 'agentMessage', id: msgId, text, phase: 'final_answer' });
+    return end('completed');
   }
 
   if (process.env.FAKE_CODEX_QUESTION) {
@@ -396,6 +483,7 @@ async function handle(msg) {
     }
     case 'turn/start': {
       if (!threads.has(params.threadId)) return refuse(`thread not found: ${params.threadId}`);
+
       const turnId = uuid();
       reply({ turn: turnObj(turnId, 'inProgress') });
       if (process.env.FAKE_CODEX_REPLAY) void replayTurn(params.threadId, turnId);

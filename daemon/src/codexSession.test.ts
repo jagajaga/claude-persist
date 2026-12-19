@@ -16,6 +16,7 @@ after(() => fs.rmSync(tmpHome, { recursive: true, force: true }));
 
 const { DaemonSession } = await import('./session.js');
 const { BOARD_INSTRUCTIONS } = await import('./boardMcp.js');
+const { CODEX_BYPASS_POLICY } = await import('./codexRunner.js');
 type Session = InstanceType<typeof DaemonSession>;
 
 const fakeCodex = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'fixtures', 'fake-codex.mjs');
@@ -32,6 +33,9 @@ interface Harness {
   models: EngineModel[][];
   limits: unknown[];
   calls: string[];
+  /** What was at work each time the chat's activity changed. */
+  running: Array<ReturnType<() => Session['running']>>;
+  retitled: number;
   /** Everything the fake app-server received, parsed. */
   received(): Msg[];
 }
@@ -55,6 +59,9 @@ function harness(
     geminiAvailable?: boolean;
     onCodexLimited?: (ownResetAt: number, sessionId: string) => { retryAt: number; switchedTo: string | null; why: string };
     onCodexAuthFailure?: (sessionId: string) => { retryAt: number; switchedTo: string | null };
+    /** The Claude account the titler may use; absent: none has room. */
+    titleConfigDir?: string | null;
+    claudeDir?: string;
   } = {},
 ): Harness {
   const id = `codex-${Date.now()}-${counter++}`;
@@ -68,6 +75,8 @@ function harness(
     models: [],
     limits: [],
     calls: [],
+    running: [],
+    retitled: 0,
     received: () =>
       fs.existsSync(logFile)
         ? fs
@@ -84,7 +93,9 @@ function harness(
     onDelta: (_id: string, text: string) => h.deltas.push(text),
     onThinkingDelta: (_id: string, text: string) => h.thinking.push(text),
     onMetaChanged() {},
-    onRetitled() {},
+    onRetitled: () => h.retitled++,
+    onActivity: () => h.running.push(h.session.running),
+    ...('titleConfigDir' in over ? { titleConfigDir: () => over.titleConfigDir } : {}),
     siblingTitles: () => [],
     onModels() {},
     onRateLimit() {},
@@ -293,10 +304,10 @@ test('bypass runs unsandboxed with no approvals, and allows anything Codex still
   assert.equal(of(h, 'permission_request').length, 0);
   assert.deepEqual(answers(h), [{ decision: 'accept' }, { decision: 'accept' }]);
   const start = request(h, 'thread/start')!.params!;
-  assert.equal(start.approvalPolicy, 'never');
+  assert.deepEqual(start.approvalPolicy, CODEX_BYPASS_POLICY);
   assert.equal(start.sandbox, 'danger-full-access');
   const turn = request(h, 'turn/start')!.params!;
-  assert.equal(turn.approvalPolicy, 'never');
+  assert.deepEqual(turn.approvalPolicy, CODEX_BYPASS_POLICY);
   assert.deepEqual(turn.sandboxPolicy, { type: 'dangerFullAccess' });
 });
 
@@ -308,7 +319,7 @@ test('super bypass answers every approval yes', async (t) => {
   await done(h);
   assert.equal(of(h, 'permission_request').length, 0);
   assert.deepEqual(answers(h), [{ decision: 'accept' }, { decision: 'accept' }]);
-  assert.equal(request(h, 'turn/start')!.params!.approvalPolicy, 'never');
+  assert.deepEqual(request(h, 'turn/start')!.params!.approvalPolicy, CODEX_BYPASS_POLICY);
 });
 
 test('plan mode refuses commands and file changes without asking, unsandboxed', async (t) => {
@@ -779,4 +790,198 @@ test('the real recorded Codex turn plays out as Claude’s cards, its two approv
   assert.equal(result.contextWindow, 258400);
   assert.equal(result.turnTokens, 13585);
   assert.deepEqual(answers(h), [{ decision: 'accept' }, { decision: 'accept' }]);
+});
+
+// ---------- parity with Claude chats ------------------------------------------
+
+test('a Codex subagent shows as Claude’s does: its card, its own steps badged, the live list and board', async (t) => {
+  const h = harness({ meta: { permissionMode: 'bypassPermissions' }, env: { FAKE_CODEX_SUBAGENT: '1' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('use a helper');
+  await done(h);
+  const tag = 'Run echo sub-ok';
+  const shown = h.events
+    .filter((e) => e.type !== 'status' && e.type !== 'user_message')
+    .map((e) => [e.type, 'toolName' in e ? e.toolName : undefined, 'agent' in e ? e.agent : undefined]);
+  assert.deepEqual(shown, [
+    ['tool_use', 'Agent', undefined],
+    ['tool_result', undefined, undefined],
+    // Its thoughts, which came before its spawn call named it, are shown once it did.
+    ['thinking', undefined, tag],
+    ['tool_use', 'TaskOutput', undefined],
+    ['tool_use', 'Bash', tag],
+    ['tool_result', undefined, tag],
+    ['assistant_text', undefined, tag],
+    ['tool_result', undefined, undefined],
+    ['assistant_text', undefined, undefined],
+    ['result', undefined, undefined],
+  ]);
+  const spawn = of(h, 'tool_use')[0];
+  assert.equal((spawn.input as Record<string, unknown>).description, 'Run echo sub-ok');
+  assert.match(of(h, 'tool_result')[0].summary, /^Async agent launched successfully\.\nagentId: 01a28df7-/);
+  // Nothing of a subagent streams, as nothing of Claude's does.
+  assert.equal(h.deltas.join('').includes('never streamed'), false);
+  // Its tokens are its own: the chat's context is the main thread's.
+  assert.notEqual(of(h, 'result')[0].contextWindow, 999);
+  // While it worked it was in the live list, on its board task, its steps counted; after, gone.
+  const live = h.running.flatMap((r) => r.agents);
+  assert.ok(live.some((a) => a.task === 'sub' && a.stage === 'Build' && a.description === 'Run echo sub-ok'), JSON.stringify(live));
+  assert.ok(live.some((a) => a.steps === 1 && a.lastTool === 'Bash'), JSON.stringify(live));
+  assert.deepEqual(h.session.running.agents, []);
+  // The phone opens the agent and reads its own steps.
+  const id = live[0].id;
+  const log = h.session.agentLog(id, -1);
+  assert.deepEqual(log.events.map((e) => e.event.type), ['thinking', 'tool_use', 'tool_result', 'assistant_text']);
+  assert.equal(log.done, true);
+});
+
+test('a Codex subagent still at work after the turn keeps the chat busy until its thread ends', async (t) => {
+  const h = harness({ meta: { permissionMode: 'bypassPermissions' }, env: { FAKE_CODEX_SUBAGENT: 'late', FAKE_CODEX_LATE_MS: '600' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('start a helper');
+  await done(h);
+  await until('idle', () => h.session.status === 'idle');
+  // The turn is over; the helper is not.
+  assert.equal(h.session.running.agents.length, 1);
+  assert.equal(h.session.busy, true);
+  assert.equal(h.session.activity.agents, 1);
+  await until('the helper’s answer', () => of(h, 'assistant_text').some((e) => e.agent && e.text === 'sub-ok'));
+  await until('the helper done', () => h.session.running.agents.length === 0);
+  assert.equal(h.session.activity.agents, 0);
+});
+
+test('an MCP form is put to the person as a question card and its answers go back typed', async (t) => {
+  const h = harness({ env: { FAKE_CODEX_ELICIT: '1' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('order a pizza');
+  // First Codex asks to run the tool: a card for that tool, as Claude's.
+  await until('the tool permission', () => !!pendingAsk(h));
+  const ask = pendingAsk(h)!;
+  assert.equal(ask.toolName, 'mcp__formy__order_pizza');
+  h.session.resolvePermission(ask.requestId, true);
+  await until('the form', () => of(h, 'question_request').length > 0);
+  const form = of(h, 'question_request')[0];
+  assert.deepEqual(
+    form.questions.map((q) => [q.question, q.header, q.multiSelect ?? false, q.options.map((o) => o.label)]),
+    [
+      ['Your pizza order\n\nExtra cheese', 'formy', false, ['Yes', 'No']],
+      ['Note (optional)', 'Note', false, ['Skip']],
+      ['Size', 'Size', false, ['Small', 'Medium', 'Large']],
+      ['Slices', 'Slices', false, []],
+      ['Toppings (optional)', 'Toppings', true, ['Ham', 'Olives', 'Skip']],
+    ],
+  );
+  h.session.resolvePermission(form.requestId, true, undefined, {
+    'Your pizza order\n\nExtra cheese': 'Yes',
+    'Note (optional)': 'Skip',
+    Size: 'Medium',
+    Slices: '8',
+    'Toppings (optional)': 'Ham, Olives',
+  });
+  await done(h);
+  assert.deepEqual(answers(h), [
+    { action: 'accept', content: {}, _meta: null },
+    { action: 'accept', content: { extraCheese: true, size: 'm', slices: 8, toppings: ['ham', 'olive'] }, _meta: null },
+  ]);
+});
+
+test('an MCP form dismissed is declined; one left when the turn stops is cancelled', async (t) => {
+  const h = harness({ meta: { permissionMode: 'bypassPermissions' }, env: { FAKE_CODEX_ELICIT: '1' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('order a pizza');
+  // Bypass runs the tool unasked, and still puts the form to the person.
+  await until('the form', () => of(h, 'question_request').length > 0);
+  assert.equal(of(h, 'permission_request').length, 0);
+  h.session.resolvePermission(of(h, 'question_request')[0].requestId, false);
+  await done(h);
+  assert.deepEqual(answers(h).at(-1), { action: 'decline', content: null, _meta: null });
+
+  const s = harness({ meta: { permissionMode: 'bypassPermissions' }, env: { FAKE_CODEX_ELICIT: '1' } });
+  t.after(() => s.session.dispose());
+  s.session.sendMessage('order a pizza');
+  await until('the form', () => of(s, 'question_request').length > 0);
+  await s.session.interrupt();
+  await until('the answer', () => answers(s).length === 2);
+  assert.deepEqual(answers(s).at(-1), { action: 'cancel', content: null, _meta: null });
+  assert.equal(of(s, 'permission_resolved').at(-1)!.allowed, false);
+});
+
+test('a form answered with the wrong kind of thing is not sent, and the chat says why', async (t) => {
+  const h = harness({ meta: { permissionMode: 'bypassPermissions' }, env: { FAKE_CODEX_ELICIT: '1' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('order a pizza');
+  await until('the form', () => of(h, 'question_request').length > 0);
+  const form = of(h, 'question_request')[0];
+  h.session.resolvePermission(form.requestId, true, undefined, { [form.questions[0].question]: 'Yes', Size: 'Medium', Slices: 'lots' });
+  await done(h);
+  assert.deepEqual(answers(h).at(-1), { action: 'decline', content: null, _meta: null });
+  assert.ok(of(h, 'status').some((e) => /formy's form was not sent: slices needs an answer/.test(e.detail ?? '')));
+});
+
+test('a Codex chat is named by Claude’s titler, as a Claude chat is; Codex’s own name only where it cannot run', async (t) => {
+  const h = harness({ env: { FAKE_CODEX_SIMPLE: '1' }, meta: { permissionMode: 'bypassPermissions' }, titleConfigDir: null });
+  t.after(() => h.session.dispose());
+  const asked: Array<Record<string, unknown>> = [];
+  (h.session as unknown as { namer: (r: Record<string, unknown>) => Promise<string | null> }).namer = async (r) => {
+    asked.push(r);
+    return 'Folder listing';
+  };
+  h.session.sendMessage('list the folder');
+  await done(h);
+  await until('named', () => h.session.meta.title === 'tmp|Folder listing');
+  assert.equal(asked.length, 1);
+  assert.equal(asked[0].project, 'tmp');
+
+  // No Claude account with room: Codex's own name stands in, tagged with the project.
+  const none = harness({ env: { FAKE_CODEX_SIMPLE: '1' }, meta: { permissionMode: 'bypassPermissions' } });
+  t.after(() => none.session.dispose());
+  (none.session as unknown as { namer: () => Promise<string | null> }).namer = async () => assert.fail('the titler ran with no account');
+  none.session.sendMessage('list the folder');
+  await done(none);
+  assert.equal(none.session.meta.title, 'tmp|Create And List File');
+
+  // The titler failing on a chat never named: Codex's name rather than none.
+  const failed = harness({ env: { FAKE_CODEX_SIMPLE: '1' }, meta: { permissionMode: 'bypassPermissions' }, titleConfigDir: null });
+  t.after(() => failed.session.dispose());
+  (failed.session as unknown as { namer: () => Promise<string | null> }).namer = async () => null;
+  failed.session.sendMessage('list the folder');
+  await done(failed);
+  await until('named', () => failed.session.meta.title === 'tmp|Create And List File');
+});
+
+test('a Codex result says how long the turn took, and asks Codex for readable reasoning', async (t) => {
+  const h = harness({ env: { FAKE_CODEX_SIMPLE: '1' }, meta: { permissionMode: 'bypassPermissions' } });
+  t.after(() => h.session.dispose());
+  h.session.sendMessage('hi');
+  await done(h);
+  assert.equal(typeof of(h, 'result')[0].durationMs, 'number');
+  assert.equal(request(h, 'turn/start')!.params!.summary, 'auto');
+});
+
+test('a Claude chat answers an MCP form the same way (the SDK’s onElicitation), and an aborted one is cancelled', async () => {
+  const h = harness({ meta: { engine: 'claude' } });
+  const schema = { type: 'object', properties: { size: { type: 'string', enum: ['s', 'm'] } }, required: ['size'] };
+  const filled = h.session.elicit({ serverName: 'formy', message: 'Pick', mode: 'form', requestedSchema: schema });
+  await until('the form', () => of(h, 'question_request').length === 1);
+  const card = of(h, 'question_request')[0];
+  assert.deepEqual(card.questions[0].options.map((o) => o.label), ['s', 'm']);
+  h.session.resolvePermission(card.requestId, true, undefined, { [card.questions[0].question]: 'm' });
+  assert.deepEqual(await filled, { action: 'accept', content: { size: 'm' } });
+
+  const abort = new AbortController();
+  const stopped = h.session.elicit({ serverName: 'formy', message: 'Pick', mode: 'form', requestedSchema: schema }, abort.signal);
+  await until('the second form', () => of(h, 'question_request').length === 2);
+  abort.abort();
+  assert.deepEqual(await stopped, { action: 'cancel' });
+
+  const page = h.session.elicit({ serverName: 'linear', message: 'Sign in', mode: 'url', url: 'https://example.com/a' });
+  await until('the page card', () => of(h, 'question_request').length === 3);
+  h.session.resolvePermission(of(h, 'question_request')[2].requestId, false);
+  assert.deepEqual(await page, { action: 'decline' });
+
+  const plain = h.session.elicit({ serverName: 'formy', message: 'May I?', mode: 'form', requestedSchema: { type: 'object', properties: {} } });
+  await until('the permission', () => !!pendingAsk(h));
+  assert.equal(pendingAsk(h)!.toolName, 'mcp__formy');
+  h.session.resolvePermission(pendingAsk(h)!.requestId, true);
+  assert.deepEqual(await plain, { action: 'accept', content: {} });
 });

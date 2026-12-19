@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { codexItemResult, codexItemTools, diffHunks, planAsTodos } from './codexTools.js';
+import { agentHeadline, codexItemResult, codexItemTools, diffHunks, planAsTodos } from './codexTools.js';
 
 const one = (item: Record<string, unknown>) => {
   const tools = codexItemTools(item);
@@ -122,4 +122,28 @@ test('a plan is TodoWrite’s list', () => {
       { content: 'C', status: 'pending', activeForm: 'C' },
     ],
   });
+});
+
+test('a search’s result lists what it found; a spawn says the agent was launched, as Claude’s card does', () => {
+  // As codex-cli 0.179.0 reported a real search.
+  const search = {
+    type: 'webSearch',
+    id: 'w',
+    query: 'site:nodejs.org current stable Node.js release',
+    action: { type: 'search', query: 'site:nodejs.org current stable Node.js release', queries: null },
+    results: [
+      { type: 'text_result', domain: 'nodejs.org', ref_id: 'turn0search0', snippet: '…', title: 'Node.js — Node.js Releases' },
+      { type: 'text_result', domain: 'nodejs.org', ref_id: 'turn0search1', snippet: '…', title: 'Download Node.js' },
+    ],
+  };
+  assert.deepEqual(codexItemResult(search), {
+    summary: 'Searched: site:nodejs.org current stable Node.js release\n- Node.js — Node.js Releases (nodejs.org)\n- Download Node.js (nodejs.org)',
+    isError: false,
+  });
+  const spawn = { type: 'collabAgentToolCall', id: 's', tool: 'spawnAgent', status: 'completed', receiverThreadIds: ['t1'], prompt: 'x', agentsStates: { t1: { status: 'pendingInit', message: null } } };
+  assert.deepEqual(codexItemResult(spawn), { summary: 'Async agent launched successfully.\nagentId: t1', isError: false });
+  // A prompt's board tag is not what the agent is for.
+  const tagged = one({ type: 'collabAgentToolCall', id: 's2', tool: 'spawnAgent', status: 'inProgress', receiverThreadIds: [], prompt: '[task:x/Build] Fix the parser\nthoroughly', agentsStates: {} });
+  assert.equal(tagged.input.description, 'Fix the parser');
+  assert.equal(agentHeadline(undefined), undefined);
 });

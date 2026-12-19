@@ -1013,6 +1013,16 @@ const callbacks = {
       .catch(() => undefined);
   },
   geminiModels: (): EngineModel[] => gemini.cachedModels,
+  titleConfigDir(sessionId: string): string | null | undefined {
+    // A chat on Gemini or Codex is named by Claude's titler too, on an account with room: its own first.
+    const now = Date.now();
+    const hasRoom = (a: AccountInfo): boolean =>
+      accountSignedIn(a.configDir, accountsStore.dirs.claudeDir) && !rotation.unusable.has(identityOf(a)) && (rotation.limited.get(identityOf(a)) ?? 0) <= now;
+    const accounts = accountsStore.list();
+    const own = accounts.find((a) => accountKey(a.configDir) === accountKey(accountOf(sessionId)));
+    const pick = own && hasRoom(own) ? own : accounts.find(hasRoom);
+    return pick ? pick.configDir : undefined;
+  },
   claudeHasRoom(): boolean {
     const now = Date.now();
     return accountsStore.list().some((a) => {
@@ -1028,6 +1038,14 @@ const callbacks = {
     const cmd = codexAppServerCommand(codexAccountsStore.homeOf(sessionId ? codexAccountOf(sessionId) : codexAccountsStore.active));
     // Not there yet: start installing, so the turn's retry (or ensureCodex) finds it.
     if (!cmd) startCodexInstall();
+    // An app-server reads AGENTS.md as it starts: one written from Claude's rules is brought up to date first.
+    else if (cmd.env.CODEX_HOME) {
+      try {
+        syncCodexSetup({ claudeDir: accountsStore.dirs.claudeDir, codexHomes: [cmd.env.CODEX_HOME] }, logLine);
+      } catch (err) {
+        logLine(`syncing Codex setup failed: ${String(err)}`);
+      }
+    }
     return cmd;
   },
   /** Install Codex if it is missing; resolves once `codexCommand` can answer. A Codex turn awaits this before spawning. */
@@ -1302,7 +1320,7 @@ function sessionInfo(id: string): SessionInfo {
   const splitGemini = onGemini && meta.geminiModel ? splitGeminiModelId(meta.geminiModel) : undefined;
   const model = onCodex ? meta.codexModel : onGemini ? splitGemini?.model : meta.model;
   const activeModel = onCodex ? live?.codexActiveModel : onGemini ? live?.geminiActiveModel : meta.activeModel;
-  const effort = onCodex ? meta.codexEffort : onGemini ? (meta.geminiEffort ?? splitGemini?.effort) : meta.effort;
+  const effort = onCodex ? (meta.codexEffort ?? live?.codexActiveEffort) : onGemini ? (meta.geminiEffort ?? splitGemini?.effort) : meta.effort;
   return {
     id: meta.id,
     title: meta.title,

@@ -237,7 +237,7 @@ export function classifyCodexError(error: Json | undefined): CodexFailureKind {
   return 'other';
 }
 
-/** Items that are not tool calls: nothing to show for them (a subagent's activity is tracked, not drawn). */
+/** Items that are not tool calls: subagent activity gets its own handling. */
 const SILENT_ITEMS = new Set(['userMessage', 'hookPrompt', 'contextCompaction', 'enteredReviewMode', 'exitedReviewMode', 'functionCallOutput', 'sleep', 'subAgentActivity']);
 
 /** A reasoning item's words: its summary when it has one, else its raw text. */
@@ -261,7 +261,7 @@ interface CardScope {
   /** Items seen at item/started, for an approval that names only the item. */
   readonly items: Map<string, Json>;
   /** Set for a subagent: its badge, the spawn call its events are kept under, and its activity key. */
-  readonly agent?: { tag: string; call: string; key: string };
+  readonly agent?: { tag: string; call: string; key: string; boardId: string };
 }
 
 /** What one turn has streamed so far. */
@@ -282,7 +282,7 @@ class TurnState implements CardScope {
  * subagent's: every event badged with the agent, kept under its spawn call.
  */
 interface Child extends CardScope {
-  readonly agent: { tag: string; call: string; key: string };
+  readonly agent: { tag: string; call: string; key: string; boardId: string };
   readonly description: string;
   readonly prompt?: string;
   plans: number;
@@ -291,6 +291,10 @@ interface Child extends CardScope {
 /** Subagent threads not yet tied to their spawn call: their notifications wait, up to these. */
 const MAX_ORPHAN_THREADS = 16;
 const MAX_ORPHAN_MESSAGES = 400;
+
+// Codex v2 sends the task name with agent events but omits the prompt.
+const CODEX_BOARD_INSTRUCTIONS = BOARD_INSTRUCTIONS +
+  '\nWhen spawn_agent accepts task_name, include the board task and stage there too. Use taskid__stage__short_description in lowercase, replacing hyphens and spaces with underscores. For [task:app-update/Build] use app_update__build__check_apk. For a follow-up on a different task or stage, update the board assignment using the full agent path.';
 
 /** The activity key of a subagent's thread. */
 const agentKey = (thread: string): string => `agent:${thread}`;
@@ -594,7 +598,7 @@ export class CodexRunner {
       approvalPolicy: policy.approvalPolicy,
       sandbox: policy.sandbox,
       config: codexThreadConfig(servers),
-      ...(BOARD_SERVER in servers ? { developerInstructions: BOARD_INSTRUCTIONS } : {}),
+      ...(BOARD_SERVER in servers ? { developerInstructions: CODEX_BOARD_INSTRUCTIONS } : {}),
       ...(meta.codexModel ? { model: meta.codexModel } : {}),
     };
   }
@@ -923,7 +927,7 @@ export class CodexRunner {
       if (scope.shown.has(t.id)) continue;
       scope.shown.add(t.id);
       this.emit({ type: 'tool_use', toolUseId: t.id, toolName: t.toolName, input: t.input }, scope);
-      if (scope.agent) this.host.agentProgress?.(scope.agent.key, t.toolName);
+      if (scope.agent) this.host.agentProgress?.(scope.agent.boardId, t.toolName);
     }
     return tools;
   }
@@ -961,7 +965,7 @@ export class CodexRunner {
         break;
     }
     if (SILENT_ITEMS.has(item.type as string)) {
-      this.subAgentActivity(item);
+      this.subAgentActivity(item, this.turn);
       return;
     }
     this.flush();
@@ -1017,19 +1021,19 @@ export class CodexRunner {
   private startAgent(child: Child): void {
     if (this.activeTools.has(child.agent.key)) return;
     const items: CodexToolActivityItem[] = [
-      { id: child.agent.key, kind: 'agent', description: child.description, ...(child.prompt ? { prompt: child.prompt } : {}), call: child.agent.call },
+      { id: child.agent.boardId, kind: 'agent', description: child.description, ...(child.prompt ? { prompt: child.prompt } : {}), call: child.agent.call },
     ];
-    this.activeTools.set(child.agent.key, [child.agent.key]);
+    this.activeTools.set(child.agent.key, [child.agent.boardId]);
     this.host.toolActivity?.({ state: 'running', callId: child.agent.key, items });
   }
 
   /** A subagent's thread, known from here on as the one `call` spawned; what it already said is shown now. */
-  private adopt(thread: string, call: string, prompt: string | undefined, description?: string): Child {
+  private adopt(thread: string, call: string, prompt: string | undefined, description?: string, boardId = agentKey(thread)): Child {
     const known = this.children.get(thread);
     if (known) return known;
     const what = description ?? agentHeadline(prompt) ?? 'Subagent';
     const child: Child = {
-      agent: { tag: agentTag(what, call), call, key: agentKey(thread) },
+      agent: { tag: agentTag(what, call), call, key: agentKey(thread), boardId },
       description: what,
       ...(prompt ? { prompt } : {}),
       shown: new Set(),
@@ -1061,7 +1065,7 @@ export class CodexRunner {
   }
 
   /** Codex's newer agents report themselves as items (multi_agent_v2); an older one is told by its thread. */
-  private subAgentActivity(item: Json): void {
+  private subAgentActivity(item: Json, scope: CardScope): void {
     if (item.type !== 'subAgentActivity') return;
     const thread = str(item.agentThreadId);
     if (!thread) return;
@@ -1069,8 +1073,27 @@ export class CodexRunner {
       this.endActivity(agentKey(thread));
       return;
     }
-    const child = this.children.get(thread) ?? this.adopt(thread, str(item.id) ?? agentKey(thread), undefined, str(item.agentPath));
-    this.startAgent(child);
+    const known = this.children.get(thread);
+    if (known) {
+      // The completed half of a started item can arrive after the child finished.
+      if (item.kind === 'interacted') this.startAgent(known);
+      return;
+    }
+    // multi_agent_v2 exposes the path but no spawn prompt. Use the same
+    // Agent card and result as a legacy spawn, before replaying early steps.
+    if (scope === this.turn) this.flush();
+    const path = str(item.agentPath);
+    const name = path?.split('/').pop() || 'Subagent';
+    const tagged = /^([a-z0-9][a-z0-9_-]{0,39}?)__([a-z0-9_-]{1,40}?)__(.+)$/i.exec(name);
+    const description = (tagged?.[3] ?? name).replaceAll('_', ' ');
+    const prompt = tagged ? `[task:${tagged[1].replaceAll('_', '-')}/${tagged[2].replaceAll('_', ' ')}] ${description}` : description;
+    const id = str(item.id) ?? agentKey(thread);
+    const spawn = { type: 'collabAgentToolCall', tool: 'spawnAgent', id, status: 'completed', prompt,
+      model: item.model, reasoningEffort: item.reasoningEffort, receiverThreadIds: [path ?? agentKey(thread)] };
+    this.showTools(spawn, scope);
+    scope.finished.add(id);
+    this.emit({ type: 'tool_result', toolUseId: id, ...codexItemResult(spawn, 0) }, scope);
+    this.adopt(thread, id, prompt, description, path);
   }
 
   /** What a subagent's thread said: its steps as the chat's, badged with it. Nothing of it streams, as with Claude's. */
@@ -1122,7 +1145,7 @@ export class CodexRunner {
             return;
           default:
             if (SILENT_ITEMS.has(item.type as string)) {
-              this.subAgentActivity(item);
+              this.subAgentActivity(item, child);
               return;
             }
             this.toolItem(item, id, completed, child);

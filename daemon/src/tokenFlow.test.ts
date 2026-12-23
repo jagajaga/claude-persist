@@ -77,3 +77,11 @@ test('ACP camelCase usage keys (including thoughtTokens) are counted alongside C
   assert.equal(f.calls.lastMinute, 2);
   assert.deepEqual(f.bySession, [{ sessionId: 'gem', processed: 410 }]);
 });
+
+test('one-minute chat totals include quieter chats and expire independently of the five-minute list', () => {
+  const { m, advance } = meter();
+  m.record('old', call(1000, 0, 0, 0));
+  advance(61000);
+  for (let i = 1; i <= 6; i++) m.record(String(i), call(i, 0, 100, 1));
+  assert.deepEqual(m.snapshot().minuteBySession, { 1: 2, 2: 3, 3: 4, 4: 5, 5: 6, 6: 7 });
+});

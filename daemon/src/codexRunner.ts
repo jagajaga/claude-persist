@@ -99,6 +99,7 @@ export interface CodexHost {
   /** Codex said something: the turn is alive (for the stall watchdog). */
   touch(): void;
   /** A subagent or command started or finished. */
+  tokens?(usage: Record<string, unknown>, id?: string): void;
   toolActivity?(update: CodexToolActivity): void;
   /** A subagent took a step (a tool call): its count and last tool, for the board. */
   agentProgress?(id: string, lastTool: string): void;
@@ -776,6 +777,17 @@ export class CodexRunner {
     }
     // Any sign of life counts, a subagent's thread's included: the main turn may be waiting on it.
     this.host.touch();
+    // A child contributes to this chat’s throughput but never to the parent context.
+    if (method === 'thread/tokenUsage/updated') {
+      const usage = obj(params.tokenUsage);
+      const last = obj(usage?.last);
+      const total = num(obj(usage?.total)?.totalTokens);
+      if (last) this.host.tokens?.({
+        inputTokens: Math.max(0, (num(last.inputTokens) ?? 0) - (num(last.cachedInputTokens) ?? 0)),
+        cachedReadTokens: num(last.cachedInputTokens),
+        outputTokens: num(last.outputTokens),
+      }, total ? `codex:${params.threadId}:${params.turnId}:${total}` : undefined);
+    }
     if (!this.ours(params)) {
       this.onChildNotification(method, params);
       return;

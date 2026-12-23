@@ -957,6 +957,7 @@ export class DaemonSession {
       touch: () => {
         this.lastTurnActivityAt = Date.now();
       },
+      tokens: (usage, id?: string) => this.callbacks.onTokens?.(this.meta.id, usage, id),
       toolActivity: (update) => this.handleGeminiToolActivity(update),
       toolsCleared: () => this.clearToolTracking(),
       contextLost: (previous, why) => {
@@ -1282,6 +1283,7 @@ export class DaemonSession {
       touch: () => {
         this.lastTurnActivityAt = Date.now();
       },
+      tokens: (usage, id?: string) => this.callbacks.onTokens?.(this.meta.id, usage, id),
       toolActivity: (update) => this.handleGeminiToolActivity(update),
       agentProgress: (id, lastTool) => this.noteRunnerAgentStep(id, lastTool),
       toolsCleared: () => this.clearToolTracking(),

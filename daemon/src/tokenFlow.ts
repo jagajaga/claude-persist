@@ -33,6 +33,7 @@ export interface TokenCounts {
 
 export interface TokenFlow {
   /** Over the last 60 seconds. */
+  minuteBySession: Record<string, number>;
   lastMinute: TokenCounts;
   lastHour: TokenCounts;
   calls: { lastMinute: number; lastHour: number };
@@ -86,6 +87,7 @@ export class TokenMeter {
     this.prune(at);
     const lastMinute = zero();
     const lastHour = zero();
+    const minute = new Map<string, number>();
     let minuteCalls = 0;
     const recent = new Map<string, number>();
     for (const call of this.calls) {
@@ -93,10 +95,12 @@ export class TokenMeter {
       if (at - call.at <= 60_000) {
         add(lastMinute, call.counts);
         minuteCalls++;
+        minute.set(call.sessionId, (minute.get(call.sessionId) ?? 0) + call.counts.processed);
       }
       if (at - call.at <= 300_000) recent.set(call.sessionId, (recent.get(call.sessionId) ?? 0) + call.counts.processed);
     }
     return {
+      minuteBySession: Object.fromEntries(minute),
       lastMinute,
       lastHour,
       calls: { lastMinute: minuteCalls, lastHour: this.calls.length },

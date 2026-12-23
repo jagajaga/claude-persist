@@ -100,6 +100,7 @@ function harness(
     onModels() {},
     onRateLimit() {},
     onUsage() {},
+    onTokens: (_, usage) => h.calls.push(`meter:${usage.inputTokens}:${usage.outputTokens}`),
     rateLimitWindows: () => ({}),
     log: (m: string) => h.logs.push(m),
     onLimited: (at: number) => ({ retryAt: at, switchedTo: null, why: 'all-limited' }),
@@ -225,6 +226,7 @@ test('a Codex turn becomes the same events a Claude turn makes', async (t) => {
   assert.equal(h.thinking.join(''), '**Planning the file** then listing it');
   const result = of(h, 'result')[0];
   assert.equal(result.summary, answer.text);
+  assert.ok(h.calls.includes('meter:1500:360'));
   assert.equal(result.contextTokens, 9860);
   assert.equal(result.contextWindow, 272000);
   assert.equal(result.turnTokens, 4000);

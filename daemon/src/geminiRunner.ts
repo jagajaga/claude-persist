@@ -67,6 +67,7 @@ export interface GeminiHost {
   /** Agy said something: the turn is alive (for the stall watchdog and `busy`). */
   touch(): void;
   /** A subagent, swarm, or command started/updated or finished. */
+  tokens?(usage: Record<string, unknown>, id?: string): void;
   toolActivity?(update: GeminiToolActivity): void;
   /** All live Gemini tool activities ended (turn ended, stopped, or agy exited). */
   toolsCleared?(): void;
@@ -489,6 +490,7 @@ export class GeminiRunner {
         const usage = obj(result.usage);
         const num = (v: unknown): number => (typeof v === 'number' ? v : 0);
         if (usage) {
+          this.host.tokens?.(usage);
           this.burstTurnTokens += num(usage.inputTokens) + num(usage.outputTokens) + num(usage.thoughtTokens);
         }
         const reason = str(result.stopReason) ?? 'end_turn';

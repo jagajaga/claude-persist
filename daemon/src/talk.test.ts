@@ -97,3 +97,27 @@ test('deleting a chat takes its replies', () => {
   assert.equal(fs.existsSync(s.fileFor('c')), false);
   assert.deepEqual(talks.get('c').asked, []);
 });
+
+test('Codex publishes every main message during a long turn, once even across restart', () => {
+  const s = store();
+  const open = () => new Talks(s.fileFor, () => s.recent, assert.fail, () => true);
+  const chat = open();
+  const [a, b, c, d, e, f] = events([you('status'), says('Building'), says('helper', 'worker'), you('now?'), says('Signing'), end]);
+  chat.add('c', a);
+  assert.deepEqual(chat.add('c', b), { seq: 1, at: 1, text: 'Building', prompts: [{ seq: 0, at: 0, text: 'status' }] });
+  assert.equal(chat.add('c', c), null);
+  chat.add('c', d);
+  chat.add('c', e);
+  assert.equal(open().add('c', f), null);
+  assert.deepEqual(open().get('c').replies.map(r => [r.text, r.prompts[0].text]), [['Building', 'status'], ['Signing', 'now?']]);
+});
+
+test('recover replies hidden between pending Codex questions by the old end-of-turn filter', () => {
+  const s = store();
+  const old = s.open();
+  s.recent.push(...events([you('status'), says('Building'), you('now?'), says('Signing')]));
+  for (const e of s.recent) old.add('c', e);
+  const talk = new Talks(s.fileFor, () => s.recent, assert.fail, () => true).get('c');
+  assert.deepEqual(talk.replies.map(r => r.text), ['Building', 'Signing']);
+  assert.deepEqual(talk.asked, []);
+});

@@ -178,6 +178,7 @@ const talks = new Talks(
     return session.eventsSince(Math.max(0, session.eventCount - 1000), 1000).events;
   },
   logLine,
+  (id) => registry.get(id)?.engine === 'codex',
 );
 const NOTHING_RUNNING: ChatActivity = { running: false, agents: 0, background: 0 };
 const NO_WORK: Running = { agents: [], commands: [], inTurn: false };

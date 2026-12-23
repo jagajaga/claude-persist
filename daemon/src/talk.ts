@@ -2,7 +2,7 @@
  * What the main agent and the owner say to each other, without the rest.
  *
  * The task board shows no chat, so a reply would go unseen there. A reply is
- * the last thing the main agent says in a turn. The newest are kept in a file
+ * each completed Codex message or the final message of a turn. The newest are kept in a file
  * of their own: in a busy chat they are a handful among a hundred thousand
  * events, and finding them would mean reading the whole log.
  */
@@ -20,7 +20,7 @@ export class Talk {
   private said: TalkMessage | null = null;
 
   /** Read one event. Says what changed, if anything did. */
-  add({ seq, ts, event }: PersistedEvent): TalkReply | 'asked' | null {
+  add({ seq, ts, event }: PersistedEvent, live = false): TalkReply | 'asked' | null {
     if (seq <= this.upTo) return null;
     this.upTo = seq;
     if (event.type === 'user_message') {
@@ -29,9 +29,9 @@ export class Talk {
     }
     if (event.type === 'assistant_text' && !event.agent && event.text.trim()) {
       this.said = { seq, at: ts, text: event.text };
-      return null;
-    }
-    if (event.type !== 'result') return null;
+      // Codex can answer several steered prompts without ending the turn.
+      if (!live) return null;
+    } else if (event.type !== 'result') return null;
     const said = this.said;
     this.said = null;
     if (!said) {
@@ -58,6 +58,7 @@ export class Talks {
     /** The newest events in memory, oldest first: what happened since the file was written. */
     private readonly recent: (sessionId: string) => PersistedEvent[],
     private readonly log: (message: string) => void,
+    private readonly live: (id: string) => boolean = () => false,
   ) {}
 
   get(sessionId: string, before = Infinity): Talk {
@@ -74,7 +75,16 @@ export class Talks {
       } catch {
         // None yet, or not readable: the chat itself still has every word.
       }
-      for (const event of this.recent(sessionId)) if (event.seq < before) talk.add(event);
+      const live = this.live(sessionId);
+      const recent = this.recent(sessionId);
+      // Older versions saved later questions without saving the replies between them.
+      // Replay only the unanswered tail, and only if we still have its first question.
+      const first = talk.asked[0]?.seq;
+      if (live && first !== undefined && first > (talk.replies.at(-1)?.seq ?? -1) && recent.some((e) => e.seq === first)) {
+        talk.upTo = first - 1;
+        talk.asked = [];
+      }
+      for (const event of recent) if (event.seq < before) talk.add(event, live);
       this.held.set(sessionId, talk);
     }
     return talk;
@@ -83,7 +93,7 @@ export class Talks {
   add(sessionId: string, event: PersistedEvent): TalkReply | 'asked' | null {
     // Read for the first time, the newest events already include this one.
     const talk = this.get(sessionId, event.seq);
-    const change = talk.add(event);
+    const change = talk.add(event, this.live(sessionId));
     if (change) this.save(sessionId, talk);
     return change;
   }

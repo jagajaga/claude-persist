@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { baseDir } from './paths.js';
 
-export const DEFAULT_APP_REPO = 'jagajaga/claude-persist-android';
+export const DEFAULT_APP_REPO = 'jagajaga/claude-persist-apps';
 export const appDir = path.join(baseDir, 'app');
 
 export interface AppRelease {

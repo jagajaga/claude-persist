@@ -222,10 +222,10 @@ the keyboard shrinks the layout viewport and the whole workbench — editors,
 terminals and this extension's composer — stays above it. Hard-reload the
 browser afterwards; the HTML is cached.
 
-### Mobile gateway (for the Android client)
+### Mobile gateway (for the Mac and Android apps)
 
 The daemon can also serve its protocol over a WebSocket, for the
-[Android client](https://github.com/jagajaga/claude-persist-android). It is
+[Mac and Android apps](https://github.com/jagajaga/claude-persist-apps). It is
 **off by default**; switch it on with
 
 ```bash
@@ -233,7 +233,7 @@ echo '{"port": 7790}' > ~/.claude-persist/gateway.json   # then restart the daem
 ```
 
 or `CLAUDE_PERSIST_GATEWAY_PORT=7790` for a one-off run. It binds to
-`127.0.0.1` only. The phone reaches it through code-server's own proxy --
+`127.0.0.1` only. The apps reach it through code-server's own proxy --
 `https://<your-code-server>/proxy/7790/ws` -- so it sits behind whatever
 already protects code-server (Authelia, here) and no reverse-proxy rule has to
 change.

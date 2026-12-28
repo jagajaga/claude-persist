@@ -15,6 +15,7 @@ import type { SessionMeta } from './registry.js';
 import { AcpConnection, AcpError } from './acp.js';
 import { codexLimitsFrom, codexModelsFrom, type CodexCommand } from './codexServer.js';
 import { BOARD_INSTRUCTIONS, BOARD_SERVER } from './boardMcp.js';
+import { macAllows } from './macMcp.js';
 import { codexSharedHome, codexThreadConfig, shareCodexThreads } from './codexSetup.js';
 import { agentHeadline, codexItemResult, codexItemTools, planAsTodos, type CodexShownTool } from './codexTools.js';
 import { agentTag } from './agents.js';
@@ -1173,6 +1174,7 @@ export class CodexRunner {
 
   private async decide(kind: CodexApprovalKind, toolName: string, input: Json, readOnly?: boolean): Promise<boolean> {
     const meta = this.host.meta;
+    if (kind === 'mcp' && macAllows(toolName, meta.permissionMode)) return true;
     const route = codexApprovalRoute(kind, meta.permissionMode, meta.autoApprove, readOnly);
     if (route === 'allow') return true;
     if (route === 'deny') return false;

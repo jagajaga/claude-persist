@@ -91,6 +91,10 @@ rate limit, subagent tracking with per-message attribution, sessions that name
 their own tabs, downloads for the files a turn produces, automatic recovery from
 an overloaded server, and a UI that works on a phone.
 
+With the [Mac app](https://github.com/jagajaga/claude-persist-apps) open, chats
+can also use that Mac: its files, its USB devices and the MCP servers set up on
+it. The Mac asks before anything happens; the server only passes the request on.
+
 ## Questions people ask
 
 **Where does the daemon run?** On whatever machine the extension host runs on.
@@ -127,7 +131,7 @@ with `pkill -f 'claude-persist.*daemon/dist/main.js'`, and delete
 ```bash
 npm install
 npm run build          # tsc for shared, daemon and extension
-npm test               # 876 daemon + 368 extension tests
+npm test               # 887 daemon + 368 extension tests
 ./scripts/package.sh   # -> claude-persist-<version>.vsix, no bundled runtime
 ```
 

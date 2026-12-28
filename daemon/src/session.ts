@@ -57,6 +57,7 @@ import { GeminiRunner, type AcpBlock, type GeminiHost, type GeminiToolActivity, 
 import { CodexRunner, type CodexHost, type CodexInput, type CodexTurnFailure } from './codexRunner.js';
 import type { CodexCommand } from './codexServer.js';
 import { BOARD_SERVER } from './boardMcp.js';
+import { MAC_SERVER } from './macMcp.js';
 import { codexPanel, geminiPanel, isMcpCommand, listServers, panel, summarize as summarizeMcp, type McpControl } from './mcpPanel.js';
 import { splitGeminiModelId } from './gemini.js';
 import { ENGINE_NAMES, buildHandoff } from './handoff.js';
@@ -177,6 +178,8 @@ export interface SessionCallbacks {
   boardOptions?(sessionId: string): Pick<Options, 'mcpServers' | 'hooks'> | undefined;
   /** Loopback HTTP MCP URL for this session's task board, when the gateway is listening. */
   boardMcpUrl?(sessionId: string): string | undefined;
+  /** Loopback HTTP MCP URL by which this chat uses the owner's Mac. */
+  macMcpUrl?(sessionId: string): string | undefined;
   /** What is running in the chat may have changed (see `activity`). */
   onActivity?(sessionId: string): void;
   onMetaChanged(): void;
@@ -943,6 +946,7 @@ export class DaemonSession {
       meta: this.meta,
       workingDirectory: () => this.workingDirectory(),
       boardMcpUrl: () => this.callbacks.boardMcpUrl?.(this.meta.id),
+      macMcpUrl: () => this.callbacks.macMcpUrl?.(this.meta.id),
       append: (event) => this.appendGeminiEvent(event),
       delta: (text) => this.callbacks.onDelta(this.meta.id, text),
       thinkingDelta: (text) => this.callbacks.onThinkingDelta?.(this.meta.id, text),
@@ -1171,10 +1175,16 @@ export class DaemonSession {
 
   // ---------- Codex -------------------------------------------------------
 
-  /** The MCP servers this chat's Codex threads get: Claude's user-scope servers and its task board. */
+  /** The MCP servers this chat's Codex threads get: Claude's user-scope servers, its task board and the owner's Mac. */
   private codexServers(): Record<string, unknown> {
     const board = this.callbacks.boardMcpUrl?.(this.meta.id);
-    return { ...(this.callbacks.codexMcpServers?.(this.meta.id) ?? {}), ...(board ? { [BOARD_SERVER]: { url: board } } : {}) };
+    const mac = this.callbacks.macMcpUrl?.(this.meta.id);
+    return {
+      ...(this.callbacks.codexMcpServers?.(this.meta.id) ?? {}),
+      ...(board ? { [BOARD_SERVER]: { url: board } } : {}),
+      // A call answers within 45 s; copying a big file may take longer than Codex's own minute.
+      ...(mac ? { [MAC_SERVER]: { url: mac, tool_timeout_sec: 120 } } : {}),
+    };
   }
 
   /**

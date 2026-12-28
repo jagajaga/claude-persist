@@ -171,7 +171,7 @@ export function applyBoardRead(access: BoardAccess): BoardToolAnswer {
 const MCP_PREFIX = '/mcp/taskboard/';
 const DEFAULT_MAX_PAYLOAD = 1024 * 1024;
 
-function isLoopbackRequest(req: http.IncomingMessage): boolean {
+export function isLoopbackRequest(req: http.IncomingMessage): boolean {
   if (req.headers['x-forwarded-for'] || req.headers['x-forwarded-host'] || req.headers.forwarded) return false;
   const addr = req.socket?.remoteAddress;
   return !addr || addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';

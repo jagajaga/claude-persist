@@ -732,6 +732,17 @@ export type Request =
    */
   | { id: number; op: 'registerPush'; token: string; kinds?: string[] }
   | { id: number; op: 'unregisterPush'; token: string }
+  /**
+   * The Mac app lets chats use its Mac (see macBridge.ts). `run` is new each
+   * time the app starts. Answers `{ calls }`: the ids still waited for.
+   * `mac_call` pushes follow, each answered with macResult.
+   */
+  | { id: number; op: 'macHello'; run: string; name: string; os?: string; version?: string }
+  /** The owner switched that off. */
+  | { id: number; op: 'macBye' }
+  /** A call is waiting for the owner's OK, or runs; `output` is all of it so far. */
+  | { id: number; op: 'macProgress'; callId: string; state: 'asking' | 'running'; output?: string }
+  | { id: number; op: 'macResult'; callId: string; text: string; isError?: boolean; image?: { data: string; mimeType: string } }
   | { id: number; op: 'uploadChunk'; sessionId: string; uploadId: string; name: string; offset: number; data: string; done?: boolean }
   /**
    * Older events, for scrolling back: the newest `limit` before `beforeSeq`.
@@ -870,6 +881,9 @@ export type Push =
   | { kind: 'board'; sessionId: string; board: Board | null }
   /** In a followed chat: a new reply, a message waiting for one, or a change in what is running. */
   | { kind: 'talk'; sessionId: string; reply?: TalkReply; asked: TalkMessage[]; activity: ChatActivity }
+  /** To the Mac app only: something a chat wants done on the Mac, or no longer does. */
+  | { kind: 'mac_call'; callId: string; sessionId: string; title: string; tool: string; args: Record<string, unknown> }
+  | { kind: 'mac_cancel'; callId: string }
   | { kind: 'sessions_changed' }
   /** Broadcast whenever the active account or the set of known accounts changes. */
   | { kind: 'accounts'; accounts: AccountInfo[] }

@@ -11,6 +11,7 @@ import type { ChatEvent, EffortLevel, EngineModel } from '@claude-persist/shared
 import type { SessionMeta } from './registry.js';
 import { AcpConnection, AcpError, type AcpCommand } from './acp.js';
 import { BOARD_INSTRUCTIONS, BOARD_SERVER } from './boardMcp.js';
+import { MAC_SERVER, macAllows } from './macMcp.js';
 import { GEMINI_EFFORT_ORDER, groupGeminiModels, splitGeminiModelId } from './gemini.js';
 
 /** A Gemini chat nobody has written to for this long gives its agy process back. */
@@ -54,6 +55,8 @@ export interface GeminiHost {
   workingDirectory(): string;
   /** Loopback HTTP MCP URL for this session's task board, when the gateway is listening. */
   boardMcpUrl?(): string | undefined;
+  /** Where this chat reaches the owner's Mac. */
+  macMcpUrl?(): string | undefined;
   append(event: ChatEvent): void;
   delta(text: string): void;
   thinkingDelta(text: string): void;
@@ -566,7 +569,11 @@ export class GeminiRunner {
     });
     let opened: Record<string, unknown> | undefined;
     const boardMcpUrl = this.host.boardMcpUrl?.();
-    const mcpServers = boardMcpUrl ? [{ type: 'http', name: BOARD_SERVER, url: boardMcpUrl, headers: [] }] : [];
+    const macMcpUrl = this.host.macMcpUrl?.();
+    const mcpServers = [
+      ...(boardMcpUrl ? [{ type: 'http', name: BOARD_SERVER, url: boardMcpUrl, headers: [] }] : []),
+      ...(macMcpUrl ? [{ type: 'http', name: MAC_SERVER, url: macMcpUrl, headers: [] }] : []),
+    ];
     const boardMeta = boardMcpUrl ? { _meta: { antigravity: { systemPrompt: { append: BOARD_INSTRUCTIONS } } } } : {};
     const previous = meta.geminiSessionId;
     if (previous && meta.geminiForkPending) {
@@ -792,7 +799,8 @@ export class GeminiRunner {
     this.flush();
     this.onTool({ ...call, status: 'pending' });
     const input = obj(call.rawInput) ?? obj(call.args) ?? {};
-    const allow = await this.host.askPermission(toolNameOf(call), input);
+    const tool = toolNameOf(call);
+    const allow = macAllows(tool, this.host.meta.permissionMode) || (await this.host.askPermission(tool, input));
     const options = (Array.isArray(params.options) ? params.options : []).map((o) => obj(o) ?? {});
     const wanted = allow ? 'allow_once' : 'reject_once';
     const prefix = allow ? 'allow' : 'reject';

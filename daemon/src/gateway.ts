@@ -18,6 +18,7 @@
 //    replay-by-sequence means nothing is missed between polls.
 import { serveFile } from './fileServe.js';
 import { handleBoardMcpRequest, type BoardAccess } from './boardMcp.js';
+import { handleMacMcpRequest, type MacUse } from './macMcp.js';
 import http from 'node:http';
 import { WebSocketServer, type WebSocket } from 'ws';
 
@@ -40,6 +41,8 @@ export interface GatewayOptions<Handle> {
   http?: (req: http.IncomingMessage, res: http.ServerResponse, path: string) => boolean;
   /** Loopback-only task board MCP endpoint (`POST /mcp/taskboard/:sessionId`). */
   boardMcp?: (sessionId: string) => BoardAccess | null | undefined;
+  /** Loopback-only endpoint a chat uses the owner's Mac by (`POST /mcp/mac/:sessionId`). */
+  macMcp?: (sessionId: string) => MacUse | null;
   /** Largest single message or /rpc body. An image attachment is the big one. */
   maxPayloadBytes?: number;
   log?: (message: string) => void;
@@ -97,6 +100,7 @@ export function startGateway<Handle>(opts: GatewayOptions<Handle>): Promise<Gate
     };
     const url = (req.url ?? '/').split('?')[0];
     if (opts.http?.(req, res, url)) return;
+    if (opts.macMcp && handleMacMcpRequest(req, res, url, opts.macMcp, maxPayload)) return;
     if (opts.boardMcp && handleBoardMcpRequest(req, res, url, opts.boardMcp, maxPayload)) return;
     if ((req.method === 'GET' || req.method === 'HEAD') && url.endsWith('/file')) {
       serveFile(req, res);

@@ -1,6 +1,8 @@
 import { shareAccountSetup } from './sharedSetup.js';
 import { syncGeminiSetup } from './geminiSetup.js';
 import type { BoardAccess } from './boardMcp.js';
+import { MacBridge } from './macBridge.js';
+import type { MacUse } from './macMcp.js';
 import { TokenMeter } from './tokenFlow.js';
 import { findGitDir, registeredWorktrees, workPlaces } from './gitBranch.js';
 import { dirsInUseBySession } from './activeDirs.js';
@@ -240,6 +242,12 @@ function activityChanged(sessionId: string): void {
  */
 const boardTool = await import('./boardTool.js').catch((err: unknown) => {
   logLine(`task boards are off: ${err instanceof Error ? err.message : String(err)}`);
+  return null;
+});
+
+/** The owner's Mac in Claude chats; like the board, never a reason for the server not to start. */
+const macTool = await import('./macTool.js').catch((err: unknown) => {
+  logLine(`the Mac's tools are off for Claude: ${err instanceof Error ? err.message : String(err)}`);
   return null;
 });
 
@@ -957,6 +965,14 @@ const codexLogins = new CodexLogins(
 
 let boardMcpPort: number | null = null;
 
+/** The owner's Mac, when its app is connected (see macBridge.ts). */
+const macBridge = new MacBridge<Client>({
+  send: (client, message) => client.send(message),
+  title: (sessionId) => registry.get(sessionId)?.title || 'A chat',
+  log: logLine,
+});
+const macUse = (sessionId: string): MacUse => (tool, args, signal) => macBridge.use(sessionId, tool, args, signal);
+
 function boardAccess(sessionId: string): BoardAccess {
   return {
     read: () => boards.get(sessionId),
@@ -1153,7 +1169,16 @@ const callbacks = {
     broadcast(sessionId, { kind: 'agents', sessionId, agents });
   },
   boardOptions(sessionId: string) {
-    return boardTool?.boardOptions(boardAccess(sessionId));
+    const board = boardTool?.boardOptions(boardAccess(sessionId));
+    const mac = macTool?.macOptions(macUse(sessionId));
+    if (!board || !mac) return board ?? mac;
+    return {
+      mcpServers: { ...board.mcpServers, ...mac.mcpServers },
+      hooks: { ...board.hooks, PreToolUse: [...(board.hooks?.PreToolUse ?? []), ...(mac.hooks.PreToolUse ?? [])] },
+    };
+  },
+  macMcpUrl(sessionId: string): string | undefined {
+    return boardMcpPort !== null ? `http://127.0.0.1:${boardMcpPort}/mcp/mac/${encodeURIComponent(sessionId)}` : undefined;
   },
   boardMcpUrl(sessionId: string): string | undefined {
     return boardMcpPort !== null ? `http://127.0.0.1:${boardMcpPort}/mcp/taskboard/${encodeURIComponent(sessionId)}` : undefined;
@@ -1619,6 +1644,17 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
     case 'unregisterPush':
       push.unregister(req.token);
       return null;
+    case 'macHello':
+      return macBridge.hello(client, { run: req.run, name: req.name, os: req.os, version: req.version });
+    case 'macBye':
+      macBridge.bye(client);
+      return null;
+    case 'macProgress':
+      macBridge.progress(client, req.callId, req.state, req.output);
+      return null;
+    case 'macResult':
+      macBridge.result(client, req.callId, { text: String(req.text ?? ''), isError: req.isError === true, ...(req.image ? { image: req.image } : {}) });
+      return null;
     case 'appRelease':
       return appRelease({ download: req.download === true });
     case 'uploadChunk': {
@@ -1877,6 +1913,7 @@ function openClient(send: (message: ServerMessage) => void): Client {
 function closeClient(client: Client): void {
   clients.delete(client);
   feedSubscribers.delete(client);
+  macBridge.leave(client);
   for (const sessionId of client.attached) subscribers.get(sessionId)?.delete(client);
 }
 
@@ -2048,6 +2085,7 @@ async function start(): Promise<void> {
                 return true;
               },
               boardMcp: (id) => (registry.get(id) ? boardAccess(id) : null),
+              macMcp: (id) => (registry.get(id) ? macUse(id) : null),
             }),
           )
           .then((gw) => {

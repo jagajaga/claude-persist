@@ -37,6 +37,8 @@ const GEMINI_FILE = path.join(baseDir, 'gemini-usage.json');
 /** Persisted per-account reading cache keyed by accountKey(configDir). */
 export class UsageCache<R extends { at: number }> {
   private readings = new Map<string, R>();
+  /** Set once the file belongs to a newer daemon. */
+  handedOver = false;
 
   constructor(
     private readonly file: string,
@@ -57,6 +59,7 @@ export class UsageCache<R extends { at: number }> {
   }
 
   private persist(): void {
+    if (this.handedOver) return;
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
       fs.writeFileSync(this.file, JSON.stringify(Object.fromEntries(this.readings)));

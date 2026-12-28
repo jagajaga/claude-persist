@@ -1,7 +1,7 @@
 import { shareAccountSetup } from './sharedSetup.js';
 import { syncGeminiSetup } from './geminiSetup.js';
 import type { BoardAccess } from './boardMcp.js';
-import { MacBridge } from './macBridge.js';
+import { MacBridge, type MacOpen } from './macBridge.js';
 import type { MacUse } from './macMcp.js';
 import { TokenMeter } from './tokenFlow.js';
 import { findGitDir, registeredWorktrees, workPlaces } from './gitBranch.js';
@@ -10,6 +10,11 @@ import { appRelease } from './appRelease.js';
 import { FcmSender, PushTokens, createPush } from './push.js';
 import { coalescingSender } from './coalesce.js';
 import { Boards } from './board.js';
+import { HANDOVER, HeldChats, Holding, MOVED, askToHandOver, httpSocketOf, makesWay, serveWire, type HeldState } from './handover.js';
+import { cleanVersions } from './stage.js';
+import { allLogFiles, loadTailAndCount } from './logStore.js';
+import { isLoopbackRequest, handleBoardMcpRequest } from './boardMcp.js';
+import { handleMacMcpRequest } from './macMcp.js';
 import { assignWork, differences, mainTask, placed, taskWork, type Running } from './taskWork.js';
 import { Talks } from './talk.js';
 import { ChatAccounts } from './chatAccounts.js';
@@ -17,7 +22,10 @@ import { shouldActivateAfterSignIn } from './signInPolicy.js';
 import { accessTokenOf, fetchAccountLimits } from './accountLimits.js';
 import { newestOfEachFamily } from './modelList.js';
 import { handleHttpUpload, keepImageCopies, loadImageData, uploadChunk, uploadTiming } from './uploads.js';
+import http from 'node:http';
+import { randomUUID } from 'node:crypto';
 import net from 'node:net';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -46,10 +54,10 @@ import { PROTOCOL_VERSION } from '@claude-persist/shared';
 import { NO_CLAUDE_MESSAGE, claudeExecutable } from './claudeExecutable.js';
 import { AccountUsageStore, CodexUsageStore, GeminiUsageStore } from './accountUsage.js';
 import type { ChatView, Hands, HandsHost } from './hands.js';
-import { baseDir, handsConfigPath, handsJobsPath, boardPath, talkPath, ensureDirs, gatewayPort, gatewayProtect, socketPath, socketIsFile, lockPath, sessionLogPath, logPath, pendingTurnSessionIds, pendingTurnPath } from './paths.js';
-import { releaseLock } from './lock.js';
+import { baseDir, heldDir, versionsDir, handsConfigPath, handsJobsPath, boardPath, talkPath, ensureDirs, gatewayPort, gatewayProtect, socketPath, socketIsFile, lockPath, sessionLogPath, logPath, pendingTurnSessionIds, pendingTurnPath } from './paths.js';
+import { isAlive, lockText, releaseLock } from './lock.js';
 import { claimOwnership } from './ownership.js';
-import { Registry } from './registry.js';
+import { Registry, type SessionMeta } from './registry.js';
 import { DaemonSession } from './session.js';
 import { panel, reconnect as mcpReconnect, setEnabled as mcpSetEnabled, signIn as mcpSignIn, signOut as mcpSignOut, submitCallback as mcpSubmitCallback } from './mcpPanel.js';
 import { GEMINI_STATUS_TTL_MS, GeminiLogins, GeminiState, agyAcpCommand, agyBinary, geminiQuotaBack, splitGeminiModelId } from './gemini.js';
@@ -129,6 +137,27 @@ try {
  */
 const DEFAULT_REPLAY_LIMIT = 400;
 
+/**
+ * Started to take over (see handover.ts): from here on the older daemon serves
+ * nobody and writes to none of the shared files, so they can be read. What
+ * this one needs to serve is loaded first: the gap in between is what a client
+ * notices.
+ */
+const takenOver = await (async (): Promise<{ mac?: MacOpen } | null> => {
+  const wanted = process.env.CLAUDE_PERSIST_TAKEOVER;
+  delete process.env.CLAUDE_PERSIST_TAKEOVER; // not for the engines started from here
+  if (!wanted || !socketIsFile || !fs.existsSync(socketPath)) return null;
+  if (gatewayPort() !== null) await import('./gateway.js').catch(() => undefined);
+  try {
+    const got = await askToHandOver(socketPath, { pid: process.pid, entry: process.argv[1] ?? '', version: process.env.CLAUDE_PERSIST_VERSION ?? null });
+    logLine('took over from the version before this one');
+    return got;
+  } catch (err) {
+    logLine(`not taking over: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+})();
+
 const registry = new Registry();
 const quarantined = registry.load();
 if (quarantined) {
@@ -152,6 +181,8 @@ interface Client {
   attached: Set<string>;
   /** Chats whose task board this connection follows. */
   boards: Set<string>;
+  /** On the Unix socket: a program of this user on this machine, not a phone. */
+  local?: boolean;
   /** Stops whatever the connection keeps running (its text gathering). */
   dispose?: () => void;
 }
@@ -159,23 +190,33 @@ interface Client {
 /** Each chat's task board, sent to the phones following it. */
 const boards = new Boards(boardPath, {
   changed(sessionId, board) {
+    holding?.push({ kind: 'board', sessionId, board });
     for (const client of clients) if (client.boards.has(sessionId)) client.send({ kind: 'board', sessionId, board });
     // What is running is shown by the board's own tasks and stages.
     activityChanged(sessionId);
   },
   asked(sessionId, decision) {
-    void push.notify({ kind: 'attention', sessionId, title: registry.get(sessionId)?.title || 'Claude', text: decision.title, requestId: `board:${decision.id}` });
-    hands?.onDecision(sessionId, decision.title);
+    if (holding) return holding.push({ kind: 'held_decision', sessionId, decisionId: decision.id, title: decision.title });
+    decisionAsked(sessionId, decision.id, decision.title);
   },
   settled(sessionId, decisionId) {
-    void push.notify({ kind: 'resolved', sessionId, title: '', text: '', requestId: `board:${decisionId}` });
+    if (holding) return holding.push({ kind: 'held_decision', sessionId, decisionId });
+    decisionSettled(sessionId, decisionId);
   },
 });
+function decisionAsked(sessionId: string, decisionId: string, title: string): void {
+  void push.notify({ kind: 'attention', sessionId, title: registry.get(sessionId)?.title || 'Claude', text: title, requestId: `board:${decisionId}` });
+  hands?.onDecision(sessionId, title);
+}
+function decisionSettled(sessionId: string, decisionId: string): void {
+  void push.notify({ kind: 'resolved', sessionId, title: '', text: '', requestId: `board:${decisionId}` });
+}
 /** What the owner's assistant asked for, when it is let in (see hands.ts). */
 let hands: Hands | null = null;
 const talks = new Talks(
   talkPath,
   (sessionId) => {
+    if (held.has(sessionId)) return []; // its holder keeps the file up to date
     const session = getSession(sessionId);
     return session.eventsSince(Math.max(0, session.eventCount - 1000), 1000).events;
   },
@@ -206,10 +247,11 @@ function workIn(sessionId: string): BoardAgent[] {
 
 function sendTalk(sessionId: string, reply?: TalkReply): void {
   const watching = [...clients].filter((c) => c.boards.has(sessionId));
-  if (watching.length === 0) return;
+  if (watching.length === 0 && !holding) return;
   const activity = activityOf(sessionId);
   sentActivity.set(sessionId, JSON.stringify(activity));
   const message = { kind: 'talk' as const, sessionId, ...(reply ? { reply } : {}), asked: talks.get(sessionId).asked, activity };
+  holding?.push(message);
   for (const client of watching) client.send(message);
 }
 
@@ -275,6 +317,7 @@ const FEED_EVENT_TYPES = new Set([
 ]);
 
 function broadcast(sessionId: string, message: ServerMessage): void {
+  if (holding) return holding.push(message as unknown as Record<string, unknown>);
   const subs = subscribers.get(sessionId);
   for (const client of subs ?? []) client.send(message);
   if (message.kind === 'event' && FEED_EVENT_TYPES.has(message.event.event.type)) {
@@ -284,6 +327,8 @@ function broadcast(sessionId: string, message: ServerMessage): void {
 }
 
 function broadcastAll(message: ServerMessage): void {
+  // Lists and accounts are the newer daemon's to tell; the chats held here are all it needs.
+  if (holding) return holding.changed();
   for (const client of clients) client.send(message);
 }
 
@@ -468,7 +513,7 @@ const chatAccounts = new ChatAccounts({
   ownAccount: (id) => registry.get(id)?.account,
   setOwnAccount(sessionId, configDir, name, reason) {
     const meta = registry.get(sessionId);
-    if (!meta) return;
+    if (!meta || held.has(sessionId)) return; // its holder watches the limits for it
     meta.account = configDir;
     registry.save();
     // Its live query runs as the old account; the next turn starts on the new one.
@@ -808,7 +853,7 @@ const codexRotation = new CodexRotation({
   ownAccount: (id) => registry.get(id)?.codexAccount,
   setOwnAccount(sessionId, configDir, name, reason) {
     const meta = registry.get(sessionId);
-    if (!meta) return;
+    if (!meta || held.has(sessionId)) return;
     meta.codexAccount = configDir;
     registry.save();
     const session = sessions.get(sessionId);
@@ -1146,6 +1191,17 @@ const callbacks = {
     broadcastUsage();
   },
   onEvent(sessionId: string, event: PersistedEvent): void {
+    if (holding) {
+      // The newer daemon notifies and lists; it has to know the chat's state, and find its replies, by the time it hears of this.
+      const said = talks.add(sessionId, event);
+      if (event.event.type === 'status') {
+        holding.flush();
+        activityChanged(sessionId);
+      }
+      broadcast(sessionId, { kind: 'event', sessionId, event });
+      if (said) sendTalk(sessionId, said === 'asked' ? undefined : said);
+      return;
+    }
     broadcast(sessionId, { kind: 'event', sessionId, event });
     void push.onEvent(sessionId, registry.get(sessionId)?.title ?? '', event);
     // Status flips (idle/running/error) should update every client's session
@@ -1187,6 +1243,7 @@ const callbacks = {
     registry.save();
   },
   onTokens(sessionId: string, usage: Record<string, unknown>, messageId?: string): void {
+    if (holding) return holding.push({ kind: 'held_tokens', sessionId, usage, messageId });
     tokenMeter.record(sessionId, usage, messageId);
   },
   /**
@@ -1321,6 +1378,8 @@ const callbacks = {
 };
 
 function getSession(id: string): DaemonSession {
+  // Open in two places it would be written twice over.
+  if (held.has(id)) throw new Error('This chat is still being finished by the version of the server before this one');
   let session = sessions.get(id);
   if (!session) {
     const meta = registry.get(id);
@@ -1332,6 +1391,8 @@ function getSession(id: string): DaemonSession {
 }
 
 function sessionInfo(id: string): SessionInfo {
+  const elsewhere = held.get(id);
+  if (elsewhere) return elsewhere.info as unknown as SessionInfo;
   const meta = registry.get(id)!;
   const live = sessions.get(id);
   const dir = accountOf(id);
@@ -1393,8 +1454,11 @@ function recentFeed(limit = 200): Array<{ sessionId: string; title: string; even
     .slice(0, FEED_SESSIONS);
   const out: Array<{ sessionId: string; title: string; event: { ts: number; seq: number; event: { type: string } } }> = [];
   for (const meta of metas) {
-    const session = getSession(meta.id);
-    const { events } = session.eventsSince(Math.max(0, session.eventCount - 400), 400);
+    const recent = (): PersistedEvent[] => {
+      const session = getSession(meta.id);
+      return session.eventsSince(Math.max(0, session.eventCount - 400), 400).events;
+    };
+    const events = held.has(meta.id) ? loadTailAndCount(allLogFiles(meta.id), 400).tail : recent();
     const kept = events.filter((e) => FEED_EVENT_TYPES.has(e.event.type)).slice(-FEED_PER_SESSION);
     for (const event of kept) out.push({ sessionId: meta.id, title: meta.title, event });
   }
@@ -1423,6 +1487,8 @@ async function mcpAction<T>(
 function chatView(id: string): ChatView | null {
   const meta = registry.get(id);
   if (!meta) return null;
+  const elsewhere = held.get(id);
+  if (elsewhere) return elsewhere.view as unknown as ChatView;
   // Never loads a chat to answer: one not loaded is doing nothing.
   const session = sessions.get(id);
   return {
@@ -1437,6 +1503,9 @@ function chatView(id: string): ChatView | null {
   };
 }
 
+/** Cards the server itself put in a chat, to put them there again when the chat moves to this process. */
+const ownCards = new Map<string, { chatId: string; question: Parameters<HandsHost['ask']>[2]; settle: Parameters<HandsHost['ask']>[3] }>();
+
 const handsHost: HandsHost = {
   chats: () => registry.list().flatMap((meta) => chatView(meta.id) ?? []),
   chat: chatView,
@@ -1446,19 +1515,31 @@ const handsHost: HandsHost = {
     return meta.id;
   },
   ask(chatId, requestId, question, settle, raise) {
-    getSession(chatId).askOwner(requestId, [question], (allow, answers) => settle(allow, answers && Object.values(answers)[0]), raise);
+    ownCards.set(requestId, { chatId, question, settle });
+    if (held.has(chatId)) {
+      pass(chatId, { op: 'heldAsk', requestId, question, raise });
+      return;
+    }
+    getSession(chatId).askOwner(requestId, [question], (allow, answers) => settle(allow, answers && Object.values(answers)[0]), raise, true);
     if (raise) registry.touch(chatId);
     broadcastAll({ kind: 'sessions_changed' });
   },
-  withdraw: (chatId, requestId) => getSession(chatId).resolvePermission(requestId, false),
+  withdraw: (chatId, requestId) => (held.has(chatId) ? pass(chatId, { op: 'permission', requestId, allow: false }) : getSession(chatId).resolvePermission(requestId, false)),
   send(chatId, text) {
+    if (held.has(chatId)) return pass(chatId, { op: 'sendMessage', text, clientMessageId: randomUUID() });
     getSession(chatId).sendMessage(text);
     registry.touch(chatId);
   },
-  stop: (chatId) => void getSession(chatId).interrupt(),
-  setMode: (chatId, mode) => void getSession(chatId).setPermissionMode(mode),
-  talk: (chatId) => talks.get(chatId),
-  board: (chatId) => boards.get(chatId),
+  stop: (chatId) => (held.has(chatId) ? pass(chatId, { op: 'interrupt' }) : void getSession(chatId).interrupt()),
+  setMode: (chatId, mode) => (held.has(chatId) ? pass(chatId, { op: 'setPermissionMode', mode }) : void getSession(chatId).setPermissionMode(mode)),
+  talk(chatId) {
+    if (held.has(chatId)) talks.forget(chatId);
+    return talks.get(chatId);
+  },
+  board(chatId) {
+    if (held.has(chatId)) boards.forget(chatId);
+    return boards.get(chatId);
+  },
   isFolder(folder) {
     try {
       return fs.statSync(folder).isDirectory();
@@ -1479,7 +1560,174 @@ async function startHands(): Promise<net.Server | null> {
   return startHandsServer(config, hands, logLine);
 }
 
+// ---------- updating without a restart (see handover.ts) -------------------
+
+/** Set once a newer daemon serves in this one's place: only the chats left here are still its work. */
+let holding: Holding | null = null;
+/** Set while this daemon can be asked to hand over. */
+let handOver: ((client: Client, req: { pid: number; entry: string; version: string | null }) => Promise<unknown>) | null = null;
+
+/** The chats a version before this one is still finishing. */
+const held = new HeldChats(
+  heldDir,
+  {
+    push: heldPush,
+    state(state) {
+      registry.adopt(state.meta as unknown as SessionMeta);
+      registry.save();
+      broadcastAll({ kind: 'sessions_changed' });
+    },
+    released(sessionId, meta) {
+      registry.adopt(meta as unknown as SessionMeta);
+      openHere(sessionId);
+      logLine(`session ${sessionId} moved here from the version before this one`);
+    },
+    lost(state) {
+      registry.adopt(state.meta as unknown as SessionMeta);
+      openHere(state.sessionId);
+      const was = state.activity as unknown as ChatActivity;
+      if (was.running || was.agents > 0 || was.background > 0) getSession(state.sessionId).resumeLost();
+    },
+    log: logLine,
+  },
+  isAlive,
+);
+
+/** A chat that was held is this process's: its files are read anew, and what waited in it is taken up. */
+function openHere(sessionId: string): void {
+  registry.save();
+  boards.forget(sessionId);
+  talks.forget(sessionId);
+  if (fs.existsSync(pendingTurnPath(sessionId))) getSession(sessionId).restorePending();
+  for (const [requestId, card] of ownCards) if (card.chatId === sessionId) handsHost.ask(sessionId, requestId, card.question, card.settle, false);
+  activityChanged(sessionId);
+  broadcastAll({ kind: 'sessions_changed' });
+}
+
+/** What a held chat sends goes on to whoever follows it here. */
+function heldPush(m: Record<string, unknown>): void {
+  const sessionId = String(m.sessionId);
+  switch (m.kind) {
+    case 'event': {
+      const event = m.event as PersistedEvent;
+      const state = held.get(sessionId);
+      if (state) state.info.eventCount = event.seq + 1;
+      broadcast(sessionId, { kind: 'event', sessionId, event });
+      void push.onEvent(sessionId, registry.get(sessionId)?.title ?? '', event);
+      if (event.event.type === 'status') broadcastAll({ kind: 'sessions_changed' });
+      hands?.onEvent(sessionId, event);
+      return;
+    }
+    case 'delta':
+    case 'thinking_delta':
+    case 'agents':
+      return broadcast(sessionId, m as unknown as ServerMessage);
+    case 'board':
+    case 'talk':
+      for (const client of clients) if (client.boards.has(sessionId)) client.send(m as unknown as ServerMessage);
+      return;
+    case 'held_tokens':
+      return tokenMeter.record(sessionId, m.usage as Record<string, unknown>, m.messageId as string | undefined);
+    case 'held_decision':
+      return m.title !== undefined ? decisionAsked(sessionId, String(m.decisionId), String(m.title)) : decisionSettled(sessionId, String(m.decisionId));
+    case 'held_settled':
+      return ownCards.get(String(m.requestId))?.settle(m.allow === true, m.answer as string | undefined);
+    case 'held_mac': {
+      const stop = new AbortController();
+      heldMacStops.set(String(m.call), stop);
+      void macBridge
+        .use(sessionId, String(m.tool), m.args as Record<string, unknown>, stop.signal)
+        .catch((err: unknown) => ({ text: String(err), isError: true }))
+        .then((result) => {
+          heldMacStops.delete(String(m.call));
+          return held.request(sessionId, { op: 'heldMac', call: m.call, result });
+        })
+        .catch(() => undefined); // its holder is gone, and the asker with it
+      return;
+    }
+    case 'held_mac_stop':
+      return heldMacStops.get(String(m.call))?.abort();
+  }
+}
+const heldMacStops = new Map<string, AbortController>();
+
+/** For a held chat, from this side of the server: nobody waits for the answer. */
+function pass(sessionId: string, req: Record<string, unknown>): void {
+  void held.request(sessionId, { ...req, sessionId }).catch((err: unknown) => logLine(`${String(req.op)} for ${sessionId}: ${String(err)}`));
+}
+
+/** What is about a held chat and still answered here. */
+const ANSWERED_HERE = new Set<string>(['uploadChunk', 'workPlaces', 'detach', 'unwatchBoard', 'forkSession']);
+/** Choices for every chat: those held elsewhere have to follow them too. */
+const FOR_EVERY_CHAT = new Set<string>(['setAccount', 'setGeminiAccount', 'setCodexAccount', 'setAccountReserve', 'setCodexAccountReserve', 'setOptions']);
+
+/** A client's request about a chat an older version holds: asked there, answered as if it were here. */
+async function passOn(client: Client, req: Request & { sessionId: string }): Promise<unknown> {
+  const { sessionId } = req;
+  let result: unknown;
+  try {
+    result = await held.request(sessionId, { ...req });
+  } catch (err) {
+    // It moved here in the meantime.
+    if (err instanceof Error && err.message === MOVED) return handleRequest(client, req);
+    throw err;
+  }
+  if (req.op === 'deleteSession') {
+    held.forget(sessionId);
+    return handleRequest(client, req);
+  }
+  if (!clients.has(client)) return result;
+  if (req.op === 'attach') follow(client, sessionId);
+  if (req.op === 'watchBoard') client.boards.add(sessionId);
+  return result;
+}
+
+function follow(client: Client, sessionId: string): void {
+  client.attached.add(sessionId);
+  let subs = subscribers.get(sessionId);
+  if (!subs) subscribers.set(sessionId, (subs = new Set()));
+  subs.add(client);
+}
+
+const heldState = (sessionId: string): HeldState => ({
+  sessionId,
+  meta: registry.get(sessionId) as unknown as Record<string, unknown>,
+  // How many events there are goes with the events themselves.
+  info: { ...sessionInfo(sessionId) } as unknown as Record<string, unknown>,
+  activity: activityOf(sessionId) as unknown as Record<string, unknown>,
+  view: chatView(sessionId) as unknown as Record<string, unknown>,
+});
+
+/** The newer daemon's own requests to the one holding a chat, and those it passes on. */
+function handleHeld(m: Record<string, unknown>): unknown {
+  if (m.op === 'heldAsk') {
+    const requestId = String(m.requestId);
+    getSession(String(m.sessionId)).askOwner(
+      requestId,
+      [m.question as Parameters<DaemonSession['askOwner']>[1][number]],
+      (allow, answers) => holding?.push({ kind: 'held_settled', sessionId: m.sessionId, requestId, allow, answer: answers && Object.values(answers)[0] }),
+      m.raise === true,
+      true,
+    );
+    return null;
+  }
+  // Nobody of its own is connected here: what it follows, it follows there.
+  return handleRequest({ send: () => undefined, attached: new Set(), boards: new Set() }, m as unknown as Request);
+}
+
 function handleRequest(client: Client, req: Request): unknown | Promise<unknown> {
+  if ('sessionId' in req && held.has(req.sessionId)) {
+    if (!ANSWERED_HERE.has(req.op)) return passOn(client, req as Request & { sessionId: string });
+    if (req.op === 'forkSession') boards.forget(req.sessionId);
+  }
+  if (FOR_EVERY_CHAT.has(req.op)) held.tell({ ...req });
+  if ((req.op as string) === 'handover') {
+    if (!client.local || !handOver) throw new Error('This server cannot hand over now');
+    const next = req as unknown as { pid: number; entry: string; version: string | null };
+    const ours = process.env.CLAUDE_PERSIST_VERSION ?? null;
+    if (!makesWay(ours, next.version)) throw new Error(`version ${ours} is serving, and ${next.version} is not newer`);
+    return handOver(client, next);
+  }
   switch (req.op) {
     case 'hello':
       return {
@@ -1493,6 +1741,7 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
         // then deleted the versioned extension directory this file — and the
         // bundled SDK, and its native `claude` binary — was loaded from.
         entry: process.argv[1] ?? '',
+        ...(handOver ? { handover: HANDOVER } : {}),
       } satisfies HelloResult;
     case 'listSessions':
       return registry.list().map((meta) => sessionInfo(meta.id));
@@ -1602,10 +1851,7 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
     }
     case 'attach': {
       const session = getSession(req.sessionId);
-      client.attached.add(req.sessionId);
-      let subs = subscribers.get(req.sessionId);
-      if (!subs) subscribers.set(req.sessionId, (subs = new Set()));
-      subs.add(client);
+      follow(client, req.sessionId);
       const limit = req.limit && req.limit > 0 ? req.limit : DEFAULT_REPLAY_LIMIT;
       // eventsSince keeps the newest `limit` itself, so a huge transcript is
       // never materialized just to throw most of it away.
@@ -1912,15 +2158,21 @@ function openClient(send: (message: ServerMessage) => void): Client {
 /** Forget a connection and everything it was subscribed to. */
 function closeClient(client: Client): void {
   clients.delete(client);
+  sockets.delete(client);
   feedSubscribers.delete(client);
   macBridge.leave(client);
   for (const sessionId of client.attached) subscribers.get(sessionId)?.delete(client);
 }
 
+/** The editors' connections, to end them when a newer daemon takes over. */
+const sockets = new Map<Client, net.Socket>();
+
 function onConnection(socket: net.Socket): void {
   const client = openClient((message) => {
     if (!socket.destroyed) socket.write(`${JSON.stringify(message)}\n`);
   });
+  client.local = true;
+  sockets.set(client, socket);
 
   let buffer = '';
   socket.on('data', (chunk) => {
@@ -1971,6 +2223,47 @@ const SOCKET_WATCH_MS = 5000;
 /** Set once teardown begins, so the socket watcher stops second-guessing it. */
 let shuttingDown = false;
 
+const holderFiles = (): string[] => {
+  try {
+    return fs.readdirSync(heldDir).filter((f) => f.endsWith('.sock') && !f.endsWith('.http.sock'));
+  } catch {
+    return [];
+  }
+};
+
+/** The gateway's port is let go of a moment after the daemon before this one says so. */
+async function whenFree<T>(listen: () => Promise<T>): Promise<T> {
+  for (let left = takenOver ? 50 : 0; ; left--) {
+    try {
+      return await listen();
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EADDRINUSE' || left <= 0) throw err;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+}
+
+/**
+ * Tool calls of an engine that started under an older version: it still knows
+ * them by the gateway's address, and only its own daemon can answer.
+ */
+function toHolder(req: http.IncomingMessage, res: http.ServerResponse, url: string): boolean {
+  const id = /^\/mcp\/(?:taskboard|mac)\/([^/]+)$/.exec(url)?.[1];
+  const target = id && held.httpSocket(decodeURIComponent(id));
+  if (!target || !isLoopbackRequest(req)) return false;
+  const onward = http.request({ socketPath: target, path: req.url, method: req.method, headers: req.headers }, (answer) => {
+    res.writeHead(answer.statusCode ?? 502, answer.headers);
+    answer.pipe(res);
+  });
+  onward.on('error', () => {
+    if (!res.headersSent) res.writeHead(502);
+    res.end();
+  });
+  res.on('close', () => onward.destroy());
+  req.pipe(onward);
+  return true;
+}
+
 async function start(): Promise<void> {
   if (!(await claimOwnership({ lockFile: lockPath, socketPath, log: logLine }))) {
     process.exit(0);
@@ -1990,6 +2283,8 @@ async function start(): Promise<void> {
   const servers: net.Server[] = [];
   /** Identifies the socket file we bound, so shutdown doesn't delete someone else's. */
   let boundIno: number | null = null;
+
+  let gateway: { close(): Promise<void> } | null = null;
 
   const onServerError = (err: Error): void => {
     // Previously unhandled: EADDRINUSE was swallowed by the uncaughtException
@@ -2020,6 +2315,9 @@ async function start(): Promise<void> {
       logLine(`daemon listening on ${socketPath} (pid ${process.pid})`);
     });
   };
+  if (takenOver?.mac) macBridge.takeOver(takenOver.mac);
+  // Before anyone is served: a chat held elsewhere must not be opened here.
+  await held.find();
   bind();
 
   // The phone's way in. See gateway.ts; off unless gateway.json asks for it.
@@ -2045,7 +2343,7 @@ async function start(): Promise<void> {
         // that most people run without it must never fail to start over it.
         import('./gateway.js')
           .then(({ startGateway }) =>
-            startGateway<Client>({
+            whenFree(() => startGateway<Client>({
               port: mobilePort,
               handlers: {
                 // Streamed text gathered a few times a second: on a phone each frame is
@@ -2080,16 +2378,18 @@ async function start(): Promise<void> {
               },
               log: logLine,
               http: (req, res, url) => {
+                if (toHolder(req, res, url)) return true;
                 if (req.method !== 'PUT' || !url.endsWith('/upload')) return false;
                 handleHttpUpload(req, res, (id) => registry.get(id) !== undefined, logLine);
                 return true;
               },
               boardMcp: (id) => (registry.get(id) ? boardAccess(id) : null),
               macMcp: (id) => (registry.get(id) ? macUse(id) : null),
-            }),
+            })),
           )
           .then((gw) => {
             boardMcpPort = gw.port;
+            gateway = gw;
           })
           .catch((err: unknown) => {
             // A taken port must not take the daemon with it: the editor does not
@@ -2148,6 +2448,7 @@ async function start(): Promise<void> {
   // because nothing would otherwise touch them until the user came back — which
   // is precisely the waiting-around this feature exists to remove.
   for (const sessionId of pendingTurnSessionIds()) {
+    if (held.has(sessionId) || sessions.get(sessionId)?.retryAt) continue; // finished elsewhere, or taken up when it moved here
     if (!registry.get(sessionId)) {
       try {
         fs.unlinkSync(pendingTurnPath(sessionId));
@@ -2192,6 +2493,96 @@ async function start(): Promise<void> {
   const codexTimer = setInterval(() => void readAllCodexUsage(true), CODEX_STATUS_TTL_MS);
   codexTimer.unref();
 
+  // Copies of versions nothing runs from any more. Not when some older one could not be reached.
+  if (fs.existsSync(versionsDir) && held.dirs.length === holderFiles().length) {
+    const gone = cleanVersions(versionsDir, [process.argv[1] ?? '', ...held.dirs]);
+    if (gone.length) logLine(`removed old versions: ${gone.join(', ')}`);
+  }
+
+  handOver = async function giveWay(asker, next) {
+    handOver = null; // once
+    const file = path.join(heldDir, `${process.pid}.sock`);
+    const respawnFrom = [next.entry, process.argv[1] ?? ''];
+    const hold = new Holding({
+      ids: () => [...sessions.keys()],
+      state: heldState,
+      movable: (id) => sessions.get(id)?.movable ?? true,
+      async close(id) {
+        await Promise.race([sessions.get(id)?.dispose(), new Promise((r) => setTimeout(r, 10_000))]);
+        sessions.delete(id);
+      },
+      handle: handleHeld,
+      empty() {
+        logLine('every chat has moved to the new version; leaving');
+        finishHolding();
+      },
+      respawn(attempt) {
+        // The new one, then this one: chats must have a server, whichever it is.
+        const entry = respawnFrom[attempt % 2];
+        if (!entry || !fs.existsSync(entry)) return;
+        const version = attempt % 2 ? process.env.CLAUDE_PERSIST_VERSION : next.version;
+        logLine(`nobody is serving; starting ${entry}`);
+        spawn(process.execPath, [entry], { detached: true, stdio: 'ignore', env: { ...process.env, ...(version ? { CLAUDE_PERSIST_VERSION: version } : {}) } }).on('error', (err) => logLine(String(err))).unref();
+      },
+      log: logLine,
+    });
+    let heldServer: net.Server;
+    let heldHttp: http.Server;
+    const finishHolding = (): void => {
+      heldServer.close();
+      heldHttp.close();
+      for (const f of [file, httpSocketOf(file)]) fs.rmSync(f, { force: true });
+      setTimeout(() => process.exit(0), 200);
+    };
+    try {
+      heldServer = await serveWire(file, (socket) => hold.accept(socket));
+      heldHttp = http.createServer((req, res) => {
+        const url = (req.url ?? '/').split('?')[0];
+        const max = 1024 * 1024 * 32;
+        const here = (id: string): boolean => sessions.has(id);
+        if (handleMacMcpRequest(req, res, url, (id) => (here(id) ? macUse(id) : null), max)) return;
+        if (handleBoardMcpRequest(req, res, url, (id) => (here(id) ? boardAccess(id) : null), max)) return;
+        res.writeHead(404).end();
+      });
+      await new Promise<void>((resolve, reject) => {
+        fs.rmSync(httpSocketOf(file), { force: true });
+        heldHttp.once('error', reject);
+        heldHttp.listen(httpSocketOf(file), resolve);
+      });
+      fs.chmodSync(httpSocketOf(file), 0o600);
+    } catch (err) {
+      hold.stop();
+      handOver = giveWay; // still the one serving
+      throw err;
+    }
+
+    // From here on in one go: nothing may come between this daemon and the next.
+    clearInterval(socketWatch);
+    boundIno = null;
+    registry.save();
+    registry.handedOver = () => hold.changed();
+    for (const store of [accountUsage, geminiUsage, codexUsage]) store.handedOver = true;
+    hands = null;
+    codexLogins.cancelAll();
+    const mac = macBridge.handOver((sessionId, tool, args, signal) => hold.mac(sessionId, tool, args, signal));
+    held.close();
+    for (const [id, session] of [...sessions]) {
+      if (session.open) continue;
+      sessions.delete(id);
+      void session.dispose();
+    }
+    holding = hold;
+    // Whoever looks for a daemon now finds it starting, not missing.
+    fs.writeFileSync(`${lockPath}.next`, lockText(next.pid));
+    fs.renameSync(`${lockPath}.next`, lockPath);
+    for (const server of servers) server.close();
+    if (socketIsFile) fs.rmSync(socketPath, { force: true });
+    void gateway?.close();
+    for (const [client, socket] of [...sockets]) if (client !== asker) socket.destroy();
+    logLine(`handing over to version ${next.version ?? 'unknown'} (pid ${next.pid}); ${sessions.size} chat(s) stay here until they are done`);
+    return { mac };
+  };
+
   let finished = false;
   const finish = (): void => {
     if (finished) return;
@@ -2231,6 +2622,7 @@ async function start(): Promise<void> {
     if (parked) logLine(`queued ${parked} in-flight turn(s) to continue after restart`);
     // Give SDK teardown a bounded moment: exiting immediately after dispose()
     // skipped it entirely and orphaned `claude` children on every kill cycle.
+    for (const f of [`${process.pid}.sock`, `${process.pid}.http.sock`]) fs.rmSync(path.join(heldDir, f), { force: true });
     void Promise.allSettled([...sessions.values()].map((s) => s.dispose())).then(finish);
     setTimeout(finish, SHUTDOWN_GRACE_MS).unref();
   };

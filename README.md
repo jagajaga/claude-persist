@@ -131,7 +131,7 @@ with `pkill -f 'claude-persist.*daemon/dist/main.js'`, and delete
 ```bash
 npm install
 npm run build          # tsc for shared, daemon and extension
-npm test               # 887 daemon + 368 extension tests
+npm test               # 921 daemon + 371 extension tests
 ./scripts/package.sh   # -> claude-persist-<version>.vsix, no bundled runtime
 ```
 
@@ -175,10 +175,24 @@ main that touches code, and a separate daily job bumps the Agent SDK.
 The daemon starts itself, detached from VS Code, and replaces itself when the
 extension updates. Nothing needs to be installed or supervised.
 
-An upgrade that only changes the daemon's build waits until no session is
-running before swapping, so a turn in progress is not thrown away for it; one
-that changes the wire protocol cannot wait, since nothing could talk to the old
-daemon in the meantime.
+**Updating does not interrupt anything.** The new daemon starts beside the old
+one and takes over the socket and the phone gateway at once: windows and phones
+reconnect, in under a second. A chat that is working stays with the old daemon
+until its turn, agents and background commands are done, and is followed and
+controlled through the new one meanwhile. Then it moves, and the old daemon
+leaves with the last of them. Should either one crash on the way, the other
+carries on.
+
+A window that loads a newer extension does this by itself. Without a window:
+
+```bash
+node <extensions folder>/jaga.claude-persist-vscode-<version>*/daemon/dist/launch.js
+```
+
+Each version runs from its own copy in `~/.claude-persist/versions/` (hard links
+where possible), because VS Code deletes the old extension folder. On Windows,
+and from a version older than this feature, an update waits until no session is
+running and restarts the daemon, as before.
 
 - **Logs:** `~/.claude-persist/daemon.log`
 - **State:** `~/.claude-persist/` — sessions, uploads, the session registry,

@@ -98,6 +98,11 @@ export class Talks {
     return change;
   }
 
+  /** Read again when next asked for: another version of the daemon has been writing it. */
+  forget(sessionId: string): void {
+    this.held.delete(sessionId);
+  }
+
   remove(sessionId: string): void {
     this.held.delete(sessionId);
     fs.rmSync(this.fileFor(sessionId), { force: true });

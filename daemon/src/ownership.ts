@@ -13,10 +13,11 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import { PROTOCOL_VERSION } from '@claude-persist/shared';
-import { acquireLock, holderIsIdentified, readLockHolder } from './lock.js';
+import { acquireLock, holderIsIdentified, holderIsRunning, readLockHolder } from './lock.js';
 
 const DEFAULT_PROBE_MS = 2000;
 const DEFAULT_GRACE_MS = 2000;
+const DEFAULT_PATIENCE_MS = 5000;
 
 /**
  * Is a daemon actually answering on this socket?
@@ -56,6 +57,8 @@ export interface ClaimOptions {
   /** How long to let a displaced owner release the lock itself before forcing it. */
   graceMs?: number;
   probeMs?: number;
+  /** How long a live holder that does not serve yet is given to start. */
+  patienceMs?: number;
   log?: (message: string) => void;
 }
 
@@ -75,7 +78,15 @@ export async function claimOwnership(opts: ClaimOptions): Promise<boolean> {
 
   const holder = readLockHolder(lockFile);
   const owner = holder?.pid ?? 0;
-  if (await socketServing(socketPath, probeMs)) {
+  // It may be starting, or taking over from an older one: a moment without a
+  // socket is not a dead daemon, and stopping it then would undo the update.
+  let serving = await socketServing(socketPath, probeMs);
+  const until = Date.now() + (opts.patienceMs ?? DEFAULT_PATIENCE_MS);
+  while (!serving && holderIsRunning(holder) && readLockHolder(lockFile)?.pid === owner && Date.now() < until) {
+    await new Promise((r) => setTimeout(r, 250));
+    serving = await socketServing(socketPath, probeMs);
+  }
+  if (serving) {
     log(`daemon already running (pid ${owner || 'unknown'}) and serving, exiting`);
     return false;
   }

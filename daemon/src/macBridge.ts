@@ -13,6 +13,15 @@
  */
 import { randomUUID } from 'node:crypto';
 
+/** One tool call from a chat, wherever the Mac is connected. */
+type MacUse = (sessionId: string, tool: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<MacResult>;
+
+/** What is open on the Mac, for a newer daemon to carry on with. */
+export interface MacOpen {
+  macs: MacInfo[];
+  calls: Array<{ push: Extract<MacPush, { kind: 'mac_call' }>; run: string; state: MacCallState; output: string; result?: MacResult; settledAt?: number }>;
+}
+
 export type MacCallState = 'sent' | 'asking' | 'running' | 'done';
 
 export interface MacResult {
@@ -74,6 +83,9 @@ export class MacBridge<C extends object> {
   private readonly calls = new Map<string, Call>();
   private readonly answerMs: number;
   private readonly graceMs: number;
+
+  /** The newer daemon's bridge, once the Mac talks to that one. */
+  private successor: MacUse | null = null;
 
   constructor(private readonly opts: MacBridgeOptions<C>) {
     this.answerMs = opts.answerMs ?? ANSWER_MS;
@@ -139,6 +151,7 @@ export class MacBridge<C extends object> {
 
   /** One tool call from a chat. */
   async use(sessionId: string, tool: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<MacResult> {
+    if (this.successor) return this.successor(sessionId, tool, args, signal);
     this.forget();
     if (tool === 'wait' || tool === 'stop') {
       const call = this.calls.get(String(args.id));
@@ -156,6 +169,29 @@ export class MacBridge<C extends object> {
     this.opts.log?.(`mac call ${id} ${tool} from ${sessionId}`);
     this.opts.send(mac.client, push);
     return this.answer(call, this.answerMs, signal, true);
+  }
+
+  /** The Mac goes over to a newer daemon: calls under way are waited for there. */
+  handOver(successor: MacUse): MacOpen {
+    this.successor = successor;
+    const open: MacOpen = {
+      macs: [...this.macs.values()].map((m) => m.info),
+      calls: [...this.calls.values()].map((c) => ({ push: c.push, run: c.run, state: c.state, output: c.output, ...(c.result ? { result: c.result, settledAt: c.settledAt } : {}) })),
+    };
+    for (const mac of this.macs.values()) clearTimeout(mac.gone);
+    this.macs.clear();
+    for (const call of this.calls.values()) for (const wake of [...call.waiters]) wake();
+    return open;
+  }
+
+  /** Carries on for the daemon before this one, as if the Mac had only dropped off for a moment. */
+  takeOver(open: MacOpen): void {
+    for (const c of open.calls) this.calls.set(c.push.callId, { ...c, id: c.push.callId, sessionId: c.push.sessionId, waiters: new Set() });
+    for (const info of open.macs) {
+      const mac: Mac<C> = { info, client: {} as C };
+      this.macs.set(info.run, mac);
+      this.leave(mac.client!);
+    }
   }
 
   private owned(client: C, callId: string): Call | undefined {
@@ -201,6 +237,8 @@ export class MacBridge<C extends object> {
         else signal?.addEventListener('abort', stopped);
       });
     }
+    // Handed over while this waited: the answer comes there now.
+    if (this.successor && !call.result) return this.successor(call.sessionId, 'wait', { id: call.id }, signal);
     if (call.result) {
       this.calls.delete(call.id);
       return call.result;

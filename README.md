@@ -66,8 +66,16 @@ Every chat event is sequence-numbered and appended to
 `~/.claude-persist/sessions/<id>.jsonl`, rotated into `<id>.jsonl.<n>` archives
 as it grows. A client attaches with the last sequence number it saw and gets a
 replay of what it missed — turns that finished, and permission prompts still
-waiting, while nobody was connected. A turn interrupted by a restart or a rate
-limit is written to `<id>.pending.json` and re-armed when the daemon comes back.
+waiting, while nobody was connected. A turn interrupted by a rate limit, or by
+the machine restarting, is written to `<id>.pending.json` and re-armed when the
+daemon comes back.
+
+Claude Code, Codex and Antigravity do not run under the daemon itself but under
+a small process beside it, the keeper (`daemon/src/keeper.ts`), which passes
+their lines to whichever daemon is there and holds them while none is. So a turn
+goes on when the daemon is updated, restarted or crashes: the next one is given
+where the chat stood, what was said since, and the questions still open. A
+command asked of your Mac is never run a second time that way.
 
 Only one daemon may run per user. It takes a pid lock, verifies that whoever
 holds it is actually serving, and takes over if not. It also watches its own
@@ -117,13 +125,13 @@ is queried rather than hardcoded. `claudePersist.extraModels` adds ids the list
 does not include.
 
 **Do sessions survive a server reboot?** The conversation does: it is on disk in
-`~/.claude-persist/sessions/`. A turn that was mid-flight is re-sent when the
+`~/.claude-persist/sessions/`. A turn that was mid-flight is continued when the
 daemon comes back. The daemon itself starts again with the first window that
 asks for it, or at boot if you install the systemd unit below.
 
 **How do I stop it?** Uninstalling the extension leaves the daemon running until
 the machine restarts, because it is deliberately not a child of VS Code. Stop it
-with `pkill -f 'claude-persist.*daemon/dist/main.js'`, and delete
+with `pkill -f 'claude-persist.*daemon/dist/(main|keeper).js'`, and delete
 `~/.claude-persist/` to remove the conversations.
 
 ## Build from source
@@ -131,7 +139,7 @@ with `pkill -f 'claude-persist.*daemon/dist/main.js'`, and delete
 ```bash
 npm install
 npm run build          # tsc for shared, daemon and extension
-npm test               # 921 daemon + 371 extension tests
+npm test               # 945 daemon + 371 extension tests
 ./scripts/package.sh   # -> claude-persist-<version>.vsix, no bundled runtime
 ```
 
@@ -177,11 +185,16 @@ extension updates. Nothing needs to be installed or supervised.
 
 **Updating does not interrupt anything.** The new daemon starts beside the old
 one and takes over the socket and the phone gateway at once: windows and phones
-reconnect, in under a second. A chat that is working stays with the old daemon
-until its turn, agents and background commands are done, and is followed and
-controlled through the new one meanwhile. Then it moves, and the old daemon
-leaves with the last of them. Should either one crash on the way, the other
-carries on.
+reconnect, in under a second. Chats move with it in the middle of whatever they
+are doing, with their agents, background commands and open questions, and the
+old daemon leaves. Only a chat waiting for your Mac stays with the old one until
+the Mac has answered, and is followed through the new one meanwhile.
+
+The same holds for stopping the daemon and starting it again, and for a crash.
+Left with no daemon for an hour, the engines are ended. A chat that has gone
+quiet after a move starts the new version's Claude Code with its next message.
+`CLAUDE_PERSIST_KEEPER=0` in the daemon's environment turns all this off: a chat
+at work then moves when it is done, and a restart interrupts it.
 
 A window that loads a newer extension does this by itself. Without a window:
 
@@ -191,8 +204,8 @@ node <extensions folder>/jaga.claude-persist-vscode-<version>*/daemon/dist/launc
 
 Each version runs from its own copy in `~/.claude-persist/versions/` (hard links
 where possible), because VS Code deletes the old extension folder. On Windows,
-and from a version older than this feature, an update waits until no session is
-running and restarts the daemon, as before.
+and from a version before 1.0.197, an update waits until no session is running
+and restarts the daemon. A turn started by 1.0.197 is finished there first.
 
 - **Logs:** `~/.claude-persist/daemon.log`
 - **State:** `~/.claude-persist/` — sessions, uploads, the session registry,
@@ -342,6 +355,8 @@ Description=claude-persist session daemon
 [Service]
 ExecStart=/usr/bin/node /path/to/claude-persist/daemon/dist/main.js
 Restart=on-failure
+# Only the daemon: the keeper and the turns in it go on without it.
+KillMode=process
 [Install]
 WantedBy=default.target
 ```

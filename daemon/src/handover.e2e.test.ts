@@ -39,12 +39,16 @@ const running = (pid: number): boolean => {
   }
 };
 
-async function machine() {
+async function machine(env: NodeJS.ProcessEnv = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cp-live-'));
   const work = path.join(home, 'work');
   fs.mkdirSync(work);
   const bin = path.join(home, 'codex');
   fs.writeFileSync(bin, `#!/bin/sh\nFAKE_CODEX_WORK=${work} exec ${process.execPath} ${path.join(here, '..', 'fixtures', 'fake-codex.mjs')} "$@"\n`, { mode: 0o755 });
+  // Claude Code is found on PATH, Antigravity by its setting.
+  for (const kind of ['claude', 'agy']) {
+    fs.writeFileSync(path.join(home, kind), `#!/bin/sh\nENGINE_WORK=${work} exec ${process.execPath} ${path.join(here, '..', 'fixtures', 'working-engine.mjs')} ${kind} "$@"\n`, { mode: 0o755 });
+  }
   const port = await new Promise<number>((resolve) => {
     const s = net.createServer().listen(0, '127.0.0.1', () => {
       const p = (s.address() as net.AddressInfo).port;
@@ -54,6 +58,14 @@ async function machine() {
   const pids: number[] = [];
   undo.push(async () => {
     for (const p of pids) if (running(p)) process.kill(p, 'SIGKILL');
+    // The keeper and the engines, which outlive them.
+    for (const p of fs.readdirSync('/proc').filter((n) => /^\d+$/.test(n)).map(Number)) {
+      try {
+        if (fs.readFileSync(`/proc/${p}/environ`, 'utf8').includes(`HOME=${home}\0`)) process.kill(p, 'SIGKILL');
+      } catch {
+        // gone, or not ours
+      }
+    }
     await sleep(200);
     fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
   });
@@ -66,7 +78,7 @@ async function machine() {
   };
   const start = (version: string, takeover: boolean): ChildProcess => {
     const child = spawn(process.execPath, [path.join(here, 'main.js')], {
-      env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude'), CLAUDE_PERSIST_GATEWAY_PORT: String(port), CLAUDE_PERSIST_CODEX: bin, CLAUDE_PERSIST_VERSION: version, ...(takeover ? { CLAUDE_PERSIST_TAKEOVER: '1' } : {}) },
+      env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude'), CLAUDE_PERSIST_GATEWAY_PORT: String(port), CLAUDE_PERSIST_CODEX: bin, CLAUDE_PERSIST_AGY: path.join(home, 'agy'), PATH: `${home}:${process.env.PATH ?? ''}`, CLAUDE_PERSIST_VERSION: version, ...env, ...(takeover ? { CLAUDE_PERSIST_TAKEOVER: '1' } : {}) },
       stdio: 'ignore',
     });
     pids.push(child.pid!);
@@ -130,7 +142,7 @@ async function machine() {
 const ticks = (got: Msg[], chat: string): number[] =>
   got.filter((m) => m.kind === 'delta' && m.sessionId === chat).flatMap((m) => [...String(m.text).matchAll(/tick(\d+)/g)].map((x) => Number(x[1])));
 
-test('an update during a turn: it goes on, is followed as before, and the chat moves when it is done', { timeout: 90_000 }, async () => {
+test('an update during a turn: it goes on, is followed as before, and the chat moves when it is done', { timeout: 150_000 }, async () => {
   const m = await machine();
   const old = m.start('1.0.1', false);
   const phone = m.phone();
@@ -219,8 +231,8 @@ test('an update during a turn: it goes on, is followed as before, and the chat m
   assert.ok(!/uncaught|unhandled/.test(m.log()), m.log());
 });
 
-test('two updates in a row, and an older version that crashes: its turn is taken up again', { timeout: 60_000 }, async () => {
-  const m = await machine();
+test('two updates in a row, and an older version that crashes: its turn is taken up again', { timeout: 150_000 }, async () => {
+  const m = await machine({ CLAUDE_PERSIST_KEEPER: '0' });
   const first = m.start('1.0.1', false);
   const phone = m.phone();
   const a = (await phone.call<SessionInfo>('createSession', { cwd: m.work, title: 'a', engine: 'codex' })).id;
@@ -246,8 +258,8 @@ test('two updates in a row, and an older version that crashes: its turn is taken
   assert.ok(running(third.pid!));
 });
 
-test('the new version dies while the old one still works: it is started again, and nothing stops', { timeout: 60_000 }, async () => {
-  const m = await machine();
+test('the new version dies while the old one still works: it is started again, and nothing stops', { timeout: 150_000 }, async () => {
+  const m = await machine({ CLAUDE_PERSIST_KEEPER: '0' });
   const old = m.start('1.0.1', false);
   const phone = m.phone();
   const id = (await phone.call<SessionInfo>('createSession', { cwd: m.work, title: 'a', engine: 'codex' })).id;
@@ -283,9 +295,127 @@ test('a version that cannot hand over, or none at all, is simply started or left
   await until('all but one giving way', () => [next!, ...more].filter((c) => running(c.pid!)).length === 1 && !running(only.pid!));
   assert.equal(m.log().split('handing over to').length - 1, 1, m.log());
   const again = m.start('1.0.2', true);
-  await until('one more giving way', () => !running(again.pid!));
+  await until('one more giving way', () => !running(again.pid!)).catch((e: Error) => { throw new Error(`${e.message}; started ${[only, late, next!, ...more, again].map((c) => `${c.pid}${running(c.pid!) ? ' (runs)' : ''}`).join(', ')}\n${m.log()}`); });
   assert.equal(m.log().split('handing over to').length - 1, 1);
   await assert.rejects(phone.call('handover', { pid: process.pid, entry: '', version: null }), /cannot hand over/, 'not for a phone to ask');
+});
+
+type Engine = 'claude' | 'codex' | 'gemini';
+/** What the server goes through under a turn: when it is over, `m.serving` is another daemon. */
+const under: Record<string, (m: Awaited<ReturnType<typeof machine>>, old: ChildProcess) => ChildProcess> = {
+  update: (m) => m.start('1.0.2', true),
+  restart: (m, old) => {
+    old.kill('SIGTERM');
+    old.once('exit', () => (after_ = m.start('1.0.1', false)));
+    return old;
+  },
+  crash: (m, old) => {
+    old.once('exit', () => (after_ = m.start('1.0.1', false)));
+    old.kill('SIGKILL');
+    return old;
+  },
+};
+let after_: ChildProcess | null = null;
+
+for (const engine of ['claude', 'codex', 'gemini'] as Engine[]) {
+  for (const what of Object.keys(under)) {
+    test(`${what} in the middle of a ${engine} turn: the turn goes on in the new server, with its open question`, { timeout: 150_000 }, async () => {
+      after_ = null;
+      const m = await machine();
+      const old = m.start('1.0.1', false);
+      const phone = m.phone();
+      const id = (await phone.call<SessionInfo>('createSession', { cwd: m.work, title: 'a', engine })).id;
+      await phone.call('attach', { sessionId: id, sinceSeq: 0 });
+      await phone.call('sendMessage', { sessionId: id, text: 'one' });
+      await until('ticks', () => ticks(phone.got, id).length > 3);
+      fs.writeFileSync(path.join(m.work, 'ask'), 'x');
+      const card = (await until('the question', () => m.events(id).find((e) => e.event.type === 'permission_request'))).event as { requestId: string };
+      if (engine === 'claude') {
+        fs.writeFileSync(path.join(m.work, 'fork'), '');
+        await until('a subagent', () => phone.got.some((g) => g.kind === 'agents' && (g.agents as unknown[]).length === 1));
+      }
+      await sleep(300);
+
+      const started = under[what]!(m, old);
+      const next = await until('the next daemon', () => after_ ?? (what === 'update' ? started : null));
+      await until('it serving', async () => (await m.pidServing(phone).catch(() => 0)) === next.pid);
+      await until('the old one gone, long before the turn is', () => !running(old.pid!), 5_000);
+
+      const info = (await phone.call<SessionInfo[]>('listSessions')).find((s) => s.id === id)!;
+      assert.equal(info.status, 'running', m.log() + JSON.stringify(info));
+      const from = phone.got.length;
+      await phone.call('attach', { sessionId: id, sinceSeq: 0 });
+      if (engine === 'claude') {
+        await until('the subagent in the new server', () => phone.got.slice(from).some((g) => g.kind === 'agents' && (g.agents as Array<{ description: string }>)[0]?.description === 'Look around'));
+        fs.writeFileSync(path.join(m.work, 'forked'), '');
+        await until('its end', () => phone.got.slice(from).some((g) => g.kind === 'agents' && (g.agents as unknown[]).length === 0));
+      }
+      const seen = await until('ticks from the new server', () => {
+        const t = ticks(phone.got.slice(from), id);
+        return t.length > 5 && t;
+      });
+      assert.deepEqual(seen, seen.map((_, i) => seen[0]! + i), 'none lost or repeated');
+
+      // The question is the one already in the chat, and its answer reaches the turn.
+      assert.equal(m.events(id).filter((e) => e.event.type === 'permission_request').length, 1, 'not asked twice');
+      await phone.call('permission', { sessionId: id, requestId: card.requestId, allow: true });
+      assert.equal(await until('the answer', () => fs.existsSync(path.join(m.work, 'answered')) && fs.readFileSync(path.join(m.work, 'answered'), 'utf8')), 'allow');
+
+      m.finish('one');
+      await until('the end of the turn', () => m.events(id).some((e) => e.event.type === 'result'));
+      const events = m.events(id);
+      assert.deepEqual(events.map((e) => e.seq), events.map((_, i) => i));
+      const count = (type: string): number => events.filter((e) => e.event.type === type).length;
+      assert.deepEqual([count('user_message'), count('tool_use'), count('tool_result'), count('permission_resolved'), count('result')], [1, 1, 1, 1, 1], JSON.stringify(events.map((e) => e.event.type)));
+      assert.ok(!JSON.stringify(events).includes('restart'), 'nothing says it was cut off');
+      assert.equal(m.turns().length, 1, 'the turn ran once');
+      const said = events.filter((e) => e.event.type === 'assistant_text').map((e) => (e.event as { text: string }).text).join('');
+      assert.match(said, /Done with one\.$/);
+      if (engine === 'gemini') assert.deepEqual([...said.matchAll(/tick(\d+)/g)].map((x) => Number(x[1])).slice(0, 10), [...Array(10).keys()], 'the text has its beginning');
+
+      // And the next message.
+      await phone.call('sendMessage', { sessionId: id, text: 'two' });
+      m.finish('two');
+      await until('another turn', () => m.events(id).filter((e) => e.event.type === 'result').length === 2);
+      if (what === 'update') {
+        // Quiet now: the old engine makes way, and the chat goes on in a new one.
+        const enginePid = (): number[] => m.turns().map((t) => Number(t.split(' ')[0]));
+        const oldEngine = enginePid().at(-1)!;
+        await until('the old engine gone', () => !running(oldEngine), 75_000).catch((e: Error) => { throw new Error(`${e.message}\n${m.log()}`); });
+        await phone.call('sendMessage', { sessionId: id, text: 'three' });
+        m.finish('three');
+        await until('a turn of the new engine', () => m.events(id).filter((e) => e.event.type === 'result').length === 3);
+        assert.ok(enginePid().at(-1) !== oldEngine);
+      }
+      assert.ok(!/uncaught|unhandled|could not go on/.test(m.log()), m.log());
+    });
+  }
+}
+
+test('the machine restarts in the middle of a turn: engines gone, it is carried on as before', { timeout: 60_000 }, async () => {
+  const m = await machine();
+  const old = m.start('1.0.1', false);
+  const phone = m.phone();
+  const [busy, idle] = await Promise.all(['a', 'b'].map(async (title) => (await phone.call<SessionInfo>('createSession', { cwd: m.work, title, engine: 'claude' })).id)) as [string, string];
+  await phone.call('sendMessage', { sessionId: idle, text: 'short' });
+  m.finish('short');
+  await until('the short turn', () => m.events(idle).some((e) => e.event.type === 'result'));
+  await phone.call('sendMessage', { sessionId: busy, text: 'one' });
+  await until('working', () => m.turns().length === 2);
+  await sleep(300);
+  old.kill('SIGTERM');
+  await until('it gone', () => !running(old.pid!));
+  const keeper = Number(/keeper started \(pid (\d+)\)/.exec(m.log())![1]);
+  process.kill(keeper, 'SIGKILL');
+  const engine = Number(m.turns()[1]!.split(' ')[0]);
+  await until('the engine gone with it', () => !running(engine));
+
+  m.start('1.0.1', false);
+  await until('it saying so', () => JSON.stringify(m.events(busy)).includes('restarted mid-turn'), 10_000);
+  await sleep(500);
+  assert.equal((await phone.call<SessionInfo[]>('listSessions')).find((s) => s.id === busy)?.status, 'running');
+  assert.ok(fs.existsSync(path.join(m.home, '.claude-persist', 'sessions', `${busy}.pending.json`)), 'it is to be sent again');
+  assert.ok(!JSON.stringify(m.events(idle)).includes('restarted'), 'nothing was under way there');
 });
 
 test('a version gives way only to a newer one', () => {

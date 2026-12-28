@@ -194,6 +194,18 @@ async function runTurn(threadId, turnId, input, cwd) {
     const servers = threads.get(threadId)?.servers ?? {};
     while (!interrupted && !fs.existsSync(path.join(dir, `finish-${said}`))) {
       notify('item/agentMessage/delta', { threadId, turnId, itemId: msgId, delta: `tick${ticks++} ` });
+      // `ask` there: it asks to run `touch <its content>`, and writes the answer to `answered`.
+      const asked = path.join(dir, 'ask');
+      if (fs.existsSync(asked)) {
+        const command = `touch ${fs.readFileSync(asked, 'utf8').trim()}`;
+        fs.unlinkSync(asked);
+        const item = { type: 'commandExecution', id: uuid(), command, cwd, source: 'agent', status: 'inProgress', commandActions: [{ type: 'unknown', command }], aggregatedOutput: null, exitCode: null, durationMs: null };
+        started(threadId, turnId, item);
+        void ask('item/commandExecution/requestApproval', { kind: 'command', threadId, turnId, itemId: item.id, command, cwd, commandActions: item.commandActions }).then((a) => {
+          fs.writeFileSync(path.join(dir, 'answered'), a?.decision === 'accept' ? 'allow' : 'deny');
+          completed(threadId, turnId, { ...item, status: 'completed', aggregatedOutput: 'ok', exitCode: 0 });
+        });
+      }
       for (const name of Object.keys(servers)) {
         const file = path.join(dir, `call-${name}.json`);
         if (!fs.existsSync(file)) continue;

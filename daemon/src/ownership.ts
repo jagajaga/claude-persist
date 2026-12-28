@@ -13,7 +13,7 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import { PROTOCOL_VERSION } from '@claude-persist/shared';
-import { acquireLock, holderIsIdentified, holderIsRunning, readLockHolder } from './lock.js';
+import { acquireLock, holderIsIdentified, readLockHolder, type LockHolder } from './lock.js';
 
 const DEFAULT_PROBE_MS = 2000;
 const DEFAULT_GRACE_MS = 2000;
@@ -74,21 +74,23 @@ export async function claimOwnership(opts: ClaimOptions): Promise<boolean> {
   const { lockFile, socketPath, pid = process.pid, graceMs = DEFAULT_GRACE_MS, probeMs } = opts;
   const log = opts.log ?? ((): void => undefined);
 
-  if (acquireLock(lockFile, pid)) return true;
-
-  const holder = readLockHolder(lockFile);
-  const owner = holder?.pid ?? 0;
-  // It may be starting, or taking over from an older one: a moment without a
-  // socket is not a dead daemon, and stopping it then would undo the update.
-  let serving = await socketServing(socketPath, probeMs);
-  const until = Date.now() + (opts.patienceMs ?? DEFAULT_PATIENCE_MS);
-  while (!serving && holderIsRunning(holder) && readLockHolder(lockFile)?.pid === owner && Date.now() < until) {
-    await new Promise((r) => setTimeout(r, 250));
-    serving = await socketServing(socketPath, probeMs);
-  }
-  if (serving) {
-    log(`daemon already running (pid ${owner || 'unknown'}) and serving, exiting`);
-    return false;
+  let holder: LockHolder | null = null;
+  let owner = 0;
+  // A holder may be starting, or taking over from an older one: a moment without
+  // a socket is not a dead daemon, and stopping it then would undo the update.
+  // Several may start at once, so whoever holds the lock by now is given its time.
+  for (let until = 0; ; await new Promise((r) => setTimeout(r, 250))) {
+    if (acquireLock(lockFile, pid)) return true;
+    holder = readLockHolder(lockFile);
+    if (holder && holder.pid !== owner) {
+      owner = holder.pid;
+      until = Date.now() + (opts.patienceMs ?? DEFAULT_PATIENCE_MS);
+    }
+    if (await socketServing(socketPath, probeMs)) {
+      log(`daemon already running (pid ${owner || 'unknown'}) and serving, exiting`);
+      return false;
+    }
+    if (owner && Date.now() >= until) break;
   }
 
   log(`lock held by pid ${owner || 'unknown'} but nothing is serving ${socketPath} — taking over`);

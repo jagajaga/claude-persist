@@ -1,6 +1,8 @@
 import fs from 'node:fs';
+import { ENGINE_STATE, fieldsOf, setFields, type EngineProcess, type EngineProcessOptions, type EngineRef } from './engines.js';
+import type { EngineStart } from './keeper.js';
 import { randomUUID } from 'node:crypto';
-import { query, type Options } from '@anthropic-ai/claude-agent-sdk';
+import { query, type Options, type SpawnedProcess, type SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import { LiveAgents, describeWork, taskRef } from './liveAgents.js';
 import type {
   Attachment,
@@ -165,6 +167,12 @@ export function resumeOptions(meta: Pick<SessionMeta, 'sdkSessionId' | 'forkPend
 }
 
 export interface SessionCallbacks {
+  /** Starts an engine so that it outlives this daemon (engines.ts); without it, engines are children of this process. */
+  startEngine?(what: Omit<EngineStart, 'id'>, opts?: EngineProcessOptions): EngineProcess;
+  /** Takes up an engine an earlier daemon left running. */
+  joinEngine?(ref: EngineRef, opts?: EngineProcessOptions): EngineProcess;
+  /** Something is under way for this chat that only this process can finish, such as a call to the owner's Mac. */
+  busyElsewhere?(sessionId: string): boolean;
   onEvent(sessionId: string, event: PersistedEvent): void;
   /** Each API call's token usage, subagents' too, as it arrives: for the token-flow meter. */
   onTokens?(sessionId: string, usage: Record<string, unknown>, messageId?: string): void;
@@ -444,6 +452,27 @@ function summarize(value: unknown, max = 2000): string {
 /** How long a Claude Code started for /mcp is given to finish connecting before the list is answered. */
 const MCP_SETTLE_MS = 6_000;
 
+/** What a chat has to know, besides what is on disk, to go on in another process. */
+const KEPT = [
+  'status', 'agents', 'boardCalls', 'hasLevelSignal', 'lastSdkActivityAt', 'lastTurnActivityAt', 'lastCallUsage', 'agentNames',
+  'mainTool', 'turnAt', 'consecutiveRetries', 'engineTitle', 'lostContext',
+] as const;
+
+/**
+ * A tool call Claude made of a daemon that ended before it answered. The board
+ * takes the same update twice; the owner's Mac must not run a command twice.
+ */
+export function askedAgain(line: Record<string, unknown>): Record<string, unknown> | undefined {
+  const request = line.request as { subtype?: string; server_name?: string; message?: { id?: unknown; method?: string } } | undefined;
+  if (request?.subtype !== 'mcp_message' || request.server_name !== MAC_SERVER || request.message?.method !== 'tools/call') return undefined;
+  const text = 'The server stopped while this was asked of the Mac. Whether it was done is unknown: check before doing it again.';
+  const mcp_response = { jsonrpc: '2.0', id: request.message.id, result: { content: [{ type: 'text', text }], isError: true } };
+  return { type: 'control_response', response: { subtype: 'success', request_id: line.request_id, response: { mcp_response } } };
+}
+
+/** Whether a question is the same one: what it asks. */
+const cardKey = (what: string, input: unknown): string => `${what} ${JSON.stringify(input)}`;
+
 export class DaemonSession {
   readonly meta: SessionMeta;
   status: SessionStatus = 'idle';
@@ -482,7 +511,7 @@ export class DaemonSession {
    */
   private hasLevelSignal = false;
   private agentTimer: NodeJS.Timeout | null = null;
-  private lastAgentSignature = '';
+  private lastAgentSignature: string | null = '';
   /** Last time the SDK said anything at all: background work still reporting keeps the chat `busy`. */
   private lastSdkActivityAt = 0;
   /**
@@ -509,10 +538,22 @@ export class DaemonSession {
       cancellable?: boolean;
       /** Asked by the server itself, which can ask again wherever the chat is open: holds up no move. */
       movable?: boolean;
+      /** What an engine asked, for knowing it when it is asked again. */
+      key?: string;
       settle: (allow: boolean, message?: string, answers?: Record<string, string>) => void;
     }
   >();
   private callbacks: SessionCallbacks;
+  /** Cards in the chat from before this process took it up, whose question the engine asks again: request ids by key. */
+  private readonly asked = new Map<string, string[]>();
+  /** Answers given to those before the engine asked again. */
+  private readonly early = new Map<string, [boolean, string | undefined, Record<string, string> | undefined]>();
+  /** Claude Code's process, when it can outlive this daemon. */
+  private claudeProcess: EngineProcess | null = null;
+  /** Messages handed to the Agent SDK for this process. */
+  private messagesIn = 0;
+  /** The engine was started by an earlier version of the daemon. */
+  private adopted = false;
   /**
    * A raw fd written synchronously, not a WriteStream: opening a stream is
    * asynchronous, so a rotation check running right after a write could
@@ -658,6 +699,124 @@ export class DaemonSession {
     this.activeCount++;
     this.callbacks.onEvent(this.meta.id, persisted);
     this.rotateIfNeeded();
+    this.engineProcess?.changed();
+  }
+
+  // ---------- going on in another process ----------------------------------
+
+  /** The running engine, when it can outlive this daemon. */
+  private get engineProcess(): EngineProcess | null {
+    return this.claudeProcess ?? this.codex?.kept ?? this.gemini?.kept ?? null;
+  }
+
+  /** The engine this chat runs on, by its id with the keeper. */
+  get engineId(): string | null {
+    return this.engineProcess?.ref.id ?? null;
+  }
+
+  /** This chat as it stands, for a daemon that takes up its engine; null while only this one can go on with it. */
+  private freeze(): Record<string, unknown> | null {
+    if (this.pending) return null;
+    const runner = this.claudeProcess ? {} : (this.codex?.freeze() ?? this.gemini?.freeze() ?? null);
+    if (!runner) return null;
+    const cards = [...this.pendingPermissions].flatMap(([requestId, p]) => (p.key ? [{ key: p.key, requestId }] : []));
+    // Asked before this process, and not asked again yet.
+    for (const [key, ids] of this.asked) for (const requestId of ids) cards.push({ key, requestId });
+    return { v: ENGINE_STATE, ...fieldsOf(this, KEPT), live: this.liveAgents.freeze(), cards, runner };
+  }
+
+  /**
+   * Can this chat go on in another daemon right now, turn and all? Not while
+   * the server itself is in the middle of something for it: a message not yet
+   * passed on, a question an engine did not ask, a call to the owner's Mac.
+   */
+  get portable(): boolean {
+    if (!this.engineProcess || this.callbacks.busyElsewhere?.(this.meta.id)) return false;
+    if (this.claudeProcess && this.claudeProcess.messagesIn !== this.messagesIn) return false;
+    if ([...this.pendingPermissions.values()].some((p) => !p.movable && !p.key)) return false;
+    return this.freeze() !== null;
+  }
+
+  /** Lets go of the running engine and closes the chat here. What the next daemon needs, or null when the engine was lost. */
+  async leave(): Promise<EngineRef | null> {
+    const process = this.engineProcess;
+    if (!process) return null;
+    const left = process.leave();
+    const active = this.activeQuery;
+    this.activeQuery = null;
+    this.claudeProcess = null;
+    this.codex?.letGo();
+    this.codex = null;
+    this.gemini?.letGo();
+    this.gemini = null;
+    const ref = await left;
+    try {
+      active?.close(); // only the SDK's own end of it now
+    } catch {
+      // closed already
+    }
+    await this.dispose();
+    return ref;
+  }
+
+  /** Goes on with an engine an earlier daemon left running. False when what was left cannot be read. */
+  join(ref: EngineRef): boolean {
+    const from = ref.state as Record<string, unknown> | null;
+    if (!this.callbacks.joinEngine || !from || from.v !== ENGINE_STATE || from.runner === undefined || ref.engine !== this.engine) return false;
+    if (this.engineProcess || this.pending) return false;
+    setFields(this, KEPT, from);
+    this.liveAgents.thaw(from.live as Record<string, unknown>);
+    for (const { key, requestId } of from.cards as Array<{ key: string; requestId: string }>) this.asked.set(key, [...(this.asked.get(key) ?? []), requestId]);
+    this.adopted = true;
+    const runner = from.runner as Record<string, unknown>;
+    if (this.engine === 'claude') this.ensureQuery(ref);
+    else {
+      const process = this.callbacks.joinEngine(ref);
+      process.snapshot = () => this.freeze();
+      if (this.engine === 'codex') {
+        this.codex = this.newCodex();
+        this.codex.thaw(runner, process);
+      } else {
+        this.gemini = new GeminiRunner(this.geminiHost(), this.callbacks.geminiCommand?.(this.meta.id) ?? { cmd: '', args: [] });
+        this.gemini.thaw(runner, process);
+      }
+    }
+    if (this.status === 'running') this.armStallWatchdog();
+    this.publishAgents();
+    this.callbacks.onActivity?.(this.meta.id);
+    return true;
+  }
+
+  /** An engine from before an update ends once its chat is quiet: the next message starts the new version's. */
+  renew(): void {
+    if (!this.adopted || !this.movable) return;
+    this.adopted = false;
+    this.callbacks.log(`session ${this.meta.id} is quiet: its next message starts the new version's ${LAUNCHER_NAMES[this.engine]}`);
+    this.disposeActiveQuery();
+    this.disposeGemini();
+    this.disposeCodex();
+  }
+
+  /** The card an engine's question is on: a new one, or the one already in the chat when it is asked again. */
+  private raise(key: string, event: (requestId: string) => ChatEvent, settle: { isQuestion: boolean; cancellable?: boolean; settle: (allow: boolean, message?: string, answers?: Record<string, string>) => void }): string {
+    const before = this.asked.get(key);
+    const requestId = before?.shift() ?? randomUUID();
+    if (before && before.length === 0) this.asked.delete(key);
+    this.pendingPermissions.set(requestId, { ...settle, key });
+    if (!before) this.appendEvent(event(requestId));
+    else this.engineProcess?.changed();
+    const answer = this.early.get(requestId);
+    // Once the caller has the card's id.
+    if (answer && this.early.delete(requestId)) queueMicrotask(() => this.resolvePermission(requestId, ...answer));
+    return requestId;
+  }
+
+  /** A turn ended: what was asked before this process took it up, and never again, is moot. */
+  private dropAsked(): void {
+    const left = [...this.asked.values()].flat();
+    this.asked.clear();
+    this.early.clear();
+    for (const requestId of left) this.appendEvent({ type: 'permission_resolved', requestId, allowed: false });
   }
 
   private setStatus(status: SessionStatus, detail?: string): void {
@@ -753,6 +912,7 @@ export class DaemonSession {
       parent_tool_use_id: null,
       session_id: this.meta.sdkSessionId ?? '',
     };
+    this.messagesIn++;
     this.input!.push(envelope);
     this.setStatus('running');
     this.armStallWatchdog();
@@ -942,6 +1102,20 @@ export class DaemonSession {
     if (this.status === 'running') this.setStatus('idle');
   }
 
+  /** How a runner starts its engine so that it outlives this daemon. */
+  private engineStarter(): Pick<GeminiHost, 'startEngine'> {
+    const start = this.callbacks.startEngine;
+    if (!start) return {};
+    return {
+      startEngine: ({ cmd, args }, cwd, env) => {
+        const process = start({ session: this.meta.id, engine: this.engine, command: cmd, args, cwd, env });
+        process.snapshot = () => this.freeze();
+        this.adopted = false;
+        return process;
+      },
+    };
+  }
+
   /** The chat as the Gemini runner sees it. */
   private geminiHost(): GeminiHost {
     return {
@@ -960,6 +1134,7 @@ export class DaemonSession {
           if (!pending.isQuestion) this.resolvePermission(requestId, false, 'Stopped.');
         }
       },
+      ...this.engineStarter(),
       touch: () => {
         this.lastTurnActivityAt = Date.now();
       },
@@ -1120,6 +1295,7 @@ export class DaemonSession {
     end: { stopReason: string; text: string; contextTokens?: number; contextWindow?: number; turnTokens?: number; durationMs?: number },
   ): void {
     this.mainTool = undefined;
+    this.dropAsked();
     const summary = end.stopReason === 'cancelled' ? 'Stopped' : end.text.trim() || `Turn finished (${end.stopReason})`;
     this.appendEvent({
       type: 'result',
@@ -1206,16 +1382,20 @@ export class DaemonSession {
       this.setStatus('idle');
       return false;
     }
-    this.codex = new CodexRunner(
+    this.codex = this.newCodex();
+    return true;
+  }
+
+  private newCodex(): CodexRunner {
+    return new CodexRunner(
       this.codexHost(),
       () => this.callbacks.codexCommand?.(this.meta.id) ?? null,
       async () => {
         // The app-server being let go (another account's) still holds the thread's writer lock until it is gone.
         await this.codexStopping;
-        if (canInstall) await this.callbacks.ensureCodex!();
+        await this.callbacks.ensureCodex?.();
       },
     );
-    return true;
   }
 
   private sendToCodex(text: string, attachments: Attachment[], seq: number): void {
@@ -1284,7 +1464,10 @@ export class DaemonSession {
       askPermission: (toolName, input) => this.askToolPermission(toolName, input),
       askQuestions: (questions) =>
         new Promise((resolve) => {
-          this.askOwner(randomUUID(), questions, (allow, answers) => resolve(allow && answers ? answers : null));
+          this.raise(cardKey('questions', questions), (requestId) => ({ type: 'question_request', requestId, questions }), {
+            isQuestion: true,
+            settle: (allow, _message, answers) => resolve(allow && answers ? answers : null),
+          });
         }),
       cancelPermissions: () => {
         for (const [requestId, pending] of [...this.pendingPermissions.entries()]) {
@@ -1292,6 +1475,7 @@ export class DaemonSession {
         }
       },
       elicit: (request) => this.elicit(request),
+      ...this.engineStarter(),
       touch: () => {
         this.lastTurnActivityAt = Date.now();
       },
@@ -1440,10 +1624,11 @@ export class DaemonSession {
     // tool card above it: allowed quietly, as Claude's bypass mode is.
     if (this.meta.autoApprove) return Promise.resolve(true);
     if (this.meta.permissionMode === 'bypassPermissions') return Promise.resolve(true);
-    const requestId = randomUUID();
-    this.appendEvent({ type: 'permission_request', requestId, toolName, input });
     return new Promise((resolve) => {
-      this.pendingPermissions.set(requestId, { isQuestion: false, settle: (allow) => resolve(allow) });
+      this.raise(cardKey(toolName, input), (requestId) => ({ type: 'permission_request', requestId, toolName, input }), {
+        isQuestion: false,
+        settle: (allow) => resolve(allow),
+      });
     });
   }
 
@@ -2375,7 +2560,10 @@ export class DaemonSession {
     answers?: Record<string, string>,
   ): void {
     const pending = this.pendingPermissions.get(requestId);
-    if (!pending) return;
+    if (!pending) {
+      if ([...this.asked.values()].some((ids) => ids.includes(requestId))) this.early.set(requestId, [allow, message, answers]);
+      return;
+    }
     this.pendingPermissions.delete(requestId);
     this.appendEvent({
       type: 'permission_resolved',
@@ -2384,6 +2572,7 @@ export class DaemonSession {
       ...(answers ? { answers } : {}),
     });
     pending.settle(allow, message, answers);
+    this.engineProcess?.changed();
   }
 
   /**
@@ -2410,10 +2599,9 @@ export class DaemonSession {
     questions: Extract<ChatEvent, { type: 'question_request' }>['questions'],
     signal?: AbortSignal,
   ): Promise<Record<string, string> | 'decline' | 'cancel'> {
-    const requestId = randomUUID();
     return new Promise((resolve) => {
       const onAbort = (): void => this.resolvePermission(requestId, false, STOPPED);
-      this.pendingPermissions.set(requestId, {
+      const requestId = this.raise(cardKey('form', questions), (id) => ({ type: 'question_request', requestId: id, questions }), {
         isQuestion: true,
         cancellable: true,
         settle: (allow, message, answers) => {
@@ -2421,7 +2609,6 @@ export class DaemonSession {
           resolve(allow && answers ? answers : message === STOPPED ? 'cancel' : 'decline');
         },
       });
-      this.appendEvent({ type: 'question_request', requestId, questions });
       if (signal?.aborted) onAbort();
       else signal?.addEventListener('abort', onAbort, { once: true });
     });
@@ -2493,6 +2680,7 @@ export class DaemonSession {
     this.input = null;
     const active = this.activeQuery;
     this.activeQuery = null;
+    this.claudeProcess = null;
     const gemini = this.gemini;
     this.gemini = null;
     const codex = this.codex;
@@ -2600,11 +2788,16 @@ export class DaemonSession {
       // already closed/gone
     }
     this.activeQuery = null;
+    this.claudeProcess = null;
   }
 
   /** False when no turn could be started; the caller must not queue input. */
-  private ensureQuery(): boolean {
+  private ensureQuery(joining?: EngineRef): boolean {
     if (this.activeQuery) return true;
+    if (joining) {
+      this.startQuery(this.account, claudeExecutable(), joining);
+      return true;
+    }
     // Say what is wrong before the SDK does. Its own failure here reads
     // "Native CLI binary for linux-x64 not found. Reinstall
     // @anthropic-ai/claude-agent-sdk without --omit=optional" — which is
@@ -2653,8 +2846,27 @@ export class DaemonSession {
       this.lostContext.add('claude');
       this.callbacks.onMetaChanged();
     }
+    this.startQuery(activeAccountDir, claudeExecutable());
+    return true;
+  }
+
+  private startQuery(activeAccountDir: string | null, claudeBin: string | null | undefined, joining?: EngineRef): void {
     this.input = new InputQueue();
-    const claudeBin = claudeExecutable();
+    this.messagesIn = 0;
+    this.claudeProcess = null;
+    const { startEngine, joinEngine } = this.callbacks;
+    /** Claude Code in the keeper, where it goes on without this daemon; the SDK's own way of starting it where there is none. */
+    const spawnClaudeCodeProcess = (o: SpawnOptions): SpawnedProcess => {
+      const opts: EngineProcessOptions = { claude: true, again: askedAgain };
+      const process = joining
+        ? joinEngine!(joining, opts)
+        : startEngine!({ session: this.meta.id, engine: 'claude', command: o.command, args: o.args, cwd: o.cwd ?? this.workingDirectory(), env: o.env as NodeJS.ProcessEnv }, opts);
+      process.snapshot = () => this.freeze();
+      if (!joining) this.adopted = false;
+      o.signal.addEventListener('abort', () => process.kill('SIGTERM'), { once: true });
+      this.claudeProcess = process;
+      return process as unknown as SpawnedProcess;
+    };
     const q = query({
       // The SDK accepts an AsyncIterable of user messages for multi-turn
       // streaming input; the session stays alive between turns.
@@ -2684,6 +2896,7 @@ export class DaemonSession {
         // with a message about optional dependencies even when they have
         // Claude Code installed and working.
         ...(claudeBin ? { pathToClaudeCodeExecutable: claudeBin } : {}),
+        ...(joining || startEngine ? { spawnClaudeCodeProcess } : {}),
         // Don't replace the whole env — CLAUDE_CONFIG_DIR is the only thing
         // that changes between accounts.
         // "default" must mean ~/.claude. A CLAUDE_CONFIG_DIR exported in the
@@ -2713,25 +2926,17 @@ export class DaemonSession {
       })
       .catch(() => undefined);
     void this.consume(q);
-    return true;
   }
 
   private canUseTool = async (
     toolName: string,
     input: Record<string, unknown>,
   ): Promise<{ behavior: 'allow'; updatedInput: Record<string, unknown> } | { behavior: 'deny'; message: string }> => {
-    const requestId = randomUUID();
-
     // AskUserQuestion: render as a real question card; the answer flows back
     // through updatedInput.answers per the tool's contract.
     if (toolName === 'AskUserQuestion' && Array.isArray(input?.questions)) {
-      this.appendEvent({
-        type: 'question_request',
-        requestId,
-        questions: input.questions as never,
-      });
       return new Promise((resolve) => {
-        this.pendingPermissions.set(requestId, {
+        this.raise(cardKey(toolName, input), (requestId) => ({ type: 'question_request', requestId, questions: input.questions as never }), {
           isQuestion: true,
           settle: (allow, message, answers) => {
             if (allow && answers) {
@@ -2751,9 +2956,8 @@ export class DaemonSession {
       return { behavior: 'allow', updatedInput: input };
     }
 
-    this.appendEvent({ type: 'permission_request', requestId, toolName, input });
     return new Promise((resolve) => {
-      this.pendingPermissions.set(requestId, {
+      this.raise(cardKey(toolName, input), (requestId) => ({ type: 'permission_request', requestId, toolName, input }), {
         isQuestion: false,
         settle: (allow, message) => {
           if (allow) resolve({ behavior: 'allow', updatedInput: input });
@@ -2775,6 +2979,7 @@ export class DaemonSession {
         // said it wasn't.
         if (this.activeQuery !== q) return;
         this.handleSdkMessage(raw as Record<string, unknown>);
+        this.claudeProcess?.handledMessage((raw as { uuid?: unknown }).uuid);
       }
       // Only speak for the *current* query. A query disposed by a retry finishes
       // its loop afterwards, and setting idle here overwrote the running status
@@ -2804,6 +3009,7 @@ export class DaemonSession {
       // retry had already installed, leaving the session unable to send.
       if (this.activeQuery === q) {
         this.activeQuery = null;
+        this.claudeProcess = null;
         this.input = null;
       }
     }
@@ -2844,6 +3050,12 @@ export class DaemonSession {
         `but its files are not here.`,
     });
     return this.effectiveCwd;
+  }
+
+  /** Who is at work, for a client that just attached: it missed what was said before, or heard of agents that have ended since. */
+  sayAgents(): void {
+    this.lastAgentSignature = null;
+    this.publishAgents();
   }
 
   /** Publish the working set, but only when it actually changed. */
@@ -2950,7 +3162,7 @@ export class DaemonSession {
       // so a missed edge cannot leave a task showing as running forever.
       this.hasLevelSignal = true;
       this.agents = new Map(tasks.map((t) => [t.id, t]));
-      this.lastAgentSignature = '';
+      this.lastAgentSignature = null;
       this.publishAgents();
     }
     // Agents only come and go with these; everything else is steps and words.
@@ -3086,6 +3298,7 @@ export class DaemonSession {
         // utilization, so this is exactly as often as it can change (plus the
         // window reset, which the live push reports on its own).
         void this.pollUsage(this.activeQuery);
+        this.dropAsked();
         const summaryText =
           typeof msg.result === 'string' ? msg.result : `Turn finished (${String(msg.subtype ?? 'done')})`;
         const usage = msg.usage as Record<string, unknown> | undefined;

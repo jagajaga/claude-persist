@@ -12,7 +12,8 @@
 // turns, typed thread items, and approvals it asks of us as server requests.
 import type { ChatEvent, CodexLimit, EngineModel } from '@claude-persist/shared';
 import type { SessionMeta } from './registry.js';
-import { AcpConnection, AcpError } from './acp.js';
+import { AcpConnection, AcpError, type AcpCommand, type AcpProcess } from './acp.js';
+import { fieldsOf, setFields, type EngineProcess } from './engines.js';
 import { codexLimitsFrom, codexModelsFrom, type CodexCommand } from './codexServer.js';
 import { BOARD_INSTRUCTIONS, BOARD_SERVER } from './boardMcp.js';
 import { macAllows } from './macMcp.js';
@@ -97,6 +98,8 @@ export interface CodexHost {
   }>;
   /** Anything still waiting for an answer is moot: answer it no (a form: cancel it). */
   cancelPermissions(): void;
+  /** Starts Codex where it outlives this daemon; without it, as a child of this one. */
+  startEngine?(command: AcpCommand, cwd: string, env: NodeJS.ProcessEnv): EngineProcess;
   /** Codex said something: the turn is alive (for the stall watchdog). */
   touch(): void;
   /** A subagent or command started or finished. */
@@ -301,6 +304,13 @@ const CODEX_BOARD_INSTRUCTIONS = BOARD_INSTRUCTIONS +
 /** The activity key of a subagent's thread. */
 const agentKey = (thread: string): string => `agent:${thread}`;
 
+/** What a runner has to know to go on where another left off. */
+const KEPT = [
+  'threadId', 'held', 'turnId', 'awaitingTurn', 'compacting', 'interruptWanted', 'finishedTurns', 'lastError', 'contextTokens', 'contextWindow',
+  'threadTokens', 'limits', 'mcpStatus', 'currentModel', 'currentEffort', 'activeTools', 'children', 'orphans',
+] as const;
+const KEPT_TURN = ['message', 'thought', 'lastText', 'shown', 'finished', 'plans', 'tokensAtStart'] as const;
+
 export class CodexRunner {
   private conn: AcpConnection | null = null;
   private threadId: string | null = null;
@@ -309,7 +319,7 @@ export class CodexRunner {
   private generation = 0;
   private readonly queue: Queued[] = [];
   /** Messages Codex would not steer into the live turn: they start the next one. */
-  private readonly held: CodexInput[][] = [];
+  private held: CodexInput[][] = [];
   private pumping = false;
   /** The turn under way, once Codex has named it. */
   private turnId: string | null = null;
@@ -390,6 +400,41 @@ export class CodexRunner {
     this.clearIdle();
     this.queue.push({ kind: 'input', build });
     void this.pump();
+  }
+
+  /** Everything needed to go on from here in another process; null in the middle of something only this one can finish. */
+  freeze(): Record<string, unknown> | null {
+    if (!this.conn?.kept || !this.conn.alive || !this.threadId || this.opening || this.pumping || this.startingTurn || this.queue.length) return null;
+    // An item matters until it is done: for an approval that only names it.
+    const unfinished = (scope: CardScope): Map<string, Json> => new Map([...scope.items].filter(([, item]) => item.status === 'inProgress'));
+    const children = new Map([...this.children].map(([id, c]) => [id, { ...c, items: unfinished(c) }]));
+    const finishedTurns = new Set([...this.finishedTurns].slice(-20));
+    return {
+      ...fieldsOf(this, KEPT),
+      ...fieldsOf({ children, finishedTurns }, ['children', 'finishedTurns']),
+      nextId: this.conn.next,
+      turn: { ...fieldsOf(this.turn, KEPT_TURN), ...fieldsOf({ items: unfinished(this.turn) }, ['items']) },
+    };
+  }
+
+  /** The process, when it can outlive this one. */
+  get kept(): EngineProcess | null {
+    return this.conn?.kept ?? null;
+  }
+
+  /** Go on with a running app-server where the runner that froze this left off. */
+  thaw(from: Record<string, unknown>, join: EngineProcess): void {
+    setFields(this, KEPT, from);
+    setFields(this.turn, [...KEPT_TURN, 'items'], from.turn as Record<string, unknown>);
+    this.connect({ cmd: '', args: [] }, {}, { join, nextId: Number(from.nextId) });
+    if (!this.running) this.armIdle();
+  }
+
+  /** Let go of the process without ending it. */
+  letGo(): void {
+    this.generation++;
+    this.clearIdle();
+    this.conn = null;
   }
 
   /** Compact the thread's context (thread/compact/start); it runs as a turn of its own. */
@@ -620,18 +665,11 @@ export class CodexRunner {
     }
   }
 
-  private async open(): Promise<AcpConnection> {
+  private connect(command: AcpCommand, env: NodeJS.ProcessEnv, kept?: AcpProcess): AcpConnection {
     const meta = this.host.meta;
-    const cwd = this.host.workingDirectory();
-    await this.ensureInstalled?.();
-    const command = this.command();
-    if (!command) throw new Error('Codex is not installed on this server');
-    // A home signed in since the last sync gets the shared thread store before its first thread.
-    const home = command.env.CODEX_HOME;
-    if (home && !command.env.CODEX_SQLITE_HOME) shareCodexThreads(codexSharedHome(), [home], (m) => this.host.log(m));
-    const conn = new AcpConnection(
-      { cmd: command.command, args: command.args },
-      cwd,
+    const conn: AcpConnection = new AcpConnection(
+      command,
+      this.host.workingDirectory(),
       {
         notification: (method, params) => {
           if (this.conn !== conn) return;
@@ -668,15 +706,33 @@ export class CodexRunner {
           }
         },
       },
+      env,
+      'Codex',
+      kept,
+    );
+    this.conn = conn;
+    return conn;
+  }
+
+  private async open(): Promise<AcpConnection> {
+    const meta = this.host.meta;
+    const cwd = this.host.workingDirectory();
+    await this.ensureInstalled?.();
+    const command = this.command();
+    if (!command) throw new Error('Codex is not installed on this server');
+    // A home signed in since the last sync gets the shared thread store before its first thread.
+    const home = command.env.CODEX_HOME;
+    if (home && !command.env.CODEX_SQLITE_HOME) shareCodexThreads(codexSharedHome(), [home], (m) => this.host.log(m));
+    const conn = this.connect(
+      { cmd: command.command, args: command.args },
       {
         ...command.env,
         // Every account's home keeps its threads' index in the default home, so a chat moved to another account reopens its thread.
         CODEX_SQLITE_HOME: command.env.CODEX_SQLITE_HOME ?? codexSharedHome(),
         CLAUDE_PERSIST_SESSION: meta.id,
       },
-      'Codex',
+      this.host.startEngine && { start: (cmd, dir, env) => this.host.startEngine!(cmd, dir, env) },
     );
-    this.conn = conn;
     this.contextTokens = undefined;
     this.contextWindow = undefined;
     this.threadTokens = undefined;

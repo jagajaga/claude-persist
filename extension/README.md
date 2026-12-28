@@ -20,9 +20,11 @@ or [Open VSX](https://open-vsx.org/extension/jaga/claude-persist-vscode)
 - **Native editor tabs**, reopened after a reload, plus a sidebar listing every
   session grouped by folder with running/idle state and unread markers.
 - **Any session, from any window.** One daemon per user, not per window.
-- **Updates without a restart.** A newer daemon takes over while the older one
-  finishes the chats that are working; each moves across when it is done. A turn
-  in flight when the daemon does restart is queued and resumed, not lost.
+- **Updates without a restart.** A newer daemon takes over in the middle of a
+  turn, and the turn goes on: Claude, Codex or Antigravity, with its agents,
+  background commands and open questions. So it does when the daemon is
+  restarted or crashes. A turn cut off by the whole machine restarting is queued
+  and resumed, not lost.
 - **Recovers from a stuck turn.** Twenty minutes of silence from Claude counts
   as a stall: the message is held and re-sent automatically, up to five
   attempts, instead of leaving you staring at a spinner.

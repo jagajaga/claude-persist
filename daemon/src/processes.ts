@@ -150,6 +150,7 @@ export const realProcSource: ProcSource = {
 function protection(pid: number, command: string, self: number, ancestors: Set<number>): string | null {
   if (pid === 1) return 'the container itself';
   if (pid === self) return 'this daemon, which you are talking to';
+  if (/claude-persist\S*\/daemon\/dist\/keeper\.js/.test(command)) return 'what keeps the chats running while the server is updated';
   if (/claude-persist\S*\/daemon\/dist\/main\.js/.test(command)) return 'the version of the server before this one, finishing its chats';
   if (ancestors.has(pid)) return 'a parent of this daemon';
   if (/\/code-server\/(?:lib\/node|out\/node\/entry)|\/usr\/bin\/code-server|dumb-init/.test(command)) {

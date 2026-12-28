@@ -130,7 +130,7 @@ async function machine(env: NodeJS.ProcessEnv = {}) {
     return { got, call, connects: () => connects };
   };
   return {
-    home, work, log, start, phone, pids,
+    home, work, port, log, start, phone, pids,
     pidServing: async (p: ReturnType<typeof phone>): Promise<number> => (await p.call<{ pid: number }>('hello', { protocolVersion: 0 })).pid,
     turns: (): string[] => (fs.existsSync(path.join(work, 'turns')) ? fs.readFileSync(path.join(work, 'turns'), 'utf8').trim().split('\n') : []),
     finish: (text: string): void => fs.writeFileSync(path.join(work, `finish-${text}`), ''),
@@ -417,6 +417,42 @@ test('the machine restarts in the middle of a turn: engines gone, it is carried 
   assert.ok(fs.existsSync(path.join(m.home, '.claude-persist', 'sessions', `${busy}.pending.json`)), 'it is to be sent again');
   assert.ok(!JSON.stringify(m.events(idle)).includes('restarted'), 'nothing was under way there');
 });
+
+for (const update of [false, true]) {
+  test(`the port is still taken after ${update ? 'an update' : 'a restart'}: the chats go on without it, and phones are back once it is free`, { timeout: 60_000 }, async () => {
+    const m = await machine(update ? {} : { CLAUDE_PERSIST_KEEPER: '0' });
+    const old = m.start('1.0.1', false);
+    const phone = m.phone();
+    const id = (await phone.call<SessionInfo>('createSession', { cwd: m.work, title: 'a', engine: 'claude' })).id;
+    await phone.call('sendMessage', { sessionId: id, text: 'one' });
+    await until('working', () => m.turns().length === 1);
+    // Whoever has the port next, before the new daemon does.
+    let next: ChildProcess;
+    const other = net.createServer((s) => s.destroy());
+    const take = (async () => {
+      for (;;) {
+        const got = await new Promise<boolean>((r) => other.once('error', () => r(false)).listen(m.port, '127.0.0.1', () => r(true)));
+        if (got) return;
+      }
+    })();
+    undo.push(() => void other.close());
+    if (update) next = m.start('1.0.2', true);
+    else {
+      old.kill('SIGTERM');
+      await take;
+      next = m.start('1.0.1', false);
+    }
+    await take;
+    await until('it serving', () => m.log().includes(`(pid ${next.pid})`));
+    if (update) m.finish('one');
+    // Cut off and sent again, or simply gone on: either way without the port.
+    await until('the chat going on', () => (update ? m.events(id).some((e) => e.event.type === 'result') : m.turns().length === 2), 20_000);
+    assert.ok(!m.log().split('listening on http')[2], 'the port was not had yet');
+    assert.ok(!/uncaught|unhandled/.test(m.log()), m.log());
+    other.close();
+    await until('the phone back', async () => (await m.pidServing(phone).catch(() => 0)) === next.pid, 10_000);
+  });
+}
 
 test('a version gives way only to a newer one', () => {
   assert.deepEqual(

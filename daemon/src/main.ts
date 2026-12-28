@@ -1576,7 +1576,8 @@ async function startHands(): Promise<net.Server | null> {
   if (!config) return null;
   hands = new Hands(handsJobsPath, handsHost, config.name, logLine);
   hands.restore();
-  return startHandsServer(config, hands, logLine);
+  const open = hands;
+  return whenFree(`${config.name}'s way in`, () => startHandsServer(config, open, logLine));
 }
 
 // ---------- updating without a restart (see handover.ts) -------------------
@@ -2311,17 +2312,31 @@ const holderFiles = (): string[] => {
   }
 };
 
-/** The gateway's port is let go of a moment after the daemon before this one says so. */
-async function whenFree<T>(listen: () => Promise<T>): Promise<T> {
-  for (let left = takenOver ? 50 : 0; ; left--) {
+/** How long the rest of the start waits for a port. */
+const PORT_WAIT_MS = 5000;
+
+/**
+ * Listens as soon as the port is free. The daemon before this one lets go of it
+ * a moment after its lock, and whoever else has it may leave later, so this
+ * never gives up.
+ */
+async function whenFree<T>(what: string, listen: () => Promise<T>): Promise<T> {
+  const since = Date.now();
+  for (let told = false; ; ) {
     try {
       return await listen();
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EADDRINUSE' || left <= 0) throw err;
-      await new Promise((r) => setTimeout(r, 100));
+      if ((err as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw err;
+      const long = Date.now() - since >= PORT_WAIT_MS;
+      if (long && !told) logLine(`${what}: its port is in use; trying until it is free`);
+      told ||= long;
+      await new Promise((r) => setTimeout(r, long ? 1000 : 100));
     }
   }
 }
+
+/** Waits for `ready`, but no longer than a port is worth: the chats must not wait for it. */
+const soon = (ready: Promise<unknown> | null): Promise<unknown> => Promise.race([ready, new Promise((r) => setTimeout(r, PORT_WAIT_MS + 500).unref())]);
 
 /**
  * Tool calls of an engine that started under an older version: it still knows
@@ -2428,7 +2443,7 @@ async function start(): Promise<void> {
         // that most people run without it must never fail to start over it.
         import('./gateway.js')
           .then(({ startGateway }) =>
-            whenFree(() => startGateway<Client>({
+            whenFree('gateway', () => startGateway<Client>({
               port: mobilePort,
               handlers: {
                 // Streamed text gathered a few times a second: on a phone each frame is
@@ -2521,12 +2536,13 @@ async function start(): Promise<void> {
   }, SOCKET_WATCH_MS);
   socketWatch.unref();
 
-  await gatewayReady;
-  const handsServer = await startHands().catch((err: unknown) => {
-    logLine(`the assistant's way in did not start: ${String(err)}`);
-    return null;
-  });
-  if (handsServer) servers.push(handsServer);
+  await soon(gatewayReady);
+  await soon(
+    startHands().then(
+      (server) => server && servers.push(server),
+      (err: unknown) => logLine(`the assistant's way in did not start: ${String(err)}`),
+    ),
+  );
 
   // Re-arm any turn parked by a rate limit before this daemon restarted. These
   // sessions are constructed eagerly (normally they load lazily on attach),

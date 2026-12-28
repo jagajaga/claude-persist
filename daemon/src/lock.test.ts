@@ -1,4 +1,6 @@
 import { test } from 'node:test';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -199,4 +201,24 @@ test('garbage in the lock file is not a holder', () => {
     fs.writeFileSync(file, junk);
     assert.equal(readLockHolder(file), null, `"${junk}" is not a lock holder`);
   }
+});
+
+test('of many daemons starting at once over a leftover lock, one gets it', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cp-lock-many-'));
+  const script = `import { acquireLock } from ${JSON.stringify(new URL('./lock.js', import.meta.url).href)};
+    const [file, at] = process.argv.slice(1);
+    while (Date.now() < Number(at));
+    console.log(acquireLock(file) ? 'got it' : 'no');
+    setTimeout(() => {}, 1500);`;
+  for (let round = 0; round < 8; round++) {
+    const file = path.join(dir, `${round}.lock`);
+    fs.writeFileSync(file, '999999 1');
+    const at = String(Date.now() + 700);
+    const said = await Promise.all(
+      Array.from({ length: 8 }, () => promisify(execFile)(process.execPath, ['--input-type=module', '-e', script, file, at]).then((r) => r.stdout.trim())),
+    );
+    assert.equal(said.filter((x) => x === 'got it').length, 1, said.join());
+  }
+  assert.deepEqual(fs.readdirSync(dir).sort(), Array.from({ length: 8 }, (_, i) => `${i}.lock`), 'nothing else is left behind');
+  fs.rmSync(dir, { recursive: true });
 });

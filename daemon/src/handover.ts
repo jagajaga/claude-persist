@@ -11,8 +11,9 @@
  *    *holder*, reachable on a socket of its own in ~/.claude-persist/held.
  * 3. The new daemon serves every client. What concerns a held chat it passes to
  *    the holder and passes the answers back, so nobody can tell the difference.
- * 4. Each held chat moves as soon as nothing runs in it. The holder closes it,
- *    says so, and the new daemon opens it from disk as after any start.
+ * 4. Each held chat moves as soon as it can: at once with its engine and all when
+ *    a keeper has that (see keeper.ts), else when nothing runs in it. The
+ *    holder closes it, says so, and the new daemon opens it from disk.
  * 5. Holding nothing any more, the old one exits.
  *
  * A chat is only ever open in one process: the holder closes it before it says
@@ -21,6 +22,7 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
+import { ENGINE_STATE, type EngineRef } from './engines.js';
 
 /** Both sides must speak the same version of this; otherwise the update waits for a quiet moment instead. */
 export const HANDOVER = 1;
@@ -186,8 +188,11 @@ export interface HeldEvents {
   push(message: Json): void;
   /** The chat changed in the list. */
   state(state: HeldState): void;
-  /** Nothing runs in it any more: it is this daemon's from now on. */
-  released(sessionId: string, meta: Json): void;
+  /**
+   * It is this daemon's from now on, with the engine that runs it: null when
+   * nothing runs in it any more, undefined when word of it was lost.
+   */
+  released(sessionId: string, meta: Json, engine: EngineRef | null | undefined): void;
   /** Its holder is gone without having let go of it. */
   lost(state: HeldState): void;
   log(message: string): void;
@@ -235,7 +240,7 @@ export class HeldChats {
           if (holder && this.holders.get(file) === holder) this.dropped(holder);
         },
       );
-      const hello = await wire.request<{ pid: number; dir: string; held: HeldState[] }>({ op: 'heldHello' }, 10_000);
+      const hello = await wire.request<{ pid: number; dir: string; held: HeldState[] }>({ op: 'heldHello', engines: ENGINE_STATE }, 10_000);
       holder = { file, wire, pid: hello.pid, dir: hello.dir };
       this.holders.set(file, holder);
       const has = new Set(hello.held.map((s) => s.sessionId));
@@ -244,7 +249,7 @@ export class HeldChats {
         this.on.state(state);
       }
       // Let go of while the link was down.
-      for (const [id, s] of [...this.states]) if (s.holder === file && !has.has(id)) this.release(id, s.meta);
+      for (const [id, s] of [...this.states]) if (s.holder === file && !has.has(id)) this.release(id, s.meta, undefined);
       this.on.log(`an older version (pid ${hello.pid}) still works on ${hello.held.length} chat(s); each moves here when it is done`);
       return true;
     } catch {
@@ -277,15 +282,15 @@ export class HeldChats {
       this.states.set(state.sessionId, { ...state, holder: file });
       this.on.state(state);
     } else if (m.kind === 'held_released') {
-      this.release(String(m.sessionId), m.meta as Json);
+      this.release(String(m.sessionId), m.meta as Json, (m.engine ?? null) as EngineRef | null);
     } else {
       this.on.push(m);
     }
   }
 
-  private release(sessionId: string, meta: Json): void {
+  private release(sessionId: string, meta: Json, engine: EngineRef | null | undefined): void {
     this.states.delete(sessionId);
-    this.on.released(sessionId, meta);
+    this.on.released(sessionId, meta, engine);
   }
 
   has(sessionId: string): boolean {
@@ -343,8 +348,10 @@ export interface HoldingHost {
   ids(): string[];
   state(sessionId: string): HeldState;
   movable(sessionId: string): boolean;
-  /** Closes the chat for good; it is opened elsewhere next. */
-  close(sessionId: string): Promise<void>;
+  /** Can it go on elsewhere as it is, turn and all? */
+  portable(sessionId: string): boolean;
+  /** Closes the chat for good; it is opened elsewhere next. With `leave` its engine goes on, and this says where. */
+  close(sessionId: string, leave: boolean): Promise<EngineRef | null>;
   /** A client's request, or one of the newer daemon's own. */
   handle(req: Json): unknown;
   /** Nothing is held any more. */
@@ -374,6 +381,8 @@ export class Holding {
   private aloneSince = Date.now();
   private respawns = 0;
   private left = false;
+  /** The newer daemon can take up engines as this one leaves them. */
+  private takesEngines = false;
   private readonly timer: NodeJS.Timeout;
   private readonly lonelyMs: number;
 
@@ -404,7 +413,10 @@ export class Holding {
       if (m.op === 'heldHello') {
         const before = this.link;
         this.link = wire;
+        this.takesEngines = m.engines === ENGINE_STATE;
         this.respawns = 0;
+        // What can go, goes now.
+        setImmediate(() => this.tick());
         if (before && before !== wire) before.close();
         this.sent.clear();
         const held = this.host.ids().filter((id) => !this.moving.has(id)).map((id) => this.host.state(id));
@@ -484,23 +496,32 @@ export class Holding {
     }
     for (const id of this.host.ids()) {
       if (this.moving.has(id)) continue;
+      if (this.takesEngines && this.host.portable(id)) {
+        this.moving.set(id, this.move(id, true));
+        continue;
+      }
       // Twice in a row: a queued message starts its turn right after the last one ends.
       const count = this.host.movable(id) ? (this.quiet.get(id) ?? 0) + 1 : 0;
       this.quiet.set(id, count);
-      if (count >= 2) this.moving.set(id, this.move(id));
+      if (count >= 2) this.moving.set(id, this.move(id, false));
     }
     if (this.host.ids().length === 0) this.leave();
   }
 
-  private async move(id: string): Promise<void> {
+  private async move(id: string, leave: boolean): Promise<void> {
     const { meta } = this.host.state(id);
-    await this.host.close(id).catch((err: unknown) => this.host.log(`closing ${id} before it moved: ${String(err)}`));
+    let engine: EngineRef | null | undefined = null;
+    try {
+      engine = await this.host.close(id, leave);
+    } catch (err) {
+      this.host.log(`closing ${id} before it moved: ${String(err)}`);
+    }
     this.sent.delete(id);
     this.quiet.delete(id);
     // Sent before anyone waiting for the move is told to ask elsewhere.
-    this.push({ kind: 'held_released', sessionId: id, meta });
+    this.push({ kind: 'held_released', sessionId: id, meta, engine });
     this.moving.delete(id);
-    this.host.log(`session ${id} moved to the new version`);
+    this.host.log(`session ${id} moved to the new version${engine ? ' with its engine running' : ''}`);
   }
 
   private leave(): void {

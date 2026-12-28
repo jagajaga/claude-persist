@@ -36,6 +36,8 @@ function pipeSuffix(home: string): string {
 export const lockPath = path.join(baseDir, 'daemon.lock');
 /** Where older versions still finishing chats are reached (see handover.ts), and the copies versions run from. */
 export const heldDir = path.join(baseDir, 'held');
+/** Where the keepers of running engines are reached (see keeper.ts). */
+export const enginesDir = path.join(baseDir, 'engines');
 export const versionsDir = path.join(baseDir, 'versions');
 export const registryPath = path.join(baseDir, 'registry.json');
 export const sessionsDir = path.join(baseDir, 'sessions');
@@ -59,6 +61,9 @@ export function sessionLogPath(sessionId: string): string {
 export function pendingTurnPath(sessionId: string): string {
   return path.join(sessionsDir, `${sessionId}.pending.json`);
 }
+
+/** The chats a daemon left working when it stopped, for the next to go on with, or to have carried on when their engines are gone too. */
+export const leftPath = path.join(baseDir, 'left.json');
 
 /** A chat's task board, beside its log. */
 export function boardPath(sessionId: string): string {

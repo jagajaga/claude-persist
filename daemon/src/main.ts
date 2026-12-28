@@ -12,6 +12,7 @@ import { coalescingSender } from './coalesce.js';
 import { Boards } from './board.js';
 import { HANDOVER, HeldChats, Holding, MOVED, askToHandOver, httpSocketOf, makesWay, serveWire, type HeldState } from './handover.js';
 import { cleanVersions } from './stage.js';
+import { Engines, type EngineRef } from './engines.js';
 import { allLogFiles, loadTailAndCount } from './logStore.js';
 import { isLoopbackRequest, handleBoardMcpRequest } from './boardMcp.js';
 import { handleMacMcpRequest } from './macMcp.js';
@@ -54,7 +55,7 @@ import { PROTOCOL_VERSION } from '@claude-persist/shared';
 import { NO_CLAUDE_MESSAGE, claudeExecutable } from './claudeExecutable.js';
 import { AccountUsageStore, CodexUsageStore, GeminiUsageStore } from './accountUsage.js';
 import type { ChatView, Hands, HandsHost } from './hands.js';
-import { baseDir, heldDir, versionsDir, handsConfigPath, handsJobsPath, boardPath, talkPath, ensureDirs, gatewayPort, gatewayProtect, socketPath, socketIsFile, lockPath, sessionLogPath, logPath, pendingTurnSessionIds, pendingTurnPath } from './paths.js';
+import { baseDir, heldDir, enginesDir, versionsDir, handsConfigPath, handsJobsPath, boardPath, talkPath, ensureDirs, gatewayPort, gatewayProtect, socketPath, socketIsFile, lockPath, sessionLogPath, logPath, pendingTurnSessionIds, pendingTurnPath, leftPath } from './paths.js';
 import { isAlive, lockText, releaseLock } from './lock.js';
 import { claimOwnership } from './ownership.js';
 import { Registry, type SessionMeta } from './registry.js';
@@ -154,6 +155,8 @@ const takenOver = await (async (): Promise<{ mac?: MacOpen } | null> => {
     return got;
   } catch (err) {
     logLine(`not taking over: ${err instanceof Error ? err.message : String(err)}`);
+    // Another was let in just now, and has yet to listen: it goes first.
+    if ((err as NodeJS.ErrnoException).code !== 'ECONNREFUSED') await new Promise((r) => setTimeout(r, 1000));
     return null;
   }
 })();
@@ -1016,7 +1019,17 @@ const macBridge = new MacBridge<Client>({
   title: (sessionId) => registry.get(sessionId)?.title || 'A chat',
   log: logLine,
 });
-const macUse = (sessionId: string): MacUse => (tool, args, signal) => macBridge.use(sessionId, tool, args, signal);
+/** Calls to the owner's Mac that chats are waiting on, by chat. */
+const macWaits = new Map<string, number>();
+const macUse = (sessionId: string): MacUse => async (tool, args, signal) => {
+  macWaits.set(sessionId, (macWaits.get(sessionId) ?? 0) + 1);
+  try {
+    return await macBridge.use(sessionId, tool, args, signal);
+  } finally {
+    // Once the engine has the answer.
+    setTimeout(() => macWaits.set(sessionId, (macWaits.get(sessionId) ?? 1) - 1), 100);
+  }
+};
 
 function boardAccess(sessionId: string): BoardAccess {
   return {
@@ -1030,8 +1043,13 @@ function boardAccess(sessionId: string): BoardAccess {
   };
 }
 
+/** Engines run apart from this process, so that they outlive it (CLAUDE_PERSIST_KEEPER=0 turns that off). Windows has no sockets of the kind this needs. */
+const engines = socketIsFile && process.env.CLAUDE_PERSIST_KEEPER !== '0' ? new Engines(enginesDir, logLine) : null;
+
 const callbacks = {
   ...codexCallbacks, // codex-core
+  ...(engines ? { startEngine: engines.start.bind(engines), joinEngine: engines.join.bind(engines) } : {}),
+  busyElsewhere: (sessionId: string): boolean => (macWaits.get(sessionId) ?? 0) > 0,
   onModels(models: unknown[]): void {
     cacheModels(models);
   },
@@ -1380,6 +1398,7 @@ const callbacks = {
 function getSession(id: string): DaemonSession {
   // Open in two places it would be written twice over.
   if (held.has(id)) throw new Error('This chat is still being finished by the version of the server before this one');
+  if (arriving.has(id)) throw new Error('The server is taking this chat up again. Try again in a moment.');
   let session = sessions.get(id);
   if (!session) {
     const meta = registry.get(id);
@@ -1577,25 +1596,85 @@ const held = new HeldChats(
       registry.save();
       broadcastAll({ kind: 'sessions_changed' });
     },
-    released(sessionId, meta) {
+    released(sessionId, meta, engine) {
       registry.adopt(meta as unknown as SessionMeta);
-      openHere(sessionId);
+      if (engine === undefined) return void arrive(sessionId, false);
+      openHere(sessionId, engine);
       logLine(`session ${sessionId} moved here from the version before this one`);
     },
     lost(state) {
       registry.adopt(state.meta as unknown as SessionMeta);
-      openHere(state.sessionId);
       const was = state.activity as unknown as ChatActivity;
-      if (was.running || was.agents > 0 || was.background > 0) getSession(state.sessionId).resumeLost();
+      void arrive(state.sessionId, was.running || was.agents > 0 || was.background > 0);
     },
     log: logLine,
   },
   isAlive,
 );
 
+/** Chats whose engine is being looked for: not to be opened before it is known whether one runs. */
+const arriving = new Set<string>();
+
+/** Goes on with an engine left running, or, when that cannot be, ends it and has the turn carried on from what is on disk. */
+function takeUp(sessionId: string, engine: EngineRef): void {
+  const runs = sessions.get(sessionId)?.engineId;
+  if (runs === engine.id) return; // taken up already
+  if (runs) return engines?.end(engine.file, engine.id);
+  // A turn waiting for its time to be sent again has let go of its engine's.
+  const waits = fs.existsSync(pendingTurnPath(sessionId));
+  try {
+    if (!waits && getSession(sessionId).join(engine)) {
+      logLine(`session ${sessionId} goes on with its ${engine.engine} process`);
+      return;
+    }
+  } catch (err) {
+    logLine(`session ${sessionId} could not go on with its engine: ${String(err)}`);
+  }
+  engines?.end(engine.file, engine.id);
+  if (!waits) getSession(sessionId).resumeLost();
+}
+
+/** A chat whose process went without a word: its engine may still run. */
+async function arrive(sessionId: string, working: boolean): Promise<void> {
+  arriving.add(sessionId);
+  let engine: EngineRef | null = null;
+  try {
+    for (const k of (await engines?.list()) ?? []) for (const e of k.engines) if (e.session === sessionId) engine = { file: k.file, id: e.id, engine: e.engine, state: e.state };
+  } finally {
+    arriving.delete(sessionId);
+  }
+  openHere(sessionId, engine);
+  if (!engine && working) getSession(sessionId).resumeLost();
+}
+
+/** Engines a daemon left running, by stopping or by crashing. */
+async function takeUpAll(): Promise<void> {
+  for (const k of (await engines?.list()) ?? []) {
+    for (const e of k.engines) {
+      if (e.owned || held.has(e.session)) continue;
+      if (registry.get(e.session)) takeUp(e.session, { file: k.file, id: e.id, engine: e.engine, state: e.state });
+      else engines?.end(k.file, e.id);
+    }
+  }
+  // The machine restarted, or nobody came for an hour: the engines ended with their turns.
+  let left: unknown = [];
+  try {
+    left = JSON.parse(fs.readFileSync(leftPath, 'utf8'));
+  } catch {
+    return; // none
+  }
+  fs.rmSync(leftPath, { force: true });
+  for (const id of Array.isArray(left) ? left.map(String) : []) {
+    if (held.has(id) || !registry.get(id) || sessions.get(id)?.engineId || sessions.get(id)?.retryAt) continue;
+    logLine(`session ${id} was left running, and its engine is gone`);
+    getSession(id).resumeLost();
+  }
+}
+
 /** A chat that was held is this process's: its files are read anew, and what waited in it is taken up. */
-function openHere(sessionId: string): void {
+function openHere(sessionId: string, engine: EngineRef | null = null): void {
   registry.save();
+  if (engine) takeUp(sessionId, engine);
   boards.forget(sessionId);
   talks.forget(sessionId);
   if (fs.existsSync(pendingTurnPath(sessionId))) getSession(sessionId).restorePending();
@@ -1856,6 +1935,7 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
       // eventsSince keeps the newest `limit` itself, so a huge transcript is
       // never materialized just to throw most of it away.
       const { events, hasEarlier } = session.eventsSince(req.sinceSeq, limit);
+      session.sayAgents();
       return {
         info: sessionInfo(req.sessionId),
         events,
@@ -2318,6 +2398,11 @@ async function start(): Promise<void> {
   if (takenOver?.mac) macBridge.takeOver(takenOver.mac);
   // Before anyone is served: a chat held elsewhere must not be opened here.
   await held.find();
+  await takeUpAll();
+  const renewing = setInterval(() => {
+    for (const s of sessions.values()) s.renew();
+  }, 15_000);
+  renewing.unref();
   bind();
 
   // The phone's way in. See gateway.ts; off unless gateway.json asks for it.
@@ -2495,7 +2580,8 @@ async function start(): Promise<void> {
 
   // Copies of versions nothing runs from any more. Not when some older one could not be reached.
   if (fs.existsSync(versionsDir) && held.dirs.length === holderFiles().length) {
-    const gone = cleanVersions(versionsDir, [process.argv[1] ?? '', ...held.dirs]);
+    const kept = ((await engines?.list()) ?? []).flatMap((k) => [k.dir, ...k.engines.map((e) => e.command)]);
+    const gone = cleanVersions(versionsDir, [process.argv[1] ?? '', ...held.dirs, ...kept]);
     if (gone.length) logLine(`removed old versions: ${gone.join(', ')}`);
   }
 
@@ -2507,9 +2593,12 @@ async function start(): Promise<void> {
       ids: () => [...sessions.keys()],
       state: heldState,
       movable: (id) => sessions.get(id)?.movable ?? true,
-      async close(id) {
-        await Promise.race([sessions.get(id)?.dispose(), new Promise((r) => setTimeout(r, 10_000))]);
+      portable: (id) => sessions.get(id)?.portable ?? false,
+      async close(id, leave) {
+        const session = sessions.get(id);
+        const engine = leave ? await session?.leave() : await Promise.race([session?.dispose(), new Promise<void>((r) => setTimeout(r, 10_000))]);
         sessions.delete(id);
+        return engine ?? null;
       },
       handle: handleHeld,
       empty() {
@@ -2618,12 +2707,22 @@ async function start(): Promise<void> {
     // Queue whatever was mid-turn BEFORE disposing, or closing the query
     // destroys the only evidence that work was in progress.
     let parked = 0;
-    for (const session of sessions.values()) if (session.parkForRestart()) parked++;
+    // What can go on without this process does, and the next one takes it up.
+    const goingOn = [...sessions.values()].filter((s) => s.portable);
+    if (goingOn.length) {
+      logLine(`leaving ${goingOn.length} chat(s) running for the next daemon`);
+      try {
+        fs.writeFileSync(leftPath, JSON.stringify(goingOn.filter(({ activity: a }) => a.running || a.agents > 0 || a.background > 0).map((s) => s.meta.id)));
+      } catch (err) {
+        logLine(`could not note them down: ${String(err)}`);
+      }
+    }
+    for (const session of sessions.values()) if (!goingOn.includes(session) && session.parkForRestart()) parked++;
     if (parked) logLine(`queued ${parked} in-flight turn(s) to continue after restart`);
     // Give SDK teardown a bounded moment: exiting immediately after dispose()
     // skipped it entirely and orphaned `claude` children on every kill cycle.
     for (const f of [`${process.pid}.sock`, `${process.pid}.http.sock`]) fs.rmSync(path.join(heldDir, f), { force: true });
-    void Promise.allSettled([...sessions.values()].map((s) => s.dispose())).then(finish);
+    void Promise.allSettled([...sessions.values()].map((s) => (goingOn.includes(s) ? s.leave() : s.dispose()))).then(finish);
     setTimeout(finish, SHUTDOWN_GRACE_MS).unref();
   };
   process.on('SIGINT', () => shutdown('SIGINT'));

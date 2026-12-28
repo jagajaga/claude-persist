@@ -6,6 +6,7 @@
  * The main agent names the task by putting `[task:<id>]` in the subagent's
  * prompt. A subagent's own helpers belong to the task it belongs to.
  */
+import { fieldsOf, setFields } from './engines.js';
 import type { BoardAgent } from '@claude-persist/shared';
 
 const MAX_LINKS = 500;
@@ -46,6 +47,8 @@ interface Live extends BoardAgent {
   runId?: string;
   background: boolean;
 }
+
+const KEPT = ['calls', 'live', 'links', 'doing', 'commands', 'listed', 'ordersGiven'] as const;
 
 export class LiveAgents {
   private readonly live = new Map<string, Live>();
@@ -247,6 +250,15 @@ export class LiveAgents {
     this.ordersGiven++;
     if (what) this.doing.set(to, what.slice(0, 100));
     else this.doing.delete(to);
+  }
+
+  /** All of it as plain data, for the daemon that goes on with this chat. */
+  freeze(): Record<string, unknown> {
+    return fieldsOf(this, KEPT);
+  }
+
+  thaw(from: Record<string, unknown>): void {
+    setFields(this, KEPT, from);
   }
 
   /** Claude's process is gone, and its agents with it. Their tasks are remembered for a resume. */

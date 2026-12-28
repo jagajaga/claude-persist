@@ -9,7 +9,8 @@
 import { asClaudeTool } from './geminiTools.js';
 import type { ChatEvent, EffortLevel, EngineModel } from '@claude-persist/shared';
 import type { SessionMeta } from './registry.js';
-import { AcpConnection, AcpError, type AcpCommand } from './acp.js';
+import { AcpConnection, AcpError, type AcpCommand, type AcpProcess } from './acp.js';
+import { fieldsOf, setFields, type EngineProcess } from './engines.js';
 import { BOARD_INSTRUCTIONS, BOARD_SERVER } from './boardMcp.js';
 import { MAC_SERVER, macAllows } from './macMcp.js';
 import { GEMINI_EFFORT_ORDER, groupGeminiModels, splitGeminiModelId } from './gemini.js';
@@ -67,6 +68,8 @@ export interface GeminiHost {
   askPermission(toolName: string, input: Record<string, unknown>): Promise<boolean>;
   /** Anything still waiting for an answer is moot: answer it no. */
   cancelPermissions(): void;
+  /** Starts agy where it outlives this daemon; without it, as a child of this one. */
+  startEngine?(command: AcpCommand, cwd: string, env: NodeJS.ProcessEnv): EngineProcess;
   /** Agy said something: the turn is alive (for the stall watchdog and `busy`). */
   touch(): void;
   /** A subagent, swarm, or command started/updated or finished. */
@@ -248,6 +251,13 @@ class Turn {
   readonly finished = new Set<string>();
 }
 
+/** What a runner has to know to go on where another left off. */
+const KEPT = [
+  'sessionId', 'inFlight', 'prompts', 'burstError', 'burstStopReason', 'burstTurnTokens', 'used', 'size', 'currentModel', 'currentEffort',
+  'defaultModel', 'defaultEffort', 'supportedEfforts', 'activeTools',
+] as const;
+const KEPT_TURN = ['message', 'thought', 'lastText', 'started', 'finished'] as const;
+
 export class GeminiRunner {
   private conn: AcpConnection | null = null;
   private sessionId: string | null = null;
@@ -258,6 +268,8 @@ export class GeminiRunner {
   private readonly openingQueue: Array<() => AcpBlock[]> = [];
   /** Number of `session/prompt` calls currently in flight on `agy`. */
   private inFlight = 0;
+  /** The ids of those calls. */
+  private readonly prompts = new Set<number>();
   private draining = false;
   private burstError: string | null = null;
   private burstStopReason = 'end_turn';
@@ -316,6 +328,35 @@ export class GeminiRunner {
     }
     this.openingQueue.push(build);
     void this.openAndDrain();
+  }
+
+  /** Everything needed to go on from here in another process; null in the middle of something only this one can finish. */
+  freeze(): Record<string, unknown> | null {
+    if (!this.conn?.kept || !this.conn.alive || !this.sessionId || this.opening || this.draining || this.openingQueue.length) return null;
+    // What a finished tool was called with is not asked for again.
+    const started = new Map([...this.turn.started].map(([id, t]) => [id, this.turn.finished.has(id) ? { ...t, input: {} } : t]));
+    return { ...fieldsOf(this, KEPT), nextId: this.conn.next, turn: fieldsOf({ ...this.turn, started }, KEPT_TURN) };
+  }
+
+  /** The process, when it can outlive this one. */
+  get kept(): EngineProcess | null {
+    return this.conn?.kept ?? null;
+  }
+
+  /** Go on with a running agy where the runner that froze this left off. */
+  thaw(from: Record<string, unknown>, join: EngineProcess): void {
+    setFields(this, KEPT, from);
+    setFields(this.turn, KEPT_TURN, from.turn as Record<string, unknown>);
+    const conn = this.connect({ join, nextId: Number(from.nextId) });
+    for (const id of [...this.prompts]) this.awaitPrompt(id, conn.answerTo(id));
+    if (!this.running) this.armIdle();
+  }
+
+  /** Let go of the process without ending it. */
+  letGo(): void {
+    this.generation++;
+    this.clearIdle();
+    this.conn = null;
   }
 
   /** Stop the turn under way (session/cancel); pending startup prompts are dropped. */
@@ -403,6 +444,7 @@ export class GeminiRunner {
     this.generation++;
     this.openingQueue.length = 0;
     this.inFlight = 0;
+    this.prompts.clear();
     this.clearIdle();
     this.clearActiveTools();
     // Nobody is left to act on an answer: tell the clients showing the question.
@@ -485,9 +527,15 @@ export class GeminiRunner {
       this.burstTurnTokens = 0;
     }
     this.inFlight++;
+    const prompt = build();
+    const id = conn.next;
+    this.prompts.add(id);
+    this.awaitPrompt(id, conn.request('session/prompt', { sessionId: this.sessionId, prompt }));
+  }
+
+  private awaitPrompt(id: number, answer: Promise<Record<string, unknown>>): void {
     const gen = this.generation;
-    void conn
-      .request('session/prompt', { sessionId: this.sessionId, prompt: build() })
+    void answer
       .then((result) => {
         if (gen !== this.generation) return;
         const usage = obj(result.usage);
@@ -507,6 +555,7 @@ export class GeminiRunner {
       })
       .finally(() => {
         if (gen !== this.generation) return;
+        this.prompts.delete(id);
         this.inFlight--;
         if (this.inFlight > 0 || this.openingQueue.length > 0) return;
         this.flush();
@@ -536,10 +585,9 @@ export class GeminiRunner {
     return this.opening;
   }
 
-  private async open(): Promise<AcpConnection> {
+  private connect(kept?: AcpProcess): AcpConnection {
     const meta = this.host.meta;
-    const cwd = this.host.workingDirectory();
-    const conn = new AcpConnection(this.command, cwd, {
+    const conn: AcpConnection = new AcpConnection(this.command, this.host.workingDirectory(), {
       notification: (method, params) => {
         if (this.conn !== conn) return;
         this.host.touch();
@@ -559,8 +607,15 @@ export class GeminiRunner {
         this.conn = null;
         this.sessionId = null;
       },
-    }, { CLAUDE_PERSIST_SESSION: meta.id });
+    }, { CLAUDE_PERSIST_SESSION: meta.id }, 'Antigravity', kept);
     this.conn = conn;
+    return conn;
+  }
+
+  private async open(): Promise<AcpConnection> {
+    const meta = this.host.meta;
+    const cwd = this.host.workingDirectory();
+    const conn = this.connect(this.host.startEngine && { start: (command, dir, env) => this.host.startEngine!(command, dir, env) });
     this.used = undefined;
     this.size = undefined;
     await conn.request('initialize', {

@@ -117,31 +117,61 @@ export function holderIsIdentified(holder: LockHolder | null): boolean {
 }
 
 /**
+ * Create the lock with its text already in it, or return false because there is
+ * one. Created first and written second, it is empty for a moment, and a daemon
+ * starting in that moment takes it for a leftover and removes it.
+ */
+function createLock(lockFile: string, pid: number): boolean {
+  const own = `${lockFile}.${process.pid}`;
+  try {
+    fs.writeFileSync(own, lockText(pid));
+    try {
+      fs.linkSync(own, lockFile);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') return false;
+      // A file system without links: exclusive all the same, if not in one step.
+      fs.writeFileSync(lockFile, lockText(pid), { flag: 'wx' });
+    }
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    throw err;
+  } finally {
+    fs.rmSync(own, { force: true });
+  }
+}
+
+/**
+ * Remove a leftover lock. One daemon at a time, and only the lock that was read:
+ * without that, one of several starting together removes the lock the first of
+ * them has just taken.
+ */
+function removeLeftover(lockFile: string, text: string): void {
+  const turn = `${lockFile}.clearing`;
+  if (!createLock(turn, process.pid)) {
+    if (!holderIsRunning(readLockHolder(turn))) fs.rmSync(turn, { force: true });
+    return;
+  }
+  if (readLock(lockFile) === text) fs.rmSync(lockFile, { force: true });
+  fs.rmSync(turn, { force: true });
+}
+
+const pause = (ms: number): unknown => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/**
  * Take exclusive ownership, or return false because someone else holds it.
  *
- * A lock left behind by a SIGKILLed daemon is cleared and retried once —
+ * A lock left behind by a SIGKILLed daemon is cleared and retried —
  * without that, one crash would wedge every future daemon out permanently.
  */
 export function acquireLock(lockFile: string = defaultLockPath, pid = process.pid): boolean {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const fd = fs.openSync(lockFile, 'wx');
-      try {
-        fs.writeSync(fd, lockText(pid));
-      } finally {
-        fs.closeSync(fd);
-      }
-      return true;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-    }
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (attempt > 1) pause(5);
+    if (createLock(lockFile, pid)) return true;
+    const text = readLock(lockFile);
     const holder = readLockHolder(lockFile);
     if (holder && holder.pid !== pid && holderIsRunning(holder)) return false;
-    try {
-      fs.unlinkSync(lockFile);
-    } catch {
-      // another daemon cleared it first; the retry finds out who won
-    }
+    removeLeftover(lockFile, text);
   }
   return false;
 }

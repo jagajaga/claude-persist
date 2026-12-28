@@ -146,6 +146,9 @@ export function startGateway<Handle>(opts: GatewayOptions<Handle>): Promise<Gate
   });
 
   const wss = new WebSocketServer({ server, maxPayload, perMessageDeflate: true });
+  // It repeats the server's errors, and one nobody listens to is thrown: a taken
+  // port would then never reach the caller, who is to try again.
+  wss.on('error', () => undefined);
   /**
    * Heartbeats missed in a row. Anything arriving counts as alive, not only a
    * pong: a phone in the middle of sending a big frame cannot get its pong

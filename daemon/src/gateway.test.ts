@@ -39,6 +39,15 @@ function nextMessage(ws: WebSocket): Promise<Record<string, unknown>> {
   return new Promise((resolve) => ws.once('message', (d) => resolve(JSON.parse(String(d)))));
 }
 
+test('a taken port is said to the caller, who can try again', async () => {
+  const d = fakeDaemon();
+  const first = await startGateway({ port: 0, handlers: d.handlers });
+  await assert.rejects(startGateway({ port: first.port, handlers: d.handlers }), { code: 'EADDRINUSE' });
+  await first.close();
+  const second = await startGateway({ port: first.port, handlers: d.handlers });
+  await second.close();
+});
+
 test('ws: a request gets its response, matched by id', async () => {
   const d = fakeDaemon();
   const gw = await startGateway({ port: 0, handlers: d.handlers });

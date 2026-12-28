@@ -139,7 +139,7 @@ with `pkill -f 'claude-persist.*daemon/dist/(main|keeper).js'`, and delete
 ```bash
 npm install
 npm run build          # tsc for shared, daemon and extension
-npm test               # 945 daemon + 371 extension tests
+npm test               # 960 daemon + 371 extension tests
 ./scripts/package.sh   # -> claude-persist-<version>.vsix, no bundled runtime
 ```
 
@@ -341,6 +341,14 @@ the container and restart it:
 ```yaml
 cap_add: [SYS_RESOURCE, SYS_NICE]   # docker compose; or --cap-add for docker run
 ```
+
+The kernel only steps in once nothing can be freed, and a machine with swap can
+stand still for a long time before that. So on Linux, with `protect` set, the
+daemon also looks at memory twice a second. At three quarters of the
+container's limit, or with less than 3 GB (at most a tenth) left on the
+machine, it ends the largest command a chat has started, and says so in
+`daemon.log`. Chats themselves, the editor and your own terminals are never
+touched, and nor is a command under half a gigabyte.
 
 ### Optional: daemon under systemd
 

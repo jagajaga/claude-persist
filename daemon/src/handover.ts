@@ -279,6 +279,8 @@ export class HeldChats {
   private received(file: string, m: Json): void {
     if (m.kind === 'held_state') {
       const state = m.state as HeldState;
+      // A chat it let go of, or never had: up to 1.0.200 an older version could open one again as it left.
+      if (!this.states.has(state.sessionId)) return;
       this.states.set(state.sessionId, { ...state, holder: file });
       this.on.state(state);
     } else if (m.kind === 'held_released') {

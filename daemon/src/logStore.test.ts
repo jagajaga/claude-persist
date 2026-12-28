@@ -8,6 +8,7 @@ import {
   ROTATE_THRESHOLD,
   allLogFiles,
   archiveLogPath,
+  countAhead,
   listArchiveGenerations,
   loadTailAndCount,
   readLinesSync,
@@ -211,6 +212,71 @@ test('readRange: an empty log yields nothing', () => {
   const dir = tmpDir();
   const out = readRange([path.join(dir, 'nope.jsonl')], 0, 10);
   assert.deepEqual(out, []);
+});
+
+// ---------------------------------------------------------------- remembered counts
+
+/** Three archives of 10 events and an active file of 5. */
+function longChat(): { dir: string; files: string[] } {
+  const dir = tmpDir();
+  for (let gen = 0; gen < 3; gen++) {
+    writeLines(path.join(dir, 'sess.jsonl'), Array.from({ length: 10 }, (_, i) => line(persisted(gen * 10 + i))));
+    rotateActiveLog('sess', dir);
+  }
+  writeLines(path.join(dir, 'sess.jsonl'), Array.from({ length: 5 }, (_, i) => line(persisted(30 + i))));
+  return { dir, files: allLogFiles('sess', dir) };
+}
+const seqs = (events: PersistedEvent[]): number[] => events.map((e) => e.seq);
+const span = (from: number, to: number): number[] => Array.from({ length: to - from }, (_, i) => from + i);
+/** Same size, nothing in it: whoever reads the file notices. */
+const blank = (file: string): void => fs.writeFileSync(file, '\n'.repeat(fs.statSync(file).size));
+
+test('a chat opened again reads only what it shows: its older archives are not read twice', () => {
+  const { files } = longChat();
+  const first = loadTailAndCount(files, 12);
+  assert.deepEqual([first.count, first.perFile, seqs(first.tail)], [35, [10, 10, 10, 5], span(23, 35)]);
+  blank(files[0]!);
+  blank(files[1]!);
+  assert.deepEqual(loadTailAndCount(files, 12), first);
+  // Scrolling back passes over them too.
+  assert.deepEqual(seqs(readRange(files, 20, 24)), span(20, 24));
+});
+
+test('remembered counts: the tail still reaches back over as many archives as it needs', () => {
+  const { files } = longChat();
+  loadTailAndCount(files, 1);
+  assert.deepEqual(seqs(loadTailAndCount(files, 28).tail), span(7, 35));
+  assert.deepEqual(seqs(loadTailAndCount(files, 100).tail), span(0, 35));
+  for (const [from, to] of [[0, 35], [9, 11], [10, 20], [29, 31], [34, 99]] as const) assert.deepEqual(seqs(readRange(files, from, to)), span(from, Math.min(to, 35)));
+});
+
+test('remembered counts: the active file is always read, and an archive of another size is counted again', () => {
+  const { dir, files } = longChat();
+  loadTailAndCount(files, 2);
+  fs.appendFileSync(files[3]!, `${line(persisted(35))}\n`);
+  assert.equal(loadTailAndCount(files, 2).count, 36);
+  writeLines(files[0]!, [line(persisted(0))]);
+  assert.deepEqual(loadTailAndCount(files, 2).perFile, [1, 10, 10, 6]);
+  // Unreadable: counted anew.
+  for (const bad of ['{', '[]', 'null', '{"1":7,"2":["x"]}']) {
+    fs.writeFileSync(path.join(dir, 'sess.counts.json'), bad);
+    assert.deepEqual(loadTailAndCount(files, 2).perFile, [1, 10, 10, 6]);
+  }
+});
+
+test('countAhead: counts the archives of the newest chats, and stops when its time is up', () => {
+  const { dir, files } = longChat();
+  writeLines(path.join(dir, 'older.jsonl'), [line(persisted(0))]);
+  rotateActiveLog('older', dir);
+  writeLines(path.join(dir, 'older.jsonl'), [line(persisted(1))]);
+  fs.utimesSync(path.join(dir, 'older.jsonl'), 1, 1);
+  countAhead(5, -1, dir);
+  assert.ok(!fs.existsSync(path.join(dir, 'sess.counts.json')));
+  countAhead(1, 5000, dir);
+  assert.ok(!fs.existsSync(path.join(dir, 'older.counts.json')));
+  for (const f of files.slice(0, 3)) blank(f);
+  assert.equal(loadTailAndCount(files, 5).count, 35);
+  countAhead(5, 5000, path.join(dir, 'nothing-here'));
 });
 
 // ---------------------------------------------------------------- rotation

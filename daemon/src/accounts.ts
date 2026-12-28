@@ -2,6 +2,7 @@
 // the SDK at (via CLAUDE_CONFIG_DIR). An "account" is any dir containing a
 // `.credentials.json`. The default account is the env left unset (SDK falls
 // back to ~/.claude); extra accounts live under ~/.claude-accounts/<name>/.
+import { look } from './oneLook.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -546,7 +547,7 @@ export class AccountsStore {
 
   /** null = default account (no CLAUDE_CONFIG_DIR override). */
   get active(): string | null {
-    return this.effectiveActive();
+    return look(this, 'active', () => this.effectiveActive());
   }
 
   /** The active dir as a concrete path, for callers (like ensureSdkTranscript) that need one. */
@@ -560,6 +561,10 @@ export class AccountsStore {
   }
 
   list(): AccountInfo[] {
+    return look(this, 'list', () => this.read());
+  }
+
+  private read(): AccountInfo[] {
     const active = this.effectiveActive();
     return scanAccounts(this.claudeDir, this.accountsDir, undefined, this.identity).map((a) => ({
       ...a,

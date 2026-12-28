@@ -8,6 +8,7 @@
 // are symlinked from the default account while credentials (`google_accounts.json`,
 // `antigravity-cli/antigravity-oauth-token`, `antigravity-cli/cache`, etc.) stay
 // strictly isolated per account.
+import { look } from './oneLook.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -205,7 +206,7 @@ export class GeminiAccountsStore {
 
   /** null = default account (`~/.gemini`, no `--gemini-dir` override). */
   get active(): string | null {
-    return this.effectiveActive();
+    return look(this, 'active', () => this.effectiveActive());
   }
 
   activeConcreteDir(): string {
@@ -217,6 +218,10 @@ export class GeminiAccountsStore {
   }
 
   list(): GeminiAccountInfo[] {
+    return look(this, 'list', () => this.read());
+  }
+
+  private read(): GeminiAccountInfo[] {
     const active = this.effectiveActive();
     return scanGeminiAccounts(this.geminiDir, this.accountsDir, this.identity).map((a) => {
       const email = geminiAccountEmail(a.configDir, this.geminiDir);

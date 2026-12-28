@@ -57,6 +57,7 @@ import { AccountUsageStore, CodexUsageStore, GeminiUsageStore } from './accountU
 import type { ChatView, Hands, HandsHost } from './hands.js';
 import { baseDir, heldDir, enginesDir, versionsDir, handsConfigPath, handsJobsPath, boardPath, talkPath, ensureDirs, gatewayPort, gatewayProtect, socketPath, socketIsFile, lockPath, sessionLogPath, logPath, pendingTurnSessionIds, pendingTurnPath, leftPath } from './paths.js';
 import { isAlive, lockText, releaseLock } from './lock.js';
+import { inOneLook } from './oneLook.js';
 import { claimOwnership } from './ownership.js';
 import { Registry, type SessionMeta } from './registry.js';
 import { DaemonSession } from './session.js';
@@ -1824,7 +1825,7 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
         ...(handOver ? { handover: HANDOVER } : {}),
       } satisfies HelloResult;
     case 'listSessions':
-      return registry.list().map((meta) => sessionInfo(meta.id));
+      return inOneLook(() => registry.list().map((meta) => sessionInfo(meta.id)));
     case 'createSession': {
       const meta = registry.create(req.cwd, req.title);
       if (req.engine === 'codex') startCodexInstall();

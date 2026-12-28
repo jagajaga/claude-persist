@@ -68,6 +68,11 @@ const IDLE_POLL_MS = 30_000;
  */
 const UPGRADE_DEFER_LIMIT_MS = 2 * 60 * 60_000;
 
+/** How the daemon hands over to a newer one (HANDOVER in daemon/src/handover.ts). */
+const HANDOVER = 1;
+/** How long a newer daemon has to take over before the older is stopped instead. */
+const TAKEOVER_MS = 8_000;
+
 const HELLO_TIMEOUT_MS = 5_000;
 /** Total budget for connect(), including killing and replacing an outdated daemon. */
 const CONNECT_ATTEMPTS = 40;
@@ -301,6 +306,22 @@ export class DaemonClient {
       this.stopIdleWatch();
       return;
     }
+    // It can hand over without a chat noticing: no need to wait or to stop it.
+    if (info.handover === HANDOVER && info.protocolVersion <= EXPECTED_PROTOCOL && this.startTakeover(info.pid)) {
+      if (!outdated.urgent) {
+        // Still on the old one by then: it is replaced when nothing runs.
+        setTimeout(() => {
+          void this.serving().then((pid) => {
+            if (pid === info.pid) this.deferUpgrade(outdated.reason, info.pid);
+          });
+        }, TAKEOVER_MS).unref();
+        return;
+      }
+      const old = this.socket;
+      this.socket = null;
+      old?.destroy();
+      throw new Error(`${outdated.reason} — updating`);
+    }
     // Out of date but still usable: let the running turns finish first.
     if (!outdated.urgent) {
       let busy = false;
@@ -348,8 +369,35 @@ export class DaemonClient {
     return stalenessOf(info, EXPECTED_PROTOCOL, this.version);
   }
 
+  /** Shared by every connection of this window: each reconnect makes a new client. */
+  private static takeover: { pid: number; at: number } | null = null;
+
+  /**
+   * Start our version beside the one running; it takes over by itself and this
+   * connection ends as in any disconnect. False when that was tried and the old
+   * one is still the one answering: then it is replaced the old way.
+   */
+  private startTakeover(pid: number): boolean {
+    const tried = DaemonClient.takeover;
+    if (tried?.pid === pid) return Date.now() - tried.at < TAKEOVER_MS;
+    DaemonClient.takeover = { pid, at: Date.now() };
+    void this.spawnDaemon().catch((err: unknown) => {
+      this.lastSpawnError = err instanceof Error ? err : new Error(String(err));
+    });
+    return true;
+  }
+
   /** Set while an upgrade is waiting for every session to stop working. */
   private idleWatch: NodeJS.Timeout | null = null;
+
+  /** The daemon this connection leads to now, which is not always the one it was made to. */
+  private async serving(): Promise<number | null> {
+    try {
+      return (await this.request<HelloResult>({ op: 'hello', protocolVersion: EXPECTED_PROTOCOL }, HELLO_TIMEOUT_MS)).pid;
+    } catch {
+      return null;
+    }
+  }
 
   private async anySessionRunning(): Promise<boolean> {
     const sessions = await this.request<Array<{ status?: string; busy?: boolean }>>({
@@ -388,7 +436,11 @@ export class DaemonClient {
         // A turn still running hours later is stuck rather than working, and a
         // stuck turn is exactly what a newer build may be carrying the fix for.
         if (busy && Date.now() - since < UPGRADE_DEFER_LIMIT_MS) return;
+        const serving = await this.serving();
+        if (serving === null) return;
         this.stopIdleWatch();
+        // It handed over meanwhile, and may still be finishing chats.
+        if (serving !== pid) return;
         try {
           process.kill(pid, 'SIGTERM');
         } catch {
@@ -423,7 +475,10 @@ export class DaemonClient {
       throw new Error(`Daemon entry not found: ${this.daemonEntry}`);
     }
     fs.mkdirSync(baseDir, { recursive: true });
-    const child = spawn(process.execPath, [this.daemonEntry], {
+    // The launcher takes over from a running older daemon, and runs ours from a
+    // copy that outlives this extension's folder.
+    const launcher = path.join(path.dirname(this.daemonEntry), 'launch.js');
+    const child = spawn(process.execPath, [fs.existsSync(launcher) ? launcher : this.daemonEntry], {
       detached: true,
       stdio: 'ignore',
       env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },

@@ -27,6 +27,8 @@ export interface HelloResult {
    * since sat unused on disk.
    */
   version?: string | null;
+  /** It can hand its clients and chats over to a newer daemon without a restart (see handover.ts): the version of how. */
+  handover?: number;
 }
 
 export type SessionStatus = 'idle' | 'running' | 'error';

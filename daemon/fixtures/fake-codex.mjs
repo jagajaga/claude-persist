@@ -32,6 +32,10 @@
 //                           FAKE_CODEX_LATE_MS (400) later.
 //   FAKE_CODEX_ELICIT       a turn calls an MCP tool: Codex asks to run it (an elicitation with no
 //                           fields), then the server's form (fields of every kind), as recorded
+//   FAKE_CODEX_WORK         a folder: a turn streams a tick every 50 ms until <folder>/finish-<text of
+//                           the message> exists, and each file call-<name>.json put there is sent to the
+//                           thread's MCP server of that name, the answer written to answer-<name>.json.
+//                           Threads are remembered there, as Codex does on disk.
 //   FAKE_CODEX_REPLAY       a turn replays the real recorded one (codex-app-server-recording.jsonl:
 //                           gpt-5.6-luna listing a folder, writing hello.txt and touching a file
 //                           outside the workspace, both asked for), waiting for our answers
@@ -179,6 +183,31 @@ async function runTurn(threadId, turnId, input, cwd) {
       if (interrupted) r();
     });
     return end('interrupted');
+  }
+
+  if (process.env.FAKE_CODEX_WORK) {
+    const dir = process.env.FAKE_CODEX_WORK;
+    const said = (input.find((i) => i.type === 'text')?.text ?? '').trim().split('\n').at(-1);
+    fs.appendFileSync(path.join(dir, 'turns'), `${process.pid} ${said}\n`);
+    started(threadId, turnId, { type: 'agentMessage', id: msgId, text: '', phase: null });
+    let ticks = 0;
+    const servers = threads.get(threadId)?.servers ?? {};
+    while (!interrupted && !fs.existsSync(path.join(dir, `finish-${said}`))) {
+      notify('item/agentMessage/delta', { threadId, turnId, itemId: msgId, delta: `tick${ticks++} ` });
+      for (const name of Object.keys(servers)) {
+        const file = path.join(dir, `call-${name}.json`);
+        if (!fs.existsSync(file)) continue;
+        const body = fs.readFileSync(file, 'utf8');
+        fs.unlinkSync(file);
+        void fetch(servers[name].url, { method: 'POST', headers: { 'content-type': 'application/json' }, body })
+          .then((r) => r.text(), (err) => `failed: ${err}`)
+          .then((text) => fs.writeFileSync(path.join(dir, `answer-${name}.json`), text));
+      }
+      await sleep(50);
+    }
+    if (interrupted) return end('interrupted');
+    completed(threadId, turnId, { type: 'agentMessage', id: msgId, text: `Done with ${said}.`, phase: 'final_answer' });
+    return end('completed');
   }
 
   if (process.env.FAKE_CODEX_SUBAGENT) {
@@ -468,8 +497,9 @@ async function handle(msg) {
     case 'model/list':
       return reply(MODELS);
     case 'thread/start': {
-      const t = { id: uuid(), named: false };
+      const t = { id: uuid(), named: false, servers: params.config?.mcp_servers ?? {} };
       threads.set(t.id, t);
+      if (process.env.FAKE_CODEX_WORK) fs.appendFileSync(path.join(process.env.FAKE_CODEX_WORK, 'threads'), `${t.id}\n`);
       reply(threadAnswer(thread(t.id, { cwd: params.cwd }), params));
       notify('thread/started', { thread: thread(t.id) });
       notify('mcpServer/startupStatus/updated', { threadId: null, name: 'taskboard', environmentId: null, status: 'ready', error: null, failureReason: null });
@@ -480,6 +510,8 @@ async function handle(msg) {
         writerBusy--;
         return refuse(`thread ${params.threadId} already has an active writer`);
       }
+      const kept = process.env.FAKE_CODEX_WORK && path.join(process.env.FAKE_CODEX_WORK, 'threads');
+      if (kept && fs.existsSync(kept) && fs.readFileSync(kept, 'utf8').includes(params.threadId)) threads.set(params.threadId, { id: params.threadId, named: true, servers: params.config?.mcp_servers ?? {} });
       if (process.env.FAKE_CODEX_RESUME_FAIL || !threads.has(params.threadId)) return refuse(`no rollout found for thread id ${params.threadId}`);
       return reply(threadAnswer(thread(params.threadId), params));
     }

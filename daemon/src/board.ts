@@ -276,6 +276,11 @@ export class Boards {
     return board;
   }
 
+  /** Read again when next asked for: another version of the daemon has been writing it. */
+  forget(sessionId: string): void {
+    this.cache.delete(sessionId);
+  }
+
   /** Throws the reason when the update does not make sense; the board is then unchanged. */
   update(sessionId: string, update: BoardUpdate, chatSeq: number): Board {
     const before = this.get(sessionId) ?? emptyBoard();

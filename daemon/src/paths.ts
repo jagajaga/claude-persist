@@ -34,6 +34,9 @@ function pipeSuffix(home: string): string {
 }
 /** Holds the owning pid; created with O_EXCL so only one daemon can win it. */
 export const lockPath = path.join(baseDir, 'daemon.lock');
+/** Where older versions still finishing chats are reached (see handover.ts), and the copies versions run from. */
+export const heldDir = path.join(baseDir, 'held');
+export const versionsDir = path.join(baseDir, 'versions');
 export const registryPath = path.join(baseDir, 'registry.json');
 export const sessionsDir = path.join(baseDir, 'sessions');
 export const logPath = path.join(baseDir, 'daemon.log');

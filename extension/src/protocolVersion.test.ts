@@ -30,6 +30,10 @@ function readConstant(relPath: string, name: string): number {
   return Number(match[1]);
 }
 
+test('the extension asks for the handover the daemon knows', () => {
+  assert.equal(readConstant('extension/src/daemonClient.ts', 'HANDOVER'), readConstant('daemon/src/handover.ts', 'HANDOVER'));
+});
+
 test('EXPECTED_PROTOCOL matches shared PROTOCOL_VERSION', () => {
   const shared = readConstant('shared/src/protocol.ts', 'PROTOCOL_VERSION');
   const extension = readConstant('extension/src/daemonClient.ts', 'EXPECTED_PROTOCOL');

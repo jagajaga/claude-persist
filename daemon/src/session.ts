@@ -507,6 +507,8 @@ export class DaemonSession {
       isQuestion: boolean;
       /** A form an engine is waiting on: answered no when its turn stops, as a permission is. */
       cancellable?: boolean;
+      /** Asked by the server itself, which can ask again wherever the chat is open: holds up no move. */
+      movable?: boolean;
       settle: (allow: boolean, message?: string, answers?: Record<string, string>) => void;
     }
   >();
@@ -1521,6 +1523,31 @@ export class DaemonSession {
   }
 
   /**
+   * Can this chat be closed here and opened by another daemon with nothing
+   * lost? Stricter than `!busy`: also no agent or background command, however
+   * quiet, and no card an engine waits on. A turn waiting for a limit is only a
+   * time on disk, though it shows as running.
+   */
+  get movable(): boolean {
+    if ([...this.pendingPermissions.values()].some((p) => !p.movable)) return false;
+    if ((this.hasLevelSignal && this.agents.size > 0) || this.liveAgents.list().length > 0 || this.liveAgents.listCommands().length > 0) return false;
+    if (this.pending) return this.retryTimer !== null;
+    return !this.busy;
+  }
+
+  /** Has it anything open that ends with this process? */
+  get open(): boolean {
+    return this.activeQuery !== null || this.gemini !== null || this.codex !== null || !this.movable;
+  }
+
+  /** The process that ran this chat died with its turn under way: carry on, as after a restart. */
+  resumeLost(): void {
+    if (fs.existsSync(pendingTurnPath(this.meta.id))) return this.restorePending();
+    this.status = 'running';
+    if (this.parkForRestart()) this.scheduleRetry();
+  }
+
+  /**
    * What is running, as the owner would count it. Unlike `busy` it goes by
    * what Claude reports starting and ending, so it does not lapse when agents
    * are quiet.
@@ -2369,8 +2396,9 @@ export class DaemonSession {
     questions: Extract<ChatEvent, { type: 'question_request' }>['questions'],
     settle: (allow: boolean, answers?: Record<string, string>) => void,
     raise = true,
+    movable = false,
   ): void {
-    this.pendingPermissions.set(requestId, { isQuestion: true, settle: (allow, _message, answers) => settle(allow, answers) });
+    this.pendingPermissions.set(requestId, { isQuestion: true, movable, settle: (allow, _message, answers) => settle(allow, answers) });
     if (raise) this.appendEvent({ type: 'question_request', requestId, questions });
   }
 

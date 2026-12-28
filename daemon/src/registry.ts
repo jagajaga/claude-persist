@@ -122,6 +122,8 @@ export interface SessionMeta {
 export class Registry {
   private sessions = new Map<string, SessionMeta>();
   private readonly filePath: string;
+  /** Set once the file belongs to a newer daemon: what changes here is told to it, not written. */
+  handedOver: (() => void) | null = null;
 
   constructor(filePath: string = registryPath) {
     this.filePath = filePath;
@@ -171,6 +173,7 @@ export class Registry {
    * which load() then treated as "start empty".
    */
   save(): void {
+    if (this.handedOver) return this.handedOver();
     const payload = JSON.stringify([...this.sessions.values()], null, 2);
     const tmp = `${this.filePath}.tmp-${process.pid}`;
     const fd = fs.openSync(tmp, 'w');
@@ -185,6 +188,17 @@ export class Registry {
       fs.closeSync(fd);
     }
     fs.renameSync(tmp, this.filePath);
+  }
+
+  /** A chat as another version of the daemon has it. The object stays the same: a session keeps hold of it. */
+  adopt(meta: SessionMeta): void {
+    const own = this.sessions.get(meta.id);
+    if (!own) {
+      this.sessions.set(meta.id, meta);
+      return;
+    }
+    for (const key of Object.keys(own)) if (!(key in meta)) delete (own as unknown as Record<string, unknown>)[key];
+    Object.assign(own, meta);
   }
 
   list(): SessionMeta[] {

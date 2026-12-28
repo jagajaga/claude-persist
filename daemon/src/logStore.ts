@@ -145,40 +145,147 @@ export interface TailAndCount {
 }
 
 /**
+ * How many events each archive holds. An archive never changes, and counting
+ * means parsing all of it: hundreds of megabytes for a long chat, each time
+ * the chat was opened. Kept in `<id>.counts.json` beside the archives, and
+ * believed only while the archive has the size it was counted at.
+ */
+class ArchiveCounts {
+  private readonly byFile = new Map<string, Record<string, [size: number, count: number]>>();
+  private readonly changed = new Set<string>();
+
+  /** Undefined for the active file, which still grows, and for an archive never counted. */
+  get(filePath: string): number | undefined {
+    const at = placeOf(filePath);
+    const entry = at && this.read(at.counts)[at.gen];
+    if (!Array.isArray(entry) || !Number.isInteger(entry[1]) || entry[0] !== sizeOf(filePath)) return undefined;
+    return entry[1];
+  }
+
+  set(filePath: string, count: number): void {
+    const at = placeOf(filePath);
+    const size = sizeOf(filePath);
+    if (!at || size === undefined) return;
+    this.read(at.counts)[at.gen] = [size, count];
+    this.changed.add(at.counts);
+  }
+
+  save(): void {
+    for (const file of this.changed) {
+      const tmp = `${file}.tmp-${process.pid}`;
+      try {
+        fs.writeFileSync(tmp, JSON.stringify(this.byFile.get(file)), { mode: 0o600 });
+        fs.renameSync(tmp, file);
+      } catch {
+        fs.rmSync(tmp, { force: true }); // counted again next time
+      }
+    }
+    this.changed.clear();
+  }
+
+  private read(file: string): Record<string, [number, number]> {
+    let known = this.byFile.get(file);
+    if (!known) {
+      known = {};
+      try {
+        const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) known = raw as Record<string, [number, number]>;
+      } catch {
+        // none yet, or not readable
+      }
+      this.byFile.set(file, known);
+    }
+    return known;
+  }
+}
+
+function placeOf(filePath: string): { counts: string; gen: string } | undefined {
+  const m = /^(.*)\.jsonl\.(\d+)$/s.exec(filePath);
+  return m ? { counts: `${m[1]}.counts.json`, gen: m[2]! } : undefined;
+}
+
+function sizeOf(filePath: string): number | undefined {
+  return fs.statSync(filePath, { throwIfNoEntry: false })?.size;
+}
+
+/**
  * Read just enough of a session's files to know its total event count and
- * keep the newest `maxTail` events resident. Never materializes more than
- * `maxTail` parsed events at once.
+ * keep the newest `maxTail` events resident: the newest files, and any archive
+ * not counted before. Never materializes more than `maxTail` events of a file.
  */
 export function loadTailAndCount(filePaths: string[], maxTail: number): TailAndCount {
-  let count = 0;
-  const tail: PersistedEvent[] = [];
+  const counts = new ArchiveCounts();
+  let tail: PersistedEvent[] = [];
   const perFile: number[] = [];
-  for (const filePath of filePaths) {
-    let fileCount = 0;
+  for (let i = filePaths.length - 1; i >= 0; i--) {
+    const filePath = filePaths[i]!;
+    const wanted = maxTail - tail.length;
+    const known = counts.get(filePath);
+    if (known !== undefined && (wanted <= 0 || known === 0)) {
+      perFile[i] = known;
+      continue;
+    }
+    let count = 0;
+    const newest: PersistedEvent[] = [];
     readLinesSync(filePath, (line) => {
       const event = parseLine(line);
       if (!event) return;
       count++;
-      fileCount++;
-      tail.push(event);
-      if (tail.length > maxTail) tail.shift();
+      if (wanted <= 0) return;
+      newest.push(event);
+      if (newest.length > wanted) newest.shift();
     });
-    perFile.push(fileCount);
+    perFile[i] = count;
+    if (known !== count) counts.set(filePath, count);
+    tail = newest.concat(tail);
   }
-  return { tail, count, perFile };
+  counts.save();
+  return { tail, count: perFile.reduce((n, c) => n + c, 0), perFile };
+}
+
+/**
+ * Counts the archives of the chats written to last, before this daemon serves
+ * anyone: the first update to a version that remembers them would otherwise
+ * stand still while the first app asks for its feed.
+ */
+export function countAhead(chats: number, budgetMs: number, dir: string = sessionsDir): void {
+  const until = Date.now() + budgetMs;
+  let ids: string[] = [];
+  try {
+    ids = fs
+      .readdirSync(dir)
+      .filter((f) => f.endsWith('.jsonl'))
+      .map((f) => ({ id: f.slice(0, -'.jsonl'.length), at: fs.statSync(path.join(dir, f), { throwIfNoEntry: false })?.mtimeMs ?? 0 }))
+      .sort((a, b) => b.at - a.at)
+      .slice(0, chats)
+      .map((f) => f.id);
+  } catch {
+    return; // no chats yet
+  }
+  for (const id of ids) {
+    if (Date.now() > until) return;
+    loadTailAndCount(listArchiveGenerations(id, dir).map((gen) => archiveLogPath(id, gen, dir)), 0);
+  }
 }
 
 /**
  * Read the valid events whose position (0-based, in file order across all
  * valid events) falls in `[start, end)`. Used for history older than the
  * in-memory tail — e.g. a "load earlier" request that reaches past what is
- * cached. Stops reading as soon as `end` is reached.
+ * cached. Passes over archives known to end before `start`, and stops reading
+ * as soon as `end` is reached.
  */
 export function readRange(filePaths: string[], start: number, end: number): PersistedEvent[] {
+  const counts = new ArchiveCounts();
   const out: PersistedEvent[] = [];
   let idx = 0;
   for (const filePath of filePaths) {
     if (idx >= end) break;
+    const known = counts.get(filePath);
+    if (known !== undefined && idx + known <= start) {
+      idx += known;
+      continue;
+    }
     readLinesSync(filePath, (line) => {
       const event = parseLine(line);
       if (!event) return;

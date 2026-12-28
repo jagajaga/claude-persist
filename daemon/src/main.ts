@@ -13,7 +13,7 @@ import { Boards } from './board.js';
 import { HANDOVER, HeldChats, Holding, MOVED, askToHandOver, httpSocketOf, makesWay, serveWire, type HeldState } from './handover.js';
 import { cleanVersions } from './stage.js';
 import { Engines, type EngineRef } from './engines.js';
-import { allLogFiles, loadTailAndCount } from './logStore.js';
+import { allLogFiles, countAhead, loadTailAndCount } from './logStore.js';
 import { isLoopbackRequest, handleBoardMcpRequest } from './boardMcp.js';
 import { handleMacMcpRequest } from './macMcp.js';
 import { assignWork, differences, mainTask, placed, taskWork, type Running } from './taskWork.js';
@@ -138,6 +138,8 @@ try {
  * opens instantly; "Load earlier" widens the window on demand.
  */
 const DEFAULT_REPLAY_LIMIT = 400;
+/** How many of the newest chats the feed is made of. */
+const FEED_SESSIONS = 30;
 
 /**
  * Started to take over (see handover.ts): from here on the older daemon serves
@@ -150,6 +152,7 @@ const takenOver = await (async (): Promise<{ mac?: MacOpen } | null> => {
   delete process.env.CLAUDE_PERSIST_TAKEOVER; // not for the engines started from here
   if (!wanted || !socketIsFile || !fs.existsSync(socketPath)) return null;
   if (gatewayPort() !== null) await import('./gateway.js').catch(() => undefined);
+  countAhead(FEED_SESSIONS, 3000);
   try {
     const got = await askToHandOver(socketPath, { pid: process.pid, entry: process.argv[1] ?? '', version: process.env.CLAUDE_PERSIST_VERSION ?? null });
     logLine('took over from the version before this one');
@@ -270,6 +273,8 @@ function activityChanged(sessionId: string): void {
   if (activityTimers.has(sessionId)) return;
   const timer = setTimeout(() => {
     activityTimers.delete(sessionId);
+    // Closed since, to go on in the newer daemon: telling its state would open it here again.
+    if (holding && !sessions.has(sessionId)) return;
     const activity = activityOf(sessionId);
     if (activity.agents > 0 !== withAgents.has(sessionId)) {
       if (activity.agents > 0) withAgents.add(sessionId);
@@ -1402,6 +1407,8 @@ function getSession(id: string): DaemonSession {
   if (arriving.has(id)) throw new Error('The server is taking this chat up again. Try again in a moment.');
   let session = sessions.get(id);
   if (!session) {
+    // What has gone to the newer daemon is opened there, and only there.
+    if (holding) throw new Error(MOVED);
     const meta = registry.get(id);
     if (!meta) throw new Error(`Unknown session: ${id}`);
     session = new DaemonSession(meta, callbacks);
@@ -1456,8 +1463,6 @@ const statsSampler = new StatsSampler();
 const tokenMeter = new TokenMeter();
 const processSampler = new ProcessSampler();
 
-/** Sessions worth reading for the feed: recently active ones, newest first. */
-const FEED_SESSIONS = 30;
 const FEED_PER_SESSION = 80;
 
 /**
@@ -2421,9 +2426,15 @@ async function start(): Promise<void> {
   renewing.unref();
   bind();
 
+  let guard: { stop(): void } | null = null;
   // The phone's way in. See gateway.ts; off unless gateway.json asks for it.
   const mobilePort = gatewayPort();
   if (mobilePort !== null && gatewayProtect()) {
+    if (process.platform === 'linux') {
+      void import('./memoryGuard.js').then(({ guardMemory }) => {
+        guard = guardMemory(logLine);
+      });
+    }
     void import('./rescue.js').then(({ protectRescuePath, rescueTargets, sweepInherited, SWEEP_MS }) => {
       const targets = rescueTargets(realProcSource);
       protectRescuePath(targets, logLine, undefined, () => {
@@ -2678,6 +2689,7 @@ async function start(): Promise<void> {
       void session.dispose();
     }
     holding = hold;
+    guard?.stop(); // the newer one's from now on
     // Whoever looks for a daemon now finds it starting, not missing.
     fs.writeFileSync(`${lockPath}.next`, lockText(next.pid));
     fs.renameSync(`${lockPath}.next`, lockPath);

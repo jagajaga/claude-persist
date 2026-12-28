@@ -231,6 +231,32 @@ test('an update during a turn: it goes on, is followed as before, and the chat m
   assert.ok(!/uncaught|unhandled/.test(m.log()), m.log());
 });
 
+test('idle chats open at an update are the new version\'s from then on: the old one opens none of them again as it leaves', { timeout: 60_000 }, async () => {
+  const m = await machine();
+  const old = m.start('1.0.1', false);
+  const phone = m.phone();
+  const chats: string[] = [];
+  for (let i = 0; i < 5; i++) chats.push((await phone.call<SessionInfo>('createSession', { cwd: m.work, title: `idle ${i}`, engine: 'codex' })).id);
+  for (const sessionId of chats) await phone.call('attach', { sessionId, sinceSeq: 0 });
+  // One at work keeps the old one for a second: long enough for what the others left behind to go off.
+  await phone.call('sendMessage', { sessionId: chats[0], text: 'long' });
+  await until('ticks', () => ticks(phone.got, chats[0]!).length > 3);
+  // Opening a chat counts its archives and leaves the count behind: that shows who was opened.
+  const file = (chat: string, end: string): string => path.join(m.home, '.claude-persist', 'sessions', `${chat}.${end}`);
+  for (const chat of chats) fs.writeFileSync(file(chat, 'jsonl.1'), '\n');
+  const next = m.start('1.0.2', true);
+  await until('the new one serving', async () => (await m.pidServing(phone).catch(() => 0)) === next.pid);
+  assert.ok(running(old.pid!));
+  assert.ok(fs.existsSync(file(chats[0]!, 'counts.json')), 'counted before it took over');
+  for (const chat of chats) fs.rmSync(file(chat, 'counts.json'), { force: true });
+  await until('the old one leaving', () => !running(old.pid!), 20_000);
+  assert.deepEqual(chats.slice(1).filter((chat) => fs.existsSync(file(chat, 'counts.json'))), []);
+  await until('word of it', () => / has left/.test(m.log()));
+  assert.doesNotMatch(m.log(), /still open/);
+  assert.doesNotMatch(m.log(), /uncaught|unhandled/);
+  for (const sessionId of chats) await phone.call('attach', { sessionId, sinceSeq: 0 });
+});
+
 test('two updates in a row, and an older version that crashes: its turn is taken up again', { timeout: 150_000 }, async () => {
   const m = await machine({ CLAUDE_PERSIST_KEEPER: '0' });
   const first = m.start('1.0.1', false);

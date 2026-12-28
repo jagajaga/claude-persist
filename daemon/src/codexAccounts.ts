@@ -7,6 +7,7 @@
 // Rotation, reserve and per-chat accounts work as they do for Claude and Gemini
 // (rotation.ts, chatAccounts.ts, reserve.ts): one quota per ChatGPT login, kept
 // by its 5-hour and weekly windows.
+import { look } from './oneLook.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -179,10 +180,14 @@ export class CodexAccountsStore {
 
   /** null = the default account (~/.codex). */
   get active(): string | null {
-    return this.effectiveActive();
+    return look(this, 'active', () => this.effectiveActive());
   }
 
   list(): CodexAccountInfo[] {
+    return look(this, 'list', () => this.read());
+  }
+
+  private read(): CodexAccountInfo[] {
     const active = this.effectiveActive();
     return scanCodexAccounts(this.accountsDir, this.identity, this.known).map((a) => {
       const home = this.homeOf(a.configDir);

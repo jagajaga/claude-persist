@@ -18,9 +18,12 @@ function read(...list: ChatEvent[]): Talk {
   return talk;
 }
 
-test('a reply is the last thing the main agent says in a turn, with what it answers', () => {
+test('each thing the main agent says is a reply as soon as it is said; helpers are left out', () => {
   const talk = read(you('How is it going?'), says('Checking…'), says('A helper’s words', 'helper'), says('All done.'), says('Later helper', 'helper'), end);
-  assert.deepEqual(talk.replies, [{ seq: 3, at: 3, text: 'All done.', prompts: [{ seq: 0, at: 0, text: 'How is it going?' }] }]);
+  assert.deepEqual(talk.replies, [
+    { seq: 1, at: 1, text: 'Checking…', prompts: [{ seq: 0, at: 0, text: 'How is it going?' }] },
+    { seq: 3, at: 3, text: 'All done.', prompts: [] },
+  ]);
   assert.deepEqual(talk.asked, []);
 });
 
@@ -28,10 +31,14 @@ test('what it says by itself is a reply too, to nothing', () => {
   assert.deepEqual(read(says('The build has finished.'), end).replies.map((r) => [r.text, r.prompts]), [['The build has finished.', []]]);
 });
 
-test('nothing is a reply until the turn ends', () => {
-  const talk = read(you('Go'), says('Starting'));
-  assert.deepEqual(talk.replies, []);
-  assert.deepEqual(talk.asked.map((m) => m.text), ['Go']);
+test('a long turn is followed as it goes: its first words are there before it ends', () => {
+  const talk = new Talk();
+  const [go, starting, half] = events([you('Go'), says('Starting'), says('Half way')]);
+  assert.equal(talk.add(go), 'asked');
+  assert.deepEqual(talk.add(starting), { seq: 1, at: 1, text: 'Starting', prompts: [{ seq: 0, at: 0, text: 'Go' }] });
+  assert.deepEqual(talk.asked, []);
+  assert.equal((talk.add(half) as { text: string }).text, 'Half way');
+  assert.equal(talk.add(events([says('   ')], 3)[0]!), null);
 });
 
 test('a message sent after the last words still waits', () => {
@@ -46,7 +53,9 @@ test('a turn that says nothing answers a command, and nothing else', () => {
 });
 
 test('words from one turn are never taken for the reply of the next', () => {
-  assert.equal(read(says('First'), end, you('More'), end).replies.length, 1);
+  const talk = read(says('First'), end, you('More'), end);
+  assert.equal(talk.replies.length, 1);
+  assert.deepEqual(talk.asked.map((m) => m.text), ['More']);
 });
 
 test('only the newest replies are kept', () => {
@@ -66,7 +75,7 @@ function store() {
 test('the first event seen of a chat is still reported, though memory already holds it', () => {
   const s = store();
   s.recent.push(...events([you('Hi'), says('Hello'), end]));
-  const change = s.open().add('c', s.recent[2]);
+  const change = s.open().add('c', s.recent[1]!);
   assert.equal((change as { text: string }).text, 'Hello');
   assert.equal(s.open().get('c').replies.length, 1, 'and only once');
 });
@@ -98,9 +107,9 @@ test('deleting a chat takes its replies', () => {
   assert.deepEqual(talks.get('c').asked, []);
 });
 
-test('Codex publishes every main message during a long turn, once even across restart', () => {
+test('every main message of a long turn is published once, even across a restart', () => {
   const s = store();
-  const open = () => new Talks(s.fileFor, () => s.recent, assert.fail, () => true);
+  const open = () => new Talks(s.fileFor, () => s.recent, assert.fail);
   const chat = open();
   const [a, b, c, d, e, f] = events([you('status'), says('Building'), says('helper', 'worker'), you('now?'), says('Signing'), end]);
   chat.add('c', a);
@@ -112,12 +121,12 @@ test('Codex publishes every main message during a long turn, once even across re
   assert.deepEqual(open().get('c').replies.map(r => [r.text, r.prompts[0].text]), [['Building', 'status'], ['Signing', 'now?']]);
 });
 
-test('recover replies hidden between pending Codex questions by the old end-of-turn filter', () => {
+test('replies an older version held back to the end of the turn are found again', () => {
   const s = store();
-  const old = s.open();
   s.recent.push(...events([you('status'), says('Building'), you('now?'), says('Signing')]));
-  for (const e of s.recent) old.add('c', e);
-  const talk = new Talks(s.fileFor, () => s.recent, assert.fail, () => true).get('c');
+  // As an older version left it: two questions waiting, the words between them not kept.
+  fs.writeFileSync(s.fileFor('c'), JSON.stringify({ replies: [], asked: [s.recent[0]!, s.recent[2]!].map((e) => ({ seq: e.seq, at: e.ts, text: (e.event as { text: string }).text })), upTo: 3 }));
+  const talk = new Talks(s.fileFor, () => s.recent, assert.fail).get('c');
   assert.deepEqual(talk.replies.map(r => r.text), ['Building', 'Signing']);
   assert.deepEqual(talk.asked, []);
 });

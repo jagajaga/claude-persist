@@ -2,14 +2,16 @@
  * What the main agent and the owner say to each other, without the rest.
  *
  * The task board shows no chat, so a reply would go unseen there. A reply is
- * each completed Codex message or the final message of a turn. The newest are kept in a file
+ * each message of the main agent's own, the moment it is complete: a long turn
+ * says what it is doing as it goes, and waiting for its end hid all of that
+ * behind "Working on your message". The newest are kept in a file
  * of their own: in a busy chat they are a handful among a hundred thousand
  * events, and finding them would mean reading the whole log.
  */
 import fs from 'node:fs';
 import type { PersistedEvent, TalkMessage, TalkReply } from '@claude-persist/shared';
 
-export const MAX_REPLIES = 20;
+export const MAX_REPLIES = 60;
 const MAX_ASKED = 5;
 
 export class Talk {
@@ -17,33 +19,25 @@ export class Talk {
   asked: TalkMessage[] = [];
   /** The newest event read, so one offered again is not counted again. */
   upTo = -1;
-  private said: TalkMessage | null = null;
-
   /** Read one event. Says what changed, if anything did. */
-  add({ seq, ts, event }: PersistedEvent, live = false): TalkReply | 'asked' | null {
+  add({ seq, ts, event }: PersistedEvent): TalkReply | 'asked' | null {
     if (seq <= this.upTo) return null;
     this.upTo = seq;
     if (event.type === 'user_message') {
       this.asked = [...this.asked, { seq, at: ts, text: event.text }].slice(-MAX_ASKED);
       return 'asked';
     }
-    if (event.type === 'assistant_text' && !event.agent && event.text.trim()) {
-      this.said = { seq, at: ts, text: event.text };
-      // Codex can answer several steered prompts without ending the turn.
-      if (!live) return null;
-    } else if (event.type !== 'result') return null;
-    const said = this.said;
-    this.said = null;
-    if (!said) {
+    if (event.type === 'result') {
       // A turn that says nothing is how a command such as /compact ends. Anything else still waits.
       const waiting = this.asked.filter((m) => !m.text.trimStart().startsWith('/'));
       if (waiting.length === this.asked.length) return null;
       this.asked = waiting;
       return 'asked';
     }
-    // A message that came after these words was not what they answered.
-    const reply: TalkReply = { ...said, prompts: this.asked.filter((m) => m.seq < said.seq) };
-    this.asked = this.asked.filter((m) => m.seq > said.seq);
+    if (event.type !== 'assistant_text' || event.agent || !event.text.trim()) return null;
+    // What was asked before these words is what they answer; the first words after it take it.
+    const reply: TalkReply = { seq, at: ts, text: event.text, prompts: this.asked };
+    this.asked = [];
     this.replies = [...this.replies, reply].slice(-MAX_REPLIES);
     return reply;
   }
@@ -58,7 +52,6 @@ export class Talks {
     /** The newest events in memory, oldest first: what happened since the file was written. */
     private readonly recent: (sessionId: string) => PersistedEvent[],
     private readonly log: (message: string) => void,
-    private readonly live: (id: string) => boolean = () => false,
   ) {}
 
   get(sessionId: string, before = Infinity): Talk {
@@ -75,16 +68,15 @@ export class Talks {
       } catch {
         // None yet, or not readable: the chat itself still has every word.
       }
-      const live = this.live(sessionId);
       const recent = this.recent(sessionId);
-      // Older versions saved later questions without saving the replies between them.
-      // Replay only the unanswered tail, and only if we still have its first question.
+      // Older versions saved later questions without the replies between them, which
+      // were all held back to the end of the turn. Replay the unanswered tail, if memory still has it.
       const first = talk.asked[0]?.seq;
-      if (live && first !== undefined && first > (talk.replies.at(-1)?.seq ?? -1) && recent.some((e) => e.seq === first)) {
+      if (first !== undefined && first > (talk.replies.at(-1)?.seq ?? -1) && recent.some((e) => e.seq === first)) {
         talk.upTo = first - 1;
         talk.asked = [];
       }
-      for (const event of recent) if (event.seq < before) talk.add(event, live);
+      for (const event of recent) if (event.seq < before) talk.add(event);
       this.held.set(sessionId, talk);
     }
     return talk;
@@ -93,7 +85,7 @@ export class Talks {
   add(sessionId: string, event: PersistedEvent): TalkReply | 'asked' | null {
     // Read for the first time, the newest events already include this one.
     const talk = this.get(sessionId, event.seq);
-    const change = talk.add(event, this.live(sessionId));
+    const change = talk.add(event);
     if (change) this.save(sessionId, talk);
     return change;
   }

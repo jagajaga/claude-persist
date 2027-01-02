@@ -630,6 +630,18 @@ export interface Board {
   lastChange: number;
 }
 
+/** What a chat's board says in one line of the list of chats. */
+export interface ChatHead {
+  sessionId: string;
+  /** What its main agent, or its first task at work, is doing now. Only while the chat works. */
+  line?: string;
+  /** How far that task is through its stages, 0..1. */
+  progress?: number;
+  /** The newest question waiting on the owner. */
+  ask?: string;
+  askedAt?: number;
+}
+
 /** A subagent at work right now, from Claude's own progress reports. */
 export interface BoardAgent {
   id: string;
@@ -765,6 +777,8 @@ export type Request =
    */
   | { id: number; op: 'watchBoard'; sessionId: string }
   | { id: number; op: 'unwatchBoard'; sessionId: string }
+  /** A line from every board that has something for the list of chats. Answers ChatHead[]. */
+  | { id: number; op: 'chatHeads' }
   /** The subagents at work in a chat now. Asked for only while a task is open. */
   | { id: number; op: 'boardAgents'; sessionId: string }
   /** One agent's events after `sinceSeq`, while it is open on a phone. Answers AgentLog. */

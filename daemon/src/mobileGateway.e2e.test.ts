@@ -265,11 +265,14 @@ test('e2e: a board reaches the phone following it, takes its answer, and goes to
   };
   fs.writeFileSync(path.join(home, '.claude-persist', 'sessions', `${other.id}.board.json`), JSON.stringify(board));
   assert.deepEqual((await call('watchBoard', { sessionId: other.id })).result, board);
+  const head = async () => ((await call('chatHeads')).result as Array<{ sessionId: string }>).filter((h) => h.sessionId === other.id);
+  assert.deepEqual(await head(), [{ sessionId: other.id, ask: 'Which?', askedAt: 1 }]);
 
   const answer = { sessionId: other.id, text: 'Blue', clientMessageId: 'board-1', boardAnswer: { decisionId: 'colour', option: 'Blue' } };
   assert.equal((await call('sendMessage', answer)).ok, true);
   const told = () => pushes.filter((p) => p.kind === 'board' && p.sessionId === other.id);
   assert.equal((told().at(-1)?.board as typeof board & { decisions: Array<{ answer?: string }> }).decisions[0].answer, 'Blue');
+  assert.ok((await head()).every((h) => !('ask' in h)), 'an answered question is not asked in the list');
 
   const before = told().length;
   await call('unwatchBoard', { sessionId: other.id });

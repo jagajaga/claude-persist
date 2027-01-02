@@ -16,6 +16,7 @@ import { Engines, type EngineRef } from './engines.js';
 import { allLogFiles, countAhead, loadTailAndCount } from './logStore.js';
 import { isLoopbackRequest, handleBoardMcpRequest } from './boardMcp.js';
 import { handleMacMcpRequest } from './macMcp.js';
+import { chatHead } from './chatHead.js';
 import { assignWork, differences, mainTask, placed, taskWork, type Running } from './taskWork.js';
 import { Talks } from './talk.js';
 import { ChatAccounts } from './chatAccounts.js';
@@ -2126,6 +2127,13 @@ function handleRequest(client: Client, req: Request): unknown | Promise<unknown>
       client.boards.add(req.sessionId);
       return boards.get(req.sessionId);
     }
+    case 'chatHeads':
+      return inOneLook(() => registry.list().flatMap(({ id }) => {
+        // Its holder writes the board of a chat held elsewhere.
+        if (held.has(id)) boards.forget(id);
+        const { status, busy } = sessionInfo(id);
+        return chatHead(id, boards.get(id), status === 'running' || busy === true) ?? [];
+      }));
     case 'unwatchBoard':
       client.boards.delete(req.sessionId);
       return null;

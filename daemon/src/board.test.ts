@@ -154,6 +154,19 @@ test('a failed write is an error, and the board stays as it was', () => {
   assert.deepEqual(s.take(), [], 'and nobody is told otherwise');
 });
 
+test('an answer in the owner\'s own words settles a decision like one that was offered', () => {
+  const s = store();
+  const boards = s.open();
+  boards.update('c1', { ask: [ASK] }, 1);
+  s.take();
+  boards.answer('c1', 'colour', ' Green, if there is any ');
+  assert.equal(boards.get('c1')?.decisions[0].answer, 'Green, if there is any');
+  assert.deepEqual(s.take(), ['changed c1', 'settled c1 colour']);
+  boards.update('c2', { ask: [ASK] }, 1);
+  boards.answer('c2', 'colour', 'x'.repeat(1000));
+  assert.equal(boards.get('c2')?.decisions[0].answer?.length, 301, 'the board keeps the start of a long one');
+});
+
 test('a decision is announced once, and the first answer stands', () => {
   const s = store();
   const boards = s.open();
@@ -161,10 +174,10 @@ test('a decision is announced once, and the first answer stands', () => {
   assert.deepEqual(s.take(), ['changed c1', 'asked c1 colour']);
   boards.update('c1', { note: 'still waiting', ask: [ASK] }, 2);
   assert.deepEqual(s.take(), ['changed c1'], 'the same question again is not a new one');
-  boards.answer('c1', 'colour', 'Green');
+  boards.answer('c1', 'colour', ' ');
   boards.answer('c1', 'ghost', 'Red');
   boards.answer('nobody', 'colour', 'Red');
-  assert.deepEqual(s.take(), [], 'neither an unknown question nor an answer it did not offer');
+  assert.deepEqual(s.take(), [], 'neither an unknown question nor an empty answer');
   boards.answer('c1', 'colour', 'Blue');
   boards.answer('c1', 'colour', 'Red');
   assert.equal(boards.get('c1')?.decisions[0].answer, 'Blue');

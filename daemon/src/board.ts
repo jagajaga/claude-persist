@@ -17,6 +17,8 @@ export const MAX_OPEN_TASKS = 200;
 export const MAX_DONE_TASKS = 100;
 export const MAX_CHANGES = 200;
 export const MAX_DECISIONS = 5;
+/** The chat has the whole of it. */
+export const MAX_ANSWER = 300;
 const LIMIT = { note: 400, title: 80, line: 120, about: 400, stageNote: 60, stage: 14, outside: 100, question: 120, detail: 300, option: 40 };
 
 export interface TaskPatch {
@@ -297,12 +299,17 @@ export class Boards {
     return after;
   }
 
-  /** The owner's answer reached the chat. The first one stands; a late or unknown one changes nothing. */
+  /**
+   * The owner's answer reached the chat: one of the options, words of their own,
+   * or that they skip it. The first one stands; a late or unknown one changes nothing.
+   */
   answer(sessionId: string, decisionId: string, option: string): void {
     const board = this.get(sessionId);
     const decision = board?.decisions.find((d) => d.id === decisionId);
-    if (!board || !decision || decision.answer || !decision.options.includes(option)) return;
-    this.put(sessionId, { ...board, decisions: board.decisions.map((d) => (d === decision ? { ...d, answer: option } : d)) });
+    const said = option.trim();
+    if (!board || !decision || decision.answer || !said) return;
+    const answer = said.length > MAX_ANSWER ? `${said.slice(0, MAX_ANSWER)}…` : said;
+    this.put(sessionId, { ...board, decisions: board.decisions.map((d) => (d === decision ? { ...d, answer } : d)) });
     this.events.settled(sessionId, decisionId);
   }
 
